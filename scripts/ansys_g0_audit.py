@@ -182,7 +182,7 @@ def audit_dynamic_rom(d):
         print(f"  {s}: rows {len(t)} t {t[0]:.4g}..{t[-1]:.4g} "
               f"dt {np.diff(t).min():.3g}/{np.diff(t).max():.3g} "
               f"inputs {e.shape[1]-1} outputs {o.shape[1]-1}")
-        print(f"    in range " + " | ".join(
+        print("    in range " + " | ".join(
             f"{e[:, j+1].min():.4g}..{e[:, j+1].max():.4g}"
             for j in range(e.shape[1] - 1)))
     sel = scenarios[:min(3, len(scenarios))]

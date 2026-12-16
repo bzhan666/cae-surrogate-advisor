@@ -6,7 +6,7 @@ structured evidence.
 
 | Tool | Purpose | Side effects |
 |---|---|---|
-| `env_probe()` | Compact route/library/GPU availability | none |
+| `env_probe()` | Compact route/library/GPU availability | none by default; GitHub read only when `check_discover=True` |
 | `g0_audit(path)` | Detect and inventory supported CAE packages | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes a basis when requested |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only requested output |
@@ -107,8 +107,10 @@ OpenCode:
 5. `plan_training(...)` returns the open-source primary stack, runtime,
    alternatives, implementation recipe and missing install commands.
    `training_entrypoint="..."` adds commands only when a real entrypoint is
-   supplied and exists. Without one, `commands` is empty and the missing
-   prerequisite is reported in `gaps`.
+   supplied and exists. Commands are returned as argument lists in
+   `commands.docker_argv` and `commands.native_argv` (never shell strings).
+   Without a valid entrypoint, `commands` is `{}` and the missing prerequisite
+   is reported in `gaps`.
 
 If MCP is not connected, the skill falls back to the same scripts and keeps
 working.

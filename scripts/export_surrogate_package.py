@@ -131,8 +131,8 @@ def _export_dynamic(payload: dict, model_dir: Path) -> dict:
     from export_rom_model import export_dynamic
 
     detail = export_dynamic(payload, model_dir)
-    (model_dir / "narx_model.json").rename(model_dir / "selected_model.json")
-    (model_dir / "narx_model.npz").rename(model_dir / "selected_model.npz")
+    (model_dir / "narx_model.json").replace(model_dir / "selected_model.json")
+    (model_dir / "narx_model.npz").replace(model_dir / "selected_model.npz")
     return detail
 
 
@@ -140,7 +140,7 @@ def _export_lti(payload: dict, model_dir: Path) -> dict:
     from export_rom_model import export_lti
 
     detail = export_lti(payload, model_dir)
-    (model_dir / "lti_model.npz").rename(model_dir / "selected_model.npz")
+    (model_dir / "lti_model.npz").replace(model_dir / "selected_model.npz")
     state_space = np.load(model_dir / "selected_model.npz", allow_pickle=False)
     model = {
         "model_type": "continuous_lti_state_space",
@@ -148,7 +148,15 @@ def _export_lti(payload: dict, model_dir: Path) -> dict:
         "output_names": payload.get("outputs", []),
         "state_names": [str(item) for item in state_space["states"].tolist()],
         "deployment_formats": ["npz", "modelica"],
-        "usage": "Integrate dx/dt=A*x+B*u and return y=C*x+D*u.",
+        "discretization": "exact zero-order hold via scipy.linalg.expm",
+        "usage": (
+            "Integrate dx/dt=A*x+B*u exactly per sample using the exported sample "
+            "period (ZOH), and return y=C*x+D*u."
+        ),
+        "domain_guard": {
+            "policy": "validate_inputs",
+            "note": "Inference is mathematically linear beyond training inputs but validity is only established inside the fitted input/time domain.",
+        },
     }
     _json(model_dir / "selected_model.json", model)
     return detail
@@ -161,18 +169,21 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
         from export_rom_model import export_lpv
 
         detail = export_lpv(payload, model_dir)
-        (model_dir / "lpv_model.npz").rename(model_dir / "selected_model.npz")
-        (model_dir / "lpv_model.json").rename(model_dir / "selected_model.json")
+        (model_dir / "lpv_model.npz").replace(model_dir / "selected_model.npz")
+        (model_dir / "lpv_model.json").replace(model_dir / "selected_model.json")
         return detail
 
     time = np.asarray(model["validation_time"], dtype=float)
     parameters = np.asarray(model["parameters"], dtype=float)
+    schedule_time = np.asarray(model["schedule_time"], dtype=float)
+    schedule_value = np.asarray(model["schedule_value"], dtype=float)
+    dt = float(np.median(np.diff(time))) if len(time) > 1 else 1.0
     inputs = model["inputs"]
     outputs = model["outputs"]
     arrays = {
         "time": time,
-        "schedule_time": np.asarray(model["schedule_time"], dtype=float),
-        "schedule_value": np.asarray(model["schedule_value"], dtype=float),
+        "schedule_time": schedule_time,
+        "schedule_value": schedule_value,
         "parameters": parameters,
         "inputs": np.asarray(inputs),
         "outputs": np.asarray(outputs),
@@ -182,7 +193,6 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
     if package_root:
         from ansys_lpv_rom import impulse_response, load_step
 
-        dt = float(np.median(np.diff(time))) if len(time) > 1 else 1.0
         for input_name in inputs:
             for parameter in parameters:
                 raw_time, response = load_step(Path(package_root), input_name, float(parameter))
@@ -195,6 +205,7 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
                 arrays[key] = impulse_response(local_time, local_response)
                 kernel_keys.append(key)
     np.savez_compressed(model_dir / "selected_model.npz", **arrays)
+    kernel_steps = max((len(arrays[key]) for key in kernel_keys), default=0)
     model_json = {
         "model_type": model_type,
         "input_names": inputs,
@@ -203,6 +214,26 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
         "interpolation": "PCHIP over scheduling parameter and local impulse kernels",
         "kernel_keys": kernel_keys,
         "needs_source_data_for_kernels": not kernel_keys,
+        "domain_guard": {
+            "policy": "clamp_and_flag",
+            "parameter_range": (
+                [float(np.min(parameters)), float(np.max(parameters))]
+                if len(parameters) else None
+            ),
+            "parameter_grid": parameters.tolist(),
+            "schedule_time_range": (
+                [float(np.min(schedule_time)), float(np.max(schedule_time))]
+                if len(schedule_time) else None
+            ),
+            "kernel_dt": dt if kernel_keys else None,
+            "kernel_steps": kernel_steps if kernel_keys else None,
+            "note": (
+                "PCHIP parameter interpolation and schedule lookup are clamped to "
+                "the exported domain. Inference reports applicability.status="
+                "'out_of_domain' when a request leaves it; pass ood_policy='error' "
+                "to reject such requests."
+            ),
+        },
         "usage": (
             "Interpolate kernels at p(t-lag), integrate u(t-lag)*kernel[lag] over history."
             if kernel_keys else
@@ -220,8 +251,27 @@ def _write_inference(package_dir: Path) -> None:
     inference.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).with_name("surrogate_inference.py")
     (inference / "predict.py").write_bytes(source.read_bytes())
-    requirements = "numpy\nscipy\nscikit-learn\n"
+    requirements = "numpy\nscipy\n"
     (inference / "requirements.txt").write_text(requirements, encoding="utf8")
+
+
+def _manifest_domain_guard(payload: dict, model_dir: Path) -> dict:
+    guard = {
+        "input_ranges": payload.get("input_ranges"),
+        "output_ranges": payload.get("output_ranges"),
+    }
+    model_json = model_dir / "selected_model.json"
+    if model_json.exists():
+        model_meta = json.loads(model_json.read_text(encoding="utf-8-sig"))
+        model_guard = model_meta.get("domain_guard")
+        if isinstance(model_guard, dict) and model_guard:
+            guard["model_specific"] = model_guard
+        else:
+            guard["ood_policy"] = (
+                "not enforced by inference; validate inputs against the exported "
+                "training ranges before deployment"
+            )
+    return {key: value for key, value in guard.items() if value}
 
 
 def _write_metadata(
@@ -242,6 +292,7 @@ def _write_metadata(
         ],
         "model_kind": kind,
         "model_detail": detail,
+        "domain_guard": _manifest_domain_guard(payload, package_dir / "model"),
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "source_result": {
             "path": str(result_path),

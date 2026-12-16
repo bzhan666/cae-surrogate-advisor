@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.11.0
+  version: 0.12.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -43,6 +43,11 @@ All MCP tools default to **compact output** for token efficiency. Pass
 `response_format="report"` only when a failure needs diagnosis or the user
 asks for raw evidence.
 
+`plan_training` returns `commands.docker_argv` and `commands.native_argv` as
+argument lists (never shell strings) when `training_entrypoint` resolves to an
+existing file; otherwise `commands` is `{}`. `env_probe` performs network
+access only when `check_discover=True`.
+
 ## Gate order
 
 1. **G0 audit**: format, layout, units, channels, time grid, producer split,
@@ -55,8 +60,10 @@ asks for raw evidence.
    DMD; E scalar response surface; F projection ROM. See
    `references/G2_ROUTE_SELECTION.md`.
 4. **G3 neural route (Route D)**: when data characteristics indicate that
-   classical routes are not a good fit. **Mandatory**: delegate model discovery
-   to `physicsnemo-discover` skill. See `references/G3_NEURAL_ARCHITECTURE.md`.
+   classical routes are not a good fit. **Preferred**: delegate model discovery
+   to `physicsnemo-discover` when that skill is available. If unavailable, fall
+   back to `references/PHYSICSNEMO_EXAMPLES.md` plus live file inspection and
+   mark the result **unverified**. See `references/G3_NEURAL_ARCHITECTURE.md`.
 5. **G4 acceptance**: held-out error, peaks, phase/stability, deployment
    format, latency, and applicability domain. See
    `references/G4_TRAINING_DISCIPLINE.md`.
@@ -81,23 +88,14 @@ asks for raw evidence.
 ## Route selection and model discovery
 
 See `references/ROUTE_AND_DISCOVERY.md` for route selection rules and
-PhysicsNeMo model discovery policy (mandatory delegation to
-`physicsnemo-discover` skill for Route D).
+PhysicsNeMo model discovery policy (preferred delegation to
+`physicsnemo-discover` for Route D, with an explicitly unverified fallback).
 
 ## References loading guide
 
-| Reference | Read when |
-|-----------|----------|
-| `G0_DATA_AUDIT.md` | User asks about data format, layout, or feasibility |
-| `G1_LINEARITY_ROM.md` | Running the linearity/superposition gate |
-| `G2_ROUTE_SELECTION.md` | Choosing between routes A-F after G1 |
-| `G2_POD_SURROGATE.md` | Route B implementation details |
-| `G3_NEURAL_ARCHITECTURE.md` | Route D model selection |
-| `G4_TRAINING_DISCIPLINE.md` | Acceptance criteria before deployment |
-| `PHYSICSNEMO_EXAMPLES.md` | Route D fallback (no physicsnemo-discover skill) |
-| `ROUTE_AND_DISCOVERY.md` | Route selection rules and model discovery policy |
-| `TUTORIALS_CLASSICAL.md` | User asks for EZyRB/pyMOR/PyDMD/SMT tutorials |
-| `CASE_STUDY_BOOM.md` / `CASE_STUDIES_EXTENDED.md` | User asks for prior validation evidence |
+Read only the references needed for the current question. Use
+`references/REFERENCES_LOADING.md` as the single-source intent-to-reference
+map.
 
 Keep detailed explanations, case studies, and roadmap text out of the context
 unless the user asks for diagnosis or method selection.

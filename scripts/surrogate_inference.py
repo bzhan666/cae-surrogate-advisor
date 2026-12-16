@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from itertools import combinations_with_replacement
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,11 @@ def _named_arrays(request: dict) -> tuple[dict, np.ndarray | None]:
     lengths = {len(item) for item in arrays.values()}
     if len(lengths) != 1:
         raise ValueError("all input arrays must have the same length")
-    return arrays, np.asarray(request.get("time"), dtype=float) if request.get("time") else None
+    time_value = request.get("time")
+    time = np.asarray(time_value, dtype=float) if time_value is not None else None
+    if time is not None and time.size == 0:
+        time = None
+    return arrays, time
 
 
 def _predict_static(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple[np.ndarray, dict]:
@@ -39,22 +44,71 @@ def _predict_static(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tu
     if model.get("affine", True):
         features = np.concatenate([[1.0], features])
     field_flat = features @ np.asarray(npz["B"], dtype=float)
-    sizes = model.get("field_sizes") or [field.size]
-    n_points = int(model.get("n_points") or 1)
+    n_points = max(int(model.get("n_points") or 1), 1)
+    sizes = model.get("field_sizes") or [int(field_flat.size // n_points)]
     field = field_flat.reshape(n_points, sum(sizes))
     offsets = np.cumsum([0] + sizes)
+    field_names = model.get("field_names") or [model.get("field_name", "field")]
     outputs = {
         name: field[:, offsets[index]:offsets[index + 1]].tolist()
-        for index, name in enumerate(model.get("field_names", ["field"]))
+        for index, name in enumerate(field_names)
     }
     return field.reshape(1, -1), {"outputs": outputs}
 
 
 def _poly_features(raw: np.ndarray, degree: int) -> np.ndarray:
-    from sklearn.preprocessing import PolynomialFeatures
+    """Match sklearn PolynomialFeatures(include_bias=False) ordering in NumPy."""
+    if degree < 1:
+        raise ValueError("polynomial degree must be >= 1")
+    matrix = np.asarray(raw, dtype=float)
+    if matrix.ndim == 1:
+        matrix = matrix.reshape(1, -1)
+    if matrix.ndim != 2:
+        raise ValueError("polynomial input must be a 1D or 2D array")
+    columns = [matrix]
+    for order in range(2, int(degree) + 1):
+        for combo in combinations_with_replacement(range(matrix.shape[1]), order):
+            columns.append(np.prod(matrix[:, combo], axis=1, keepdims=True))
+    if len(columns) == 1 and matrix.shape[1] == 0:
+        return np.empty((matrix.shape[0], 0), dtype=float)
+    return np.column_stack(columns)
 
-    transformer = PolynomialFeatures(degree=degree, include_bias=False)
-    return transformer.fit_transform(raw)
+
+def _uniform_dt(time: np.ndarray, label: str) -> float:
+    if time.ndim != 1 or time.size == 0:
+        raise ValueError(f"{label} must be a non-empty 1D array")
+    if time.size == 1:
+        return 1.0
+    if not np.isfinite(time).all():
+        raise ValueError(f"{label} must contain finite values")
+    steps = np.diff(time)
+    if np.any(steps <= 0.0):
+        raise ValueError(f"{label} must be strictly increasing")
+    dt = float(steps[0])
+    if not np.allclose(steps, dt, rtol=1e-5, atol=1e-12):
+        raise ValueError(f"{label} must have a uniform time step")
+    return dt
+
+
+def discretize_zoh(a: np.ndarray, b: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
+    """Exact zero-order-hold discretization of dx/dt = A*x + B*u."""
+    from scipy.linalg import expm
+
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    if a.ndim != 2 or a.shape[0] != a.shape[1]:
+        raise ValueError("A must be a square matrix")
+    if b.ndim != 2 or b.shape[0] != a.shape[0]:
+        raise ValueError("B row count must match A")
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("time step must be positive")
+    n_state = a.shape[0]
+    n_input = b.shape[1]
+    block = np.zeros((n_state + n_input, n_state + n_input), dtype=float)
+    block[:n_state, :n_state] = a * dt
+    block[:n_state, n_state:] = b * dt
+    transition = expm(block)
+    return transition[:n_state, :n_state], transition[:n_state, n_state:]
 
 
 def _predict_dynamic(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple[np.ndarray, dict]:
@@ -100,62 +154,213 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
     u = np.column_stack([arrays[name].reshape(-1) for name in input_names])
     if time is None:
         time = np.arange(len(u), dtype=float)
-    if len(time) != len(u):
+    if time.ndim != 1 or len(time) != len(u):
         raise ValueError("time and input lengths differ")
-    dt = np.diff(time)
-    if len(dt) and not np.allclose(dt, dt[0]):
-        raise ValueError("portable LTI predictor expects a uniform time step")
-    dt_value = float(dt[0]) if len(dt) else 1.0
+    dt_value = _uniform_dt(time, "time") if len(time) > 1 else 1.0
     a = np.asarray(npz["A"], dtype=float)
     b = np.asarray(npz["B"], dtype=float)
     c = np.asarray(npz["C"], dtype=float)
     d = np.asarray(npz["D"], dtype=float)
+    if u.shape[1] != b.shape[1] or c.shape[1] != a.shape[0] or d.shape != (c.shape[0], b.shape[1]):
+        raise ValueError("requested inputs are incompatible with the exported LTI state-space matrices")
+    ad, bd = discretize_zoh(a, b, dt_value)
     state = np.zeros(a.shape[0])
     output = []
     for index, input_value in enumerate(u):
         output.append(c @ state + d @ input_value)
-        state = state + dt_value * (a @ state + b @ input_value)
+        state = ad @ state + bd @ input_value
     result = np.asarray(output)
     return result, {"output_names": model["output_names"], "outputs": {name: result[:, i].tolist() for i, name in enumerate(model["output_names"])}}
 
 
-def _pchip(x_values: np.ndarray, y_values: np.ndarray, x_query: np.ndarray) -> np.ndarray:
+def _ordered_kernel_keys(input_name: str, parameters: np.ndarray, all_keys: list[str]) -> list[str]:
+    prefix = f"kernel__{input_name}__"
+    candidates = [key for key in all_keys if key.startswith(prefix)]
+    if len(candidates) != len(parameters):
+        raise ValueError(
+            f"expected {len(parameters)} kernels for input {input_name!r}, found {len(candidates)}"
+        )
+    candidate_set = set(candidates)
+    ordered = []
+    for parameter in parameters:
+        exact = f"{prefix}{float(parameter):.16g}"
+        if exact in candidate_set:
+            ordered.append(exact)
+            continue
+        match = None
+        for key in candidates:
+            try:
+                value = float(key[len(prefix):])
+            except ValueError:
+                continue
+            if np.isclose(value, float(parameter), rtol=1e-9, atol=0.0):
+                match = key
+                break
+        if match is None:
+            raise ValueError(f"missing kernel for input {input_name!r} at parameter {parameter:g}")
+        ordered.append(match)
+    if len(set(ordered)) != len(ordered):
+        raise ValueError(f"duplicate kernel mapping for input {input_name!r}")
+    return ordered
+
+
+def _pchip_parameter(parameters: np.ndarray, matrix: np.ndarray, query: np.ndarray) -> np.ndarray:
     from scipy.interpolate import PchipInterpolator
 
-    if x_values.size == 1:
-        return np.repeat(y_values, len(x_query), axis=0)
-    return PchipInterpolator(x_values, y_values, axis=0, extrapolate=True)(x_query)
+    if parameters.size == 1:
+        return np.repeat(matrix[:1, :], len(query), axis=0)
+    return PchipInterpolator(parameters, matrix, axis=0, extrapolate=False)(query)
 
 
 def _predict_lpv(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple[np.ndarray, dict]:
     if not model.get("kernel_keys"):
         raise ValueError("this package has rollout evidence only; export again with source data to include kernels")
-    amplitudes = np.asarray(request.get("amplitudes", [1.0] * len(model["input_names"])), dtype=float)
+    input_names = model["input_names"]
+    output_names = model["output_names"]
+    package_time = np.asarray(npz["time"], dtype=float)
+    package_dt = _uniform_dt(package_time, "package time")
+    parameters = np.asarray(npz["parameters"], dtype=float).reshape(-1)
+    if parameters.size == 0 or not np.isfinite(parameters).all():
+        raise ValueError("exported parameter grid is empty or non-finite")
+    if parameters.size > 1 and np.any(np.diff(parameters) <= 0.0):
+        raise ValueError("exported parameter grid must be strictly increasing")
     schedule_time = np.asarray(request.get("schedule_time", npz["schedule_time"]), dtype=float)
     schedule_value = np.asarray(request.get("schedule_value", npz["schedule_value"]), dtype=float)
-    if len(schedule_time) != len(schedule_value):
+    if schedule_time.ndim != 1 or schedule_value.ndim != 1 or len(schedule_time) != len(schedule_value):
         raise ValueError("schedule_time and schedule_value lengths differ")
-    time = np.asarray(npz["time"], dtype=float)
-    parameters = np.asarray(npz["parameters"], dtype=float)
-    dt = float(np.median(np.diff(time))) if len(time) > 1 else 1.0
-    kernels = {}
-    for key in model["kernel_keys"]:
-        input_name = key.split("__")[1]
-        kernels[input_name] = [parameter_key for parameter_key in model["kernel_keys"] if parameter_key.startswith(f"kernel__{input_name}__")]
-    prediction = np.zeros((len(time), len(model["output_names"])))
-    for lag in range(len(time)):
-        history_time = time[np.arange(lag, len(time)) - lag]
-        parameter_at_history = np.interp(history_time, schedule_time, schedule_value)
-        for index, input_name in enumerate(model["input_names"]):
-            keys = kernels[input_name]
-            matrix = np.vstack([
-                np.asarray(npz[key])[lag, :len(model["output_names"])]
-                for key in keys
-            ])
-            response_at_lag = _pchip(parameters, matrix, parameter_at_history)
-            valid = np.arange(lag, len(time))
-            prediction[valid] += (dt * amplitudes[index]) * response_at_lag
-    return prediction, {"output_names": model["output_names"], "outputs": {name: prediction[:, i].tolist() for i, name in enumerate(model["output_names"])}}
+    if schedule_time.size == 0 or not np.isfinite(schedule_time).all() or not np.isfinite(schedule_value).all():
+        raise ValueError("schedule_time and schedule_value must be non-empty and finite")
+    if schedule_time.size > 1 and np.any(np.diff(schedule_time) <= 0.0):
+        raise ValueError("schedule_time must be strictly increasing")
+
+    raw_inputs = request.get("inputs")
+    if raw_inputs is None:
+        amplitudes = np.asarray(
+            request.get("amplitudes", [1.0] * len(input_names)), dtype=float
+        ).reshape(-1)
+        if amplitudes.size != len(input_names):
+            raise ValueError("amplitudes length must match model input_names")
+        time_raw = request.get("time")
+        time = package_time.copy() if time_raw is None else np.asarray(time_raw, dtype=float)
+        if time.ndim != 1 or time.size == 0:
+            raise ValueError("time must be a non-empty 1D array")
+        n_steps = time.size
+        dt_request = _uniform_dt(time, "time") if n_steps > 1 else package_dt
+        u = np.tile(amplitudes, (n_steps, 1))
+    else:
+        if not isinstance(raw_inputs, dict):
+            raise ValueError("inputs must be an object mapping input names to arrays")
+        missing = [name for name in input_names if name not in raw_inputs]
+        if missing:
+            raise ValueError(f"missing inputs: {missing}")
+        columns = []
+        for name in input_names:
+            item = np.asarray(raw_inputs[name], dtype=float)
+            if item.ndim != 1:
+                raise ValueError(f"input {name!r} must be a 1D array")
+            columns.append(item)
+        if not columns or len({len(column) for column in columns}) != 1:
+            raise ValueError("all input arrays must have the same length")
+        n_steps = len(columns[0])
+        if n_steps == 0:
+            raise ValueError("inputs must not be empty")
+        u = np.column_stack(columns)
+        time_raw = request.get("time")
+        if time_raw is None:
+            time = np.arange(n_steps, dtype=float) * package_dt
+        else:
+            time = np.asarray(time_raw, dtype=float)
+            if time.ndim != 1 or time.size != n_steps:
+                raise ValueError("time and inputs must have the same length")
+        dt_request = _uniform_dt(time, "time") if n_steps > 1 else package_dt
+
+    all_keys = list(model["kernel_keys"])
+    stacks: dict[str, np.ndarray] = {}
+    n_kernel_rows = None
+    for input_name in input_names:
+        keys = _ordered_kernel_keys(input_name, parameters, all_keys)
+        stack = np.stack([np.asarray(npz[key], dtype=float) for key in keys], axis=0)
+        if stack.ndim != 3 or stack.shape[0] != parameters.size or stack.shape[1] == 0:
+            raise ValueError(f"kernel shape mismatch for input {input_name!r}: {stack.shape}")
+        if stack.shape[2] < len(output_names):
+            raise ValueError(f"kernel output count too small for input {input_name!r}")
+        stack = stack[:, :, :len(output_names)]
+        if n_kernel_rows is None:
+            n_kernel_rows = stack.shape[1]
+        elif stack.shape[1] != n_kernel_rows:
+            raise ValueError("kernel horizons differ across inputs")
+        stacks[input_name] = stack
+    kernel_horizon = (n_kernel_rows - 1) * package_dt
+    request_horizon = (n_steps - 1) * dt_request
+    if request_horizon > kernel_horizon + max(1e-9, 1e-9 * kernel_horizon):
+        raise ValueError(
+            f"request horizon {request_horizon:g}s exceeds exported impulse-kernel horizon {kernel_horizon:g}s"
+        )
+
+    same_dt = abs(dt_request - package_dt) <= 1e-9 * max(1.0, package_dt)
+    resampled: dict[str, np.ndarray] = {}
+    if not same_dt:
+        from scipy.interpolate import PchipInterpolator
+
+        kernel_times = np.arange(n_kernel_rows, dtype=float) * package_dt
+        lag_times = np.arange(n_steps, dtype=float) * dt_request
+        for input_name, stack in stacks.items():
+            n_outputs = stack.shape[2]
+            flat = np.moveaxis(stack, 1, 0).reshape(n_kernel_rows, -1)
+            if n_kernel_rows == 1:
+                values = np.repeat(flat, n_steps, axis=0)
+            else:
+                values = PchipInterpolator(kernel_times, flat, axis=0, extrapolate=False)(lag_times)
+            resampled[input_name] = values.reshape(
+                n_steps, parameters.size, n_outputs
+            ).transpose(1, 0, 2)
+
+    p_at_time = np.interp(time, schedule_time, schedule_value)
+    schedule_time_outside = (time < schedule_time[0]) | (time > schedule_time[-1])
+    p_low, p_high = float(parameters[0]), float(parameters[-1])
+    parameter_outside = (p_at_time < p_low) | (p_at_time > p_high)
+    outside_mask = schedule_time_outside | parameter_outside
+    clamped_p = np.clip(p_at_time, p_low, p_high)
+    applicability = {
+        "status": "in_domain" if not np.any(outside_mask) else "out_of_domain",
+        "policy": "clamp_and_flag",
+        "parameter_range": [p_low, p_high],
+        "schedule_time_range": [float(schedule_time[0]), float(schedule_time[-1])],
+        "request_time_range": [float(time[0]), float(time[-1])],
+        "schedule_time_outside_steps": int(np.sum(schedule_time_outside)),
+        "parameter_outside_steps": int(np.sum(parameter_outside)),
+        "outside_fraction": float(np.mean(outside_mask)),
+        "kernel_dt": package_dt,
+        "request_dt": dt_request,
+        "kernel_horizon": kernel_horizon,
+    }
+    ood_policy = str(request.get("ood_policy", "clamp")).lower()
+    if ood_policy not in ("clamp", "error"):
+        raise ValueError("ood_policy must be 'clamp' or 'error'")
+    if ood_policy == "error" and np.any(outside_mask):
+        raise ValueError(
+            "out-of-domain LPV request: schedule or scheduling parameter falls outside "
+            "the exported domain (use ood_policy='clamp' to clamp and flag)"
+        )
+
+    prediction = np.zeros((n_steps, len(output_names)), dtype=float)
+    for lag in range(n_steps):
+        history_count = n_steps - lag
+        p_slice = clamped_p[:history_count]
+        for input_index, input_name in enumerate(input_names):
+            if same_dt:
+                matrix = stacks[input_name][:, lag, :]
+            else:
+                matrix = resampled[input_name][:, lag, :]
+            response_at_lag = _pchip_parameter(parameters, matrix, p_slice)
+            prediction[lag:] += (
+                dt_request * u[:history_count, input_index]
+            )[:, None] * response_at_lag
+    return prediction, {
+        "output_names": output_names,
+        "outputs": {name: prediction[:, i].tolist() for i, name in enumerate(output_names)},
+        "applicability": applicability,
+    }
 
 
 def predict(package_dir: str | Path, request: dict) -> dict:

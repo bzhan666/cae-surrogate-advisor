@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -73,9 +72,12 @@ def export_lti(result: dict, output_dir: Path) -> dict:
     simulated = np.zeros((steps, n_output))
     times = np.arange(steps) * dt
     u = np.ones(n_input)
+    from surrogate_inference import discretize_zoh
+
+    ad, bd = discretize_zoh(a, b, dt)
     for step_index, time_value in enumerate(times):
         simulated[step_index] = c @ x + d @ u
-        x = x + dt * (a @ x + b @ u)
+        x = ad @ x + bd @ u
     max_error = 0.0
     for row in rows:
         prediction = np.interp(row["time"], times, simulated[:, row["output_index"]])

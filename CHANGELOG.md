@@ -1,27 +1,112 @@
 # Changelog
 
-## v0.11.0 - 2026-12-16（P1 + P2 architecture and quality fixes）
+## v0.12.0 - 2026-12-16（Review follow-up: contract, diagnostics, numerics, CI）
+
+### Fixed
+
+- Added `mcp/route_specs.py` with a frozen `RouteSpec` dataclass for routes
+  A-F as the actual single source of truth; legacy route dicts are derived
+  views. Corrected the v0.11.0 changelog entry that had claimed this change
+  before it landed.
+- `_run()` now returns `(returncode, stdout, stderr)` with an accurate type
+  annotation. `g0_audit`, `g1_linearity` and `convert_format` merge stderr
+  into failure diagnostics instead of discarding it.
+- `compute_ansys_rom(..., response_format="compact")` keeps `error_tail` on
+  failure instead of removing all diagnostics. `export=True` without an
+  explicit `output` is rejected so deliverables cannot land in the system
+  temp directory.
+- Compact outputs clean `None` fields across MCP tools, and
+  `env_probe(check_discover=True)` retains the skill-version result in compact
+  mode. `env_probe` side effects are documented accurately.
+- Portable NARX inference computes polynomial features in pure NumPy with
+  sklearn-compatible ordering; exported inference requirements no longer
+  include `scikit-learn`.
+- Portable LTI inference uses exact zero-order-hold discretization via
+  `scipy.linalg.expm`; LTI export verification uses the same exact step.
+- Portable LPV inference accepts request `inputs` and `time`, validates
+  schedule/time grids, clamps interpolation consistently, and reports
+  `applicability` (`in_domain` / `out_of_domain`). `ood_policy="error"`
+  rejects out-of-domain requests instead of silently extrapolating.
+- Exported package metadata records a `domain_guard` policy; LPV metadata
+  includes parameter range/grid, schedule range, kernel dt and horizon.
+- `compare_dynamic` no longer silently drops validation scenarios when vendor
+  or open-source metrics are missing; rows carry explicit `status` and
+  `missing` fields, and run summaries report compared/missing counts.
+
+### Changed
+
+- Route D discovery delegation is consistently documented as preferred, with
+  an explicitly unverified fallback when `physicsnemo-discover` is absent.
+- References loading guide is single-sourced in
+  `references/REFERENCES_LOADING.md`; `SKILL.md` points to it.
+- `mcp/README.md` documents `commands.docker_argv` / `commands.native_argv`
+  as argument lists and notes that `env_probe` only uses the network when
+  `check_discover=True`.
+- Dependency bounds added to `mcp/requirements.txt` and `pyproject.toml`;
+  unused `scikit-learn` removed from portable inference requirements.
+
+### Added
+
+- Smoke-test coverage for RouteSpec consistency, stderr preservation,
+  compact/report behavior, export path guard, argv safety, NARX feature order,
+  LTI exact discretization, LPV OOD guard and `compare_dynamic` missing status.
+- GitHub Actions CI workflow running compile checks, a syntax/undefined-name
+  lint gate and the full smoke suite.
+- `pyproject.toml` with dependency bounds and ruff configuration.
+
+### Verified
+
+- `python -m compileall -q mcp scripts` passed.
+- `python -m pyflakes mcp scripts` passed with no findings.
+- Full synthetic smoke suite: **63/63 PASS**, including RouteSpec, stderr and
+  compact diagnostics, static legacy-field inference, NARX feature order,
+  exact LTI ZOH, LPV inputs/time and OOD guards, dynamic missing-metric status,
+  and Windows package re-export overwrite.
+
+## v0.11.0 - 2026-12-16（P1 endpoint fixes and documentation）
 
 ### Fixed (P1)
 
-- Merged 7 parallel route dicts into a single `RouteSpec` dataclass as single
-  source of truth; derived views retained for backward compatibility.
 - `_auto_route` fallback no longer defaults to Route D; returns None with
   guidance to provide explicit route.
 - Route D `min` feasibility now includes `PhysicsNeMo` (not just `torch`).
 - `plan_training` commands changed from shell strings to argv arrays
   (`docker_argv` / `native_argv`) to prevent injection.
-- Compact output strips `None` fields via `_compact()` utility.
 
-### Fixed (P2)
+### Changed
 
 - SKILL.md description rewritten with trigger phrases and explicit out-of-scope
   statement.
-- References loading guide added to SKILL.md and `references/REFERENCES_LOADING.md`.
+- References loading guide added (initially duplicated in SKILL.md and
+  `references/REFERENCES_LOADING.md`).
+
+### Note
+
+- The RouteSpec single-source refactor and broader compact-output cleanup were
+  planned for this tag but did not land until v0.12.0. `_compact()` was used
+  only by `plan_training` in this version.
 
 ### Verified
 
 - 49/49 smoke tests passed.
+
+## v0.10.9 - 2026-12-16（P0 hardening）
+
+### Fixed
+
+- Windows-safe temporary directories (`mkdtemp` instead of
+  `NamedTemporaryFile`) and default tool outputs moved out of source data
+  directories.
+- `_run` split stdout/stderr, `compute_ansys_rom` gained `response_format`,
+  and `env_probe` compact output restored `install_commands`.
+- Removed default network access from `env_probe`; the GitHub check is opt-in
+  via `check_discover=True`.
+- Whitelisted `package_type` values to prevent path injection; removed dead
+  compact-output code.
+
+### Added
+
+- Apache-2.0 `LICENSE`.
 
 ## v0.10.0 - 2026-12-15（Scope Reset / Portable Surrogate Package）
 

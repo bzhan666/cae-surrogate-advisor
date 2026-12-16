@@ -86,22 +86,42 @@ def compare_dynamic(result: dict, validation: list[str]) -> list[dict]:
         for header in result.get("official_roms", [])
         for case in header.get("cases", [])
     }
-    model = result.get("selected_model") or result.get("quadratic_narx") or {}
-    narx = model.get("scenarios", {})
+    selected = result.get("selected_model") or result.get("quadratic_narx") or {}
+    narx = selected.get("scenarios", {})
     for name in validation:
         vendor = vendor_rows.get(name, {})
-        model = narx.get(name, {})
-        if not vendor or not model:
+        model_metrics = narx.get(name, {})
+        missing = []
+        if not vendor:
+            missing.append("vendor")
+        if not model_metrics:
+            missing.append("open_source")
+        if missing:
+            rows.append({
+                "scenario": name,
+                "status": (
+                    "missing_" + "_and_".join(missing)
+                    if len(missing) > 1 else f"missing_{missing[0]}"
+                ),
+                "missing": missing,
+                "vendor_relErr": vendor.get("relErr"),
+                "vendor_maxAbs": vendor.get("maxAbs"),
+                "open_source_relL2": model_metrics.get("relL2_max"),
+                "open_source_max_abs": model_metrics.get("max_abs"),
+                "stable": model_metrics.get("stable"),
+                "diverged": model_metrics.get("diverged"),
+            })
             continue
         rows.append({
             "scenario": name,
+            "status": "compared",
             "vendor_relErr": vendor.get("relErr"),
             "vendor_maxAbs": vendor.get("maxAbs"),
-            "open_source_relL2": model.get("relL2_max"),
-            "open_source_relL2_percent": 100.0 * model.get("relL2_max", 0.0),
-            "open_source_max_abs": model.get("max_abs"),
-            "stable": model.get("stable"),
-            "diverged": model.get("diverged"),
+            "open_source_relL2": model_metrics.get("relL2_max"),
+            "open_source_relL2_percent": 100.0 * model_metrics.get("relL2_max", 0.0),
+            "open_source_max_abs": model_metrics.get("max_abs"),
+            "stable": model_metrics.get("stable"),
+            "diverged": model_metrics.get("diverged"),
         })
     return rows
 
@@ -209,7 +229,12 @@ def main() -> None:
         "package_type": package_type,
         "returncode": execution["returncode"],
         "compact": execution.get("compact"),
-        "official_comparison_count": len(comparison),
+        "official_comparison_count": sum(
+            1 for row in comparison if row.get("status") == "compared"
+        ),
+        "official_comparison_missing": sum(
+            1 for row in comparison if row.get("status", "compared") != "compared"
+        ),
         "exported": bool(export and export.get("returncode") == 0),
         "portable_model": portable_model,
     }, allow_nan=False))

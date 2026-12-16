@@ -15,6 +15,32 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from route_specs import (  # noqa: E402
+    ROUTE_ALTERNATIVE_PACKAGES,
+    ROUTE_ARCHITECTURE,
+    ROUTE_IMPLEMENTATION_RECIPES,
+    ROUTE_LIBRARIES,
+    ROUTE_LIBRARIES_DETAIL,
+    ROUTE_PRIMARY_PACKAGES,
+    ROUTE_REQUIREMENTS,
+    ROUTE_SPECS,
+    RouteSpec,
+)
+
+__all__ = [
+    "ROUTE_ALTERNATIVE_PACKAGES",
+    "ROUTE_ARCHITECTURE",
+    "ROUTE_IMPLEMENTATION_RECIPES",
+    "ROUTE_LIBRARIES",
+    "ROUTE_LIBRARIES_DETAIL",
+    "ROUTE_PRIMARY_PACKAGES",
+    "ROUTE_REQUIREMENTS",
+    "ROUTE_SPECS",
+    "RouteSpec",
+]
 
 try:
     from mcp.server.fastmcp import FastMCP as _ServerClass
@@ -122,8 +148,8 @@ def _library_status() -> dict:
     return out
 
 
-def _run(args: list[str], timeout: int = 3600) -> tuple[int, str]:
-    """Run a local analysis process and return its combined output."""
+def _run(args: list[str], timeout: int = 3600) -> tuple[int, str, str]:
+    """Run a local process and return (returncode, stdout, stderr)."""
     try:
         proc = subprocess.run(
             args,
@@ -151,101 +177,10 @@ def _compact(data: dict) -> dict:
     return {k: v for k, v in data.items() if v is not None}
 
 
-# --------------------------------------------------------------------------
-# route feasibility
-# --------------------------------------------------------------------------
-ROUTE_REQUIREMENTS = {
-    "A": {"min": ["numpy"], "optimal": ["numpy"]},
-    "B": {"min": ["numpy", "EZyRB"], "optimal": ["numpy", "EZyRB", "OpenTURNS"]},
-    "C": {"min": ["numpy", "PyDMD"], "optimal": ["numpy", "PyDMD"]},
-    "D": {
-        "min": ["numpy", "torch", "PhysicsNeMo"],
-        "optimal": ["numpy", "torch", "PhysicsNeMo", "pyvista"],
-    },
-    "E": {"min": ["numpy"], "optimal": ["numpy", "SMT"]},
-    "F": {"min": ["numpy", "pyMOR"], "optimal": ["numpy", "pyMOR"]},
-}
-
-ROUTE_LIBRARIES = {
-    "A": {"primary": "numpy lstsq", "alternatives": []},
-    "B": {"primary": "EZyRB (POD + RBF/Kriging/MLP)",
-          "alternatives": ["OpenTURNS (KL + PCE)", "SMT (PODI)"]},
-    "C": {"primary": "PyDMD", "alternatives": ["modred"]},
-    "D": {"primary": "PhysicsNeMo (MGN/BSMS/Transolver)",
-          "alternatives": ["NeuralOperator", "DeepXDE"]},
-    "E": {"primary": "SMT (kriging/RBF/PCE)", "alternatives": ["sklearn", "XGBoost"]},
-    "F": {"primary": "pyMOR", "alternatives": ["libROM (MPI-parallel, MFEM)"]},
-}
-
-ROUTE_PRIMARY_PACKAGES = {
-    "A": [],
-    "B": ["EZyRB"],
-    "C": ["PyDMD"],
-    "D": ["PhysicsNeMo", "torch"],
-    "E": ["SMT"],
-    "F": ["pyMOR"],
-}
-
-ROUTE_ALTERNATIVE_PACKAGES = {
-    "A": [],
-    "B": ["SMT", "OpenTURNS"],
-    "C": ["scipy"],
-    "D": [],
-    "E": ["scikit-learn", "XGBoost"],
-    "F": [],
-}
-
-ROUTE_IMPLEMENTATION_RECIPES = {
-    "A": [
-        "Assemble the train-only design matrix [1, standardized inputs].",
-        "Fit fields with numpy.linalg.lstsq and store coefficients plus "
-        "standardization metadata.",
-        "Validate on the producer test split and ship the basis directly.",
-    ],
-    "B": [
-        "Stack training snapshots into a field matrix and compute POD modes, "
-        "choosing rank by held-out reconstruction error.",
-        "Project each training field to modal coefficients.",
-        "Fit RBF, Kriging or MLP coefficient regressors with EZyRB.",
-        "Reconstruct held-out fields and report coefficient, field and peak "
-        "errors separately.",
-    ],
-    "C": [
-        "Arrange snapshots as time or frequency x spatial channels and retain "
-        "the producer scenario split.",
-        "Use PyDMD for DMD, DMDc, PiDMD or ParametricDMD, or use scipy/vector "
-        "fitting for FRF and input-output data.",
-        "Validate complete held-out trajectories, including phase, amplitude "
-        "and long-horizon stability.",
-        "Export the modal operator and interpolation metadata with the ROM.",
-    ],
-    "D": [
-        "Convert the CAE package to the graph, point-cloud or structured "
-        "tensor schema expected by the selected PhysicsNeMo example.",
-        "Start from the official example or validated recipe before changing "
-        "architecture.",
-        "Use train-only normalization, per-case physical relative loss and "
-        "hard boundary-condition enforcement where applicable.",
-        "Export a checkpoint and ONNX artifact, then run field, peak, latency "
-        "and OOD acceptance checks.",
-    ],
-    "E": [
-        "Fit a term-selected polynomial baseline before a larger learner.",
-        "Fit SMT Kriging/RBF/PCE, or compare scikit-learn GPR and XGBoost.",
-        "Use cross-validation or the producer split and report absolute error "
-        "at zero/near-zero outputs.",
-        "Add uncertainty or conformal intervals before deployment decisions.",
-    ],
-    "F": [
-        "Expose the high-fidelity operator or matrices through a pyMOR "
-        "discretization/model wrapper.",
-        "Build a POD-Galerkin or LSPG reduced model and choose modes with "
-        "held-out error.",
-        "Add DEIM, GNAT or ECSW hyper-reduction for nonlinear terms.",
-        "Check the estimator or projection residual plus the reconstructed "
-        "full-field error.",
-    ],
-}
+def _combine_output(stdout: str, stderr: str) -> str:
+    """Join non-empty stdout and stderr while preserving stream boundaries."""
+    parts = [part.rstrip() for part in (stdout, stderr) if part and part.strip()]
+    return "\n".join(parts)
 
 
 def route_feasibility() -> dict:
@@ -397,7 +332,8 @@ def env_probe(response_format: str = "compact", check_discover: bool = False) ->
     if response_format == "compact":
         missing = [name for name, status in result["libraries"].items()
                    if not status.get("installed")]
-        return {
+        gpu_compact = _compact(gpu) if isinstance(gpu, dict) else gpu
+        compact = {
             "python": result["python"],
             "missing_libraries": missing,
             "install_commands": [
@@ -405,10 +341,12 @@ def env_probe(response_format: str = "compact", check_discover: bool = False) ->
             ],
             "routes_feasible": [route for route, status in result["route_feasibility"].items()
                                 if status.get("feasible")],
-            "gpu": result["gpu"],
+            "gpu": gpu_compact,
             "solvers_on_path": result["solvers_on_path"],
             "docker_available": result["docker_available"],
+            "physicsnemo_discover_skill": result.get("physicsnemo_discover_skill"),
         }
+        return _compact(compact)
     return result
 
 
@@ -423,9 +361,8 @@ def _check_discover_skill_version() -> dict | None:
     try:
         import urllib.request
         url = "https://raw.githubusercontent.com/NVIDIA/physicsnemo/main/skills/physicsnemo-discover/SKILL.md"
-        req = urllib.request.Request(url, method="HEAD")
-        resp = urllib.request.urlopen(req, timeout=5)
-        remote_data = urllib.request.urlopen(url, timeout=10).read()
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            remote_data = resp.read()
         remote_hash = _hl.sha256(remote_data).hexdigest()
         if local_hash != remote_hash:
             return {
@@ -653,9 +590,14 @@ def _g0_audit_impl(path: str) -> dict:
         out["evidence"] = ev
         return out
     if kind == "ansys_twin_builder":
-        rc, txt, _stderr = _run([sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
-                        "--dir", str(p)])
-        return {"kind": kind, "evidence": ev, "returncode": rc, "report": txt[-8000:]}
+        rc, txt, stderr = _run([sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
+                                "--dir", str(p)])
+        return {
+            "kind": kind,
+            "evidence": ev,
+            "returncode": rc,
+            "report": _combine_output(txt, stderr)[-8000:],
+        }
     if kind == "format_adapter":
         rc, txt, _stderr = _run([
             sys.executable,
@@ -668,7 +610,7 @@ def _g0_audit_impl(path: str) -> dict:
             "format": ev["format"],
             "evidence": ev,
             "returncode": rc,
-            "report": (txt + ("\n" + _stderr if _stderr.strip() else ""))[-8000:],
+            "report": _combine_output(txt, _stderr)[-8000:],
             "next_step": (
                 "export CGNS to VTU before G1"
                 if ev["format"] == "cgns"
@@ -770,7 +712,7 @@ def g0_audit(path: str, response_format: str = "compact") -> dict:
         if result.get("report"):
             result["report_tail"] = result["report"][-4000:]
         return result
-    compact = {key: value for key, value in result.items() if key != "report"}
+    compact = _compact({key: value for key, value in result.items() if key != "report"})
     if result.get("report"):
         compact["report_head"] = result["report"][:1800]
     return compact
@@ -825,7 +767,8 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
     ]
     if kind not in ("scalar", "ansys_response_surface"):
         args += ["--svd-max", str(svd_max)]
-    returncode, txt, _g1_stderr = _run(args, timeout=timeout)
+    returncode, txt, g1_stderr = _run(args, timeout=timeout)
+    combined = _combine_output(txt, g1_stderr)
 
     if re.search(r"VERDICT:\s*N/A", txt):
         verdict = "N/A"
@@ -890,10 +833,15 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
         "match_distance_max": match_max,
         "contaminated_by_matching_error":
             "contaminated by matching error" in txt,
-        "report_tail": txt[-4000:] if response_format == "report" else None,
+        "report_tail": combined[-4000:] if response_format == "report" else None,
     }
-    if response_format != "report":
-        result["report_head"] = txt[:1800] if verdict in ("ERROR", None) else txt[-600:]
+    if response_format == "report":
+        return result
+    result = _compact(result)
+    if combined:
+        result["report_head"] = (
+            combined[:1800] if verdict in ("ERROR", None) else combined[-600:]
+        )
     return result
 
 
@@ -956,50 +904,18 @@ def convert_format(source: str, output: str = None,
                 "error": f"unsupported output extension: {suffix or '<none>'}",
                 "supported_outputs": [".vtu", ".npz"],
             }
-    rc, txt, _stderr = _run(args, timeout=600)
-    lines = [l for l in txt.splitlines() if l.strip()]
+    rc, txt, stderr = _run(args, timeout=600)
+    combined = _combine_output(txt, stderr)
+    lines = [line for line in combined.splitlines() if line.strip()]
+    report_lines = lines[-30:] if response_format == "report" or rc != 0 else lines[:8]
     result = {
         "source": str(source_path),
         "resolved_format": resolved_format,
         "output": str(Path(output).expanduser()) if output else None,
         "returncode": rc,
-        "report": "\n".join(lines[-30:]) if response_format == "report" else
-                  "\n".join(lines[:8]),
+        "report": "\n".join(report_lines),
     }
-    return result
-
-
-# --------------------------------------------------------------------------
-# tool 5: training plan (route-aware, library-aware)
-# --------------------------------------------------------------------------
-ROUTE_ARCHITECTURE = {
-    "A": "linear basis (no training needed - ship the G1 basis)",
-    "B": "POD + RBF/Kriging/MLP coefficient regression",
-    "C": "DMD / Koopman modal decomposition + time continuation",
-    "D": "neural operator (MGN / Transolver / BSMS on PhysicsNeMo)",
-    "E": "scalar response surface (kriging / XGBoost)",
-    "F": "projection ROM (POD-Galerkin + hyper-reduction)",
-}
-
-ROUTE_LIBRARIES_DETAIL = {
-    "A": {"primary": "numpy lstsq", "install": "pip install numpy",
-          "docker_needed": False},
-    "B": {"primary": "EZyRB (POD + RBF/Kriging/MLP)",
-          "install": "pip install ezyrb",
-          "alternatives": "OpenTURNS (KL+PCE), SMT (PODI)",
-          "docker_needed": False},
-    "C": {"primary": "PyDMD", "install": "pip install pydmd",
-          "alternatives": "modred", "docker_needed": False},
-    "D": {"primary": "PhysicsNeMo (MGN/BSMS/Transolver)",
-          "install": "pip install nvidia-physicsnemo",
-          "docker_needed": True,
-          "docker_image": "nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
-          "alternatives": "DeepXDE, NeuralOperator"},
-    "E": {"primary": "SMT (kriging/RBF/PCE)", "install": "pip install smt",
-          "alternatives": "sklearn, XGBoost", "docker_needed": False},
-    "F": {"primary": "pyMOR", "install": "pip install pymor",
-          "alternatives": "libROM (MPI-parallel, MFEM)", "docker_needed": False},
-}
+    return result if response_format == "report" else _compact(result)
 
 
 def _resolve_config(config: str) -> Path:
@@ -1377,7 +1293,6 @@ def _plan_training_impl(g1_config: str, route: str = "",
     }
     sample_counts = _count_training_samples(cfg_path, cfg)
     n_train = sample_counts["n_train"]
-    n_test = sample_counts["n_test"]
     n_params = _count_input_parameters(cfg_path, cfg)
     ratio = (
         round(n_train / n_params, 2)
@@ -1536,6 +1451,13 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
     package_type = package_type.lower() or "auto"
     if package_type not in ("auto", "dynamic", "lti", "lpv"):
         return {"error": f"invalid package_type: {package_type!r}; must be auto/dynamic/lti/lpv"}
+    if export and not output:
+        return {
+            "error": (
+                "export=True requires an explicit output path; refusing to write "
+                "a deliverable package into the system temp directory"
+            )
+        }
     if not output:
         tmp_dir = Path(tempfile.mkdtemp(prefix="cae_rom_"))
         output = str(tmp_dir / f"{package_type}_result.json")
@@ -1571,6 +1493,7 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
         compact = json.loads(stdout)
     except Exception:
         compact = None
+    diagnostic = _combine_output(stdout, stderr)
     result = {
         "package_type": package_type,
         "returncode": returncode,
@@ -1581,10 +1504,14 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
             str(Path(export_dir) / "model" / "selected_model.npz")
             if export and (Path(export_dir) / "model" / "selected_model.npz").is_file() else None
         ),
-        "report_tail": None if returncode == 0 else f"{stdout[-2000:]}\n--- stderr ---\n{stderr[-1000:]}",
+        "report_tail": None if returncode == 0 else diagnostic[-3000:],
     }
     if response_format == "compact":
-        result.pop("report_tail", None)
+        if returncode == 0:
+            result.pop("report_tail", None)
+        else:
+            result["error_tail"] = result.pop("report_tail", "")
+        return _compact(result)
     return result
 
 

@@ -1,9 +1,9 @@
-"""End-to-end smoke tests for the G1 scripts and MCP companion (v0.7).
+"""End-to-end smoke tests for the scripts and MCP companion (v0.12).
 
     python scripts/tests/run_smoke_tests.py [--workdir DIR] [--keep]
 
 Builds synthetic datasets with make_fixtures.py, runs the shipped scripts as
-subprocesses and checks every verdict branch:
+subprocesses and checks the current end-to-end contract:
 
   audit       --audit prints the G0 report and does not fit
   linear      EXACT affine/linear map (max per-field relL2 < 1e-3)
@@ -16,11 +16,15 @@ subprocesses and checks every verdict branch:
   ARX         route_c_arx.py: deterministic multi-input sequential simulation
   ansys       ansys_g0_audit.py: Static ROM + Dynamic ROM layouts
   adapters    format_adapters.py: TFRecord and MultiBlock leaf export
+  packages    Dynamic, LTI, LPV and static portable-model inference
+  numerics    NARX feature order, exact LTI ZOH, LPV domain guard
+  compare     Dynamic vendor/open-source missing-metric status
   geometry    NOT linear + match-distance gate (SKIPPED without scipy)
-  mcp         direct tool calls: G0/G1 parsing, format dispatch, planning
+  mcp         RouteSpec, diagnostics, compact/export guards, format dispatch,
+              planning argv arrays and six-tool registration
 
 Exits 0 when every check passes, 1 otherwise. Needs numpy + pyvista; scipy
-only for the geometry case.
+for the geometry, LTI ZOH and LPV inference cases.
 """
 import argparse
 import asyncio
@@ -38,6 +42,7 @@ SCRIPTS = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 import make_fixtures  # noqa: E402
+import surrogate_inference as surrogate_inf  # noqa: E402
 
 results = []
 
@@ -78,6 +83,97 @@ def main():
     mcp_mod = importlib.util.module_from_spec(mcp_spec)
     mcp_spec.loader.exec_module(mcp_mod)
     cfg = {k: str(v / "config.json") for k, v in fx.items() if v is not None}
+
+    from dataclasses import FrozenInstanceError
+    route_views_ok = True
+    for route, spec in mcp_mod.ROUTE_SPECS.items():
+        detail = {
+            "primary": spec.primary,
+            "install": spec.install,
+            "docker_needed": spec.docker_needed,
+        }
+        if spec.library_alternatives:
+            detail["alternatives"] = ", ".join(spec.library_alternatives)
+        if spec.docker_image:
+            detail["docker_image"] = spec.docker_image
+        route_views_ok = route_views_ok and all((
+            mcp_mod.ROUTE_REQUIREMENTS[route] == {
+                "min": list(spec.min_packages),
+                "optimal": list(spec.optimal_packages),
+            },
+            mcp_mod.ROUTE_LIBRARIES[route] == {
+                "primary": spec.primary,
+                "alternatives": list(spec.library_alternatives),
+            },
+            mcp_mod.ROUTE_PRIMARY_PACKAGES[route] == list(spec.primary_packages),
+            mcp_mod.ROUTE_ALTERNATIVE_PACKAGES[route] == list(spec.alternative_packages),
+            mcp_mod.ROUTE_IMPLEMENTATION_RECIPES[route] == list(spec.implementation_recipe),
+            mcp_mod.ROUTE_ARCHITECTURE[route] == spec.architecture,
+            mcp_mod.ROUTE_LIBRARIES_DETAIL[route] == detail,
+        ))
+    route_frozen = False
+    try:
+        next(iter(mcp_mod.ROUTE_SPECS.values())).primary = "changed"
+    except FrozenInstanceError:
+        route_frozen = True
+    check("RouteSpec single source + frozen", route_frozen and route_views_ok)
+
+    run_rc, run_stdout, run_stderr = mcp_mod._run([
+        sys.executable, "-c",
+        "import sys; print('stdout-line'); print('stderr-line', file=sys.stderr); sys.exit(3)",
+    ], timeout=30)
+    check(
+        "mcp _run triple + stream combine",
+        run_rc == 3
+        and run_stdout.strip() == "stdout-line"
+        and run_stderr.strip() == "stderr-line"
+        and mcp_mod._combine_output(run_stdout, run_stderr) == "stdout-line\nstderr-line"
+        and mcp_mod._combine_output("", "\n") == "",
+    )
+
+    original_run = mcp_mod._run
+    try:
+        mcp_mod._run = lambda *args, **kwargs: (1, "", "diagnostic boom")
+        failed_g0 = mcp_mod.g0_audit(str(fx["static_rom"]))
+        failed_g1 = mcp_mod.g1_linearity(
+            cfg["linear"], output=str(work / "failed_g1_basis.npz")
+        )
+        failed_rom = mcp_mod.compute_ansys_rom(
+            path=str(fx["dynamic_rom"]),
+            output=str(work / "failed_rom_result.json"),
+        )
+    finally:
+        mcp_mod._run = original_run
+    check(
+        "mcp stderr preserved in g0/g1 diagnostics",
+        "diagnostic boom" in failed_g0.get("report_head", "")
+        and failed_g1.get("verdict") == "ERROR"
+        and "diagnostic boom" in failed_g1.get("report_head", ""),
+    )
+    check(
+        "mcp compute failure compact keeps error_tail",
+        failed_rom.get("returncode") == 1
+        and "diagnostic boom" in failed_rom.get("error_tail", "")
+        and "report_tail" not in failed_rom,
+    )
+
+    original_discover_check = mcp_mod._check_discover_skill_version
+    try:
+        mcp_mod._check_discover_skill_version = lambda: {
+            "local_sha256": "abc123", "sync_needed": False,
+        }
+        discover_probe = mcp_mod.env_probe("compact", check_discover=True)
+    finally:
+        mcp_mod._check_discover_skill_version = original_discover_check
+    plain_probe = mcp_mod.env_probe("compact", check_discover=False)
+    check(
+        "mcp compact env_probe + discover retention",
+        "physicsnemo_discover_skill" not in plain_probe
+        and discover_probe.get("physicsnemo_discover_skill") == {
+            "local_sha256": "abc123", "sync_needed": False,
+        }
+        and mcp_mod._compact({"keep": 1, "drop": None}) == {"keep": 1},
+    )
 
     rc, out = run([lin, "--config", cfg["linear"], "--audit"])
     check("audit", rc == 0 and "audit-only mode" in out and "numeric rank" in out)
@@ -129,6 +225,62 @@ def main():
     check("scalar constant -> N/A", rc == 0 and "VERDICT: N/A" in out)
 
     import numpy as np
+    have_scipy = importlib.util.find_spec("scipy") is not None
+    poly2 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 2)
+    poly3 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 3)
+    check(
+        "portable NARX polynomial feature order",
+        np.allclose(poly2, [[2.0, 3.0, 4.0, 6.0, 9.0]])
+        and np.allclose(poly3, [[2.0, 3.0, 4.0, 6.0, 9.0, 8.0, 12.0, 18.0, 27.0]]),
+    )
+
+    static_pkg = work / "static_inference_pkg"
+    static_model_dir = static_pkg / "model"
+    static_model_dir.mkdir(parents=True, exist_ok=True)
+    (static_model_dir / "selected_model.json").write_text(json.dumps({
+        "model_type": "affine_field_basis",
+        "input_names": ["x1", "x2"],
+        "field_name": "legacy_field",
+        "n_points": 2,
+        "affine": True,
+        "active_inputs": [True, True],
+    }), encoding="utf8")
+    np.savez_compressed(
+        static_model_dir / "selected_model.npz",
+        mu_mean=np.zeros(2),
+        mu_std=np.ones(2),
+        B=np.asarray([[1.0, 2.0, 3.0, 4.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
+    )
+    static_prediction = surrogate_inf.predict(
+        static_pkg, {"inputs": {"x1": [2.0], "x2": [3.0]}},
+    )
+    check(
+        "portable static inference legacy field fallback",
+        static_prediction.get("finite") is True
+        and static_prediction.get("shape") == [1, 4]
+        and static_prediction.get("outputs", {}).get("legacy_field")
+        == [[1.0, 2.0], [3.0, 4.0]],
+    )
+
+    if have_scipy:
+        from scipy.linalg import expm
+
+        zoh_a = np.asarray([[-2.0, 1.0], [0.0, -0.5]])
+        zoh_b = np.asarray([[1.0], [2.0]])
+        zoh_dt = 0.15
+        zoh_ad, zoh_bd = surrogate_inf.discretize_zoh(zoh_a, zoh_b, zoh_dt)
+        zoh_block = np.zeros((3, 3))
+        zoh_block[:2, :2] = zoh_a * zoh_dt
+        zoh_block[:2, 2:] = zoh_b * zoh_dt
+        zoh_reference = expm(zoh_block)
+        zoh_error = max(
+            float(np.max(np.abs(zoh_ad - zoh_reference[:2, :2]))),
+            float(np.max(np.abs(zoh_bd - zoh_reference[:2, 2:]))),
+        )
+        check("portable LTI exact ZOH", zoh_error < 1e-12, f"max {zoh_error:.2e}")
+    else:
+        print("SKIP  portable LTI exact ZOH (scipy not installed)", flush=True)
+
     rows = [l.split() for l in
             (fx["scalar_linear"] / "scalar_V.data").read_text(encoding="utf8").splitlines()
             if l.strip() and not l.strip().startswith("#")]
@@ -220,7 +372,6 @@ def main():
           f"deg1={m_deg1.group(1) if m_deg1 else '?'} deg3={m_deg3.group(1) if m_deg3 else '?'}")
 
     run_rom = str(SCRIPTS / "run_rom_case.py")
-    exporter = str(SCRIPTS / "export_rom_model.py")
     rc, out = run([
         run_rom, "--root", str(fx["dynamic_rom"]), "--package-type", "auto",
         "--train", "scenario1,scenario2", "--validation", "scenario3",
@@ -245,6 +396,55 @@ def main():
           and narx["diverged"] is False
           and dynamic_result.get("selected_deployable") is True)
 
+    from export_surrogate_package import export_package
+    reexport = export_package(
+        Path(dynamic_run["result_path"]), work / "export_dynamic",
+    )
+    check(
+        "portable package re-export overwrites",
+        reexport.get("kind") == "dynamic"
+        and (work / "export_dynamic/model/selected_model.json").is_file()
+        and (work / "export_dynamic/model/selected_model.npz").is_file(),
+    )
+    inference_requirements = (
+        work / "export_dynamic/inference/requirements.txt"
+    ).read_text(encoding="utf8")
+    check(
+        "portable inference requirements omit sklearn",
+        "numpy" in inference_requirements
+        and "scipy" in inference_requirements
+        and "scikit-learn" not in inference_requirements,
+    )
+
+    from run_rom_case import compare_dynamic as compare_dynamic_rows
+    comparison_rows = compare_dynamic_rows({
+        "official_roms": [{
+            "cases": [{"scenario": "vendor_only", "relErr": 0.1, "maxAbs": 2.0}],
+        }],
+        "selected_model": {
+            "scenarios": {
+                "open_only": {
+                    "relL2_max": 0.2, "max_abs": 1.0,
+                    "stable": True, "diverged": False,
+                },
+            },
+        },
+    }, ["vendor_only", "open_only", "missing_both"])
+    comparison_status = {
+        row["scenario"]: (row.get("status"), row.get("missing"))
+        for row in comparison_rows
+    }
+    check(
+        "dynamic comparison reports missing metrics",
+        comparison_status == {
+            "vendor_only": ("missing_open_source", ["open_source"]),
+            "open_only": ("missing_vendor", ["vendor"]),
+            "missing_both": (
+                "missing_vendor_and_open_source", ["vendor", "open_source"],
+            ),
+        },
+    )
+
     rc, out = run([
         run_rom, "--root", str(fx["lti_tdvf"]), "--package-type", "auto",
         "--zero-tolerance", "0.002",
@@ -255,6 +455,7 @@ def main():
     lti_result = json.loads(Path(lti_run["result_path"]).read_text(encoding="utf8"))
     check("unified LTI/TDVF + portable Modelica export",
           rc == 0
+          and lti_run.get("export", {}).get("returncode") == 0
           and lti_result["retained_channels"] == 4
           and lti_result["retained_relL2_max"] < 1e-6
           and (work / "export_lti/model/LTI_ROM.mo").is_file()
@@ -307,6 +508,46 @@ def main():
           and lpv_uncertainty["source"].startswith("leave-one-scheduling-point-out")
           and all(item["rmse_delta_C"] is not None
                   for item in lpv_uncertainty["per_output"].values()))
+
+    with np.load(
+        work / "export_lpv/model/selected_model.npz", allow_pickle=False,
+    ) as lpv_package:
+        lpv_time = np.asarray(lpv_package["time"], dtype=float)
+        lpv_schedule_time = np.asarray(lpv_package["schedule_time"], dtype=float)
+    lpv_request = {
+        "inputs": {
+            "heat_a": np.ones(len(lpv_time)).tolist(),
+            "heat_b": np.full(len(lpv_time), 0.5).tolist(),
+        },
+        "time": lpv_time.tolist(),
+    }
+    lpv_prediction = surrogate_inf.predict(work / "export_lpv", lpv_request)
+    check(
+        "portable LPV generic inputs+time request",
+        lpv_prediction.get("finite") is True
+        and lpv_prediction.get("shape") == [len(lpv_time), 1]
+        and lpv_prediction.get("applicability", {}).get("status") == "in_domain",
+    )
+    ood_request = {
+        **lpv_request,
+        "schedule_time": lpv_schedule_time.tolist(),
+        "schedule_value": [3.0] * len(lpv_schedule_time),
+    }
+    ood_prediction = surrogate_inf.predict(work / "export_lpv", ood_request)
+    ood_rejected = False
+    try:
+        surrogate_inf.predict(
+            work / "export_lpv", {**ood_request, "ood_policy": "error"},
+        )
+    except ValueError as exc:
+        ood_rejected = "out-of-domain" in str(exc)
+    check(
+        "portable LPV out-of-domain guard",
+        ood_prediction.get("applicability", {}).get("status") == "out_of_domain"
+        and ood_prediction.get("applicability", {}).get("parameter_outside_steps")
+        == len(lpv_time)
+        and ood_rejected,
+    )
 
     rc, out = run([ansys_g1, "--config", str(fx["static_rom"] / "config.json")])
     check("ansys_g1 static rom (.rom split)",
@@ -421,18 +662,28 @@ def main():
           and plan["primary_library"]
           and plan["normalization"]
           and plan["gaps"])
-    entrypoint = work / "train.py"
+    entrypoint = work / "train & echo unsafe.py"
     entrypoint.write_text("# test-only training entrypoint\n", encoding="utf8")
     plan_with_entry = mcp_mod.plan_training(
         cfg["linear"], route="D", training_entrypoint=str(entrypoint),
     )
+    guarded_commands = plan_with_entry["commands"]
     check("mcp training command guard",
-          {"docker_argv", "native_argv"} <= set(plan_with_entry["commands"]))
+          {"docker_argv", "native_argv"} <= set(guarded_commands)
+          and isinstance(guarded_commands["docker_argv"], list)
+          and isinstance(guarded_commands["native_argv"], list)
+          and str(entrypoint) in guarded_commands["native_argv"])
     routes = mcp_mod.route_feasibility()
     check("mcp route install guidance",
           all("install_commands" in route for route in routes.values())
           and all("primary_packages" in route for route in routes.values())
           and "PhysicsNeMo" in routes["D"]["primary_packages"])
+    export_guard = mcp_mod.compute_ansys_rom(
+        path=str(fx["dynamic_rom"]), export=True,
+    )
+    check("mcp export requires explicit output",
+          "explicit output" in export_guard.get("error", "")
+          and "returncode" not in export_guard)
     mcp_rom = mcp_mod.compute_ansys_rom(
         path=str(fx["dynamic_rom"]), package_type="auto",
         train="scenario1,scenario2", validation="scenario3",
@@ -457,11 +708,6 @@ def main():
                   "convert_format", "plan_training", "compute_ansys_rom",
               ])
 
-    try:
-        import scipy  # noqa: F401
-        have_scipy = True
-    except ImportError:
-        have_scipy = False
     if not have_scipy:
         print("SKIP  geometry (scipy not installed)", flush=True)
     else:

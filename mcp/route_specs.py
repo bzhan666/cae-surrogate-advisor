@@ -1,0 +1,191 @@
+"""Single source of truth for surrogate routes A-F."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    min_packages: tuple[str, ...]
+    optimal_packages: tuple[str, ...]
+    primary: str
+    library_alternatives: tuple[str, ...]
+    primary_packages: tuple[str, ...]
+    alternative_packages: tuple[str, ...]
+    implementation_recipe: tuple[str, ...]
+    architecture: str
+    install: str
+    docker_needed: bool = False
+    docker_image: str | None = None
+
+
+ROUTE_SPECS: dict[str, RouteSpec] = {
+    "A": RouteSpec(
+        min_packages=("numpy",),
+        optimal_packages=("numpy",),
+        primary="numpy lstsq",
+        library_alternatives=(),
+        primary_packages=(),
+        alternative_packages=(),
+        implementation_recipe=(
+            "Assemble the train-only design matrix [1, standardized inputs].",
+            "Fit fields with numpy.linalg.lstsq and store coefficients plus "
+            "standardization metadata.",
+            "Validate on the producer test split and ship the basis directly.",
+        ),
+        architecture="linear basis (no training needed - ship the G1 basis)",
+        install="pip install numpy",
+    ),
+    "B": RouteSpec(
+        min_packages=("numpy", "EZyRB"),
+        optimal_packages=("numpy", "EZyRB", "OpenTURNS"),
+        primary="EZyRB (POD + RBF/Kriging/MLP)",
+        library_alternatives=("OpenTURNS (KL + PCE)", "SMT (PODI)"),
+        primary_packages=("EZyRB",),
+        alternative_packages=("SMT", "OpenTURNS"),
+        implementation_recipe=(
+            "Stack training snapshots into a field matrix and compute POD modes, "
+            "choosing rank by held-out reconstruction error.",
+            "Project each training field to modal coefficients.",
+            "Fit RBF, Kriging or MLP coefficient regressors with EZyRB.",
+            "Reconstruct held-out fields and report coefficient, field and peak "
+            "errors separately.",
+        ),
+        architecture="POD + RBF/Kriging/MLP coefficient regression",
+        install="pip install ezyrb",
+    ),
+    "C": RouteSpec(
+        min_packages=("numpy", "PyDMD"),
+        optimal_packages=("numpy", "PyDMD"),
+        primary="PyDMD",
+        library_alternatives=("modred",),
+        primary_packages=("PyDMD",),
+        alternative_packages=("scipy",),
+        implementation_recipe=(
+            "Arrange snapshots as time or frequency x spatial channels and retain "
+            "the producer scenario split.",
+            "Use PyDMD for DMD, DMDc, PiDMD or ParametricDMD, or use scipy/vector "
+            "fitting for FRF and input-output data.",
+            "Validate complete held-out trajectories, including phase, amplitude "
+            "and long-horizon stability.",
+            "Export the modal operator and interpolation metadata with the ROM.",
+        ),
+        architecture="DMD / Koopman modal decomposition + time continuation",
+        install="pip install pydmd",
+    ),
+    "D": RouteSpec(
+        min_packages=("numpy", "torch", "PhysicsNeMo"),
+        optimal_packages=("numpy", "torch", "PhysicsNeMo", "pyvista"),
+        primary="PhysicsNeMo (MGN/BSMS/Transolver)",
+        library_alternatives=("NeuralOperator", "DeepXDE"),
+        primary_packages=("PhysicsNeMo", "torch"),
+        alternative_packages=(),
+        implementation_recipe=(
+            "Convert the CAE package to the graph, point-cloud or structured "
+            "tensor schema expected by the selected PhysicsNeMo example.",
+            "Start from the official example or validated recipe before changing "
+            "architecture.",
+            "Use train-only normalization, per-case physical relative loss and "
+            "hard boundary-condition enforcement where applicable.",
+            "Export a checkpoint and ONNX artifact, then run field, peak, latency "
+            "and OOD acceptance checks.",
+        ),
+        architecture="neural operator (MGN / Transolver / BSMS on PhysicsNeMo)",
+        install="pip install nvidia-physicsnemo",
+        docker_needed=True,
+        docker_image="nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
+    ),
+    "E": RouteSpec(
+        min_packages=("numpy",),
+        optimal_packages=("numpy", "SMT"),
+        primary="SMT (kriging/RBF/PCE)",
+        library_alternatives=("sklearn", "XGBoost"),
+        primary_packages=("SMT",),
+        alternative_packages=("scikit-learn", "XGBoost"),
+        implementation_recipe=(
+            "Fit a term-selected polynomial baseline before a larger learner.",
+            "Fit SMT Kriging/RBF/PCE, or compare scikit-learn GPR and XGBoost.",
+            "Use cross-validation or the producer split and report absolute error "
+            "at zero/near-zero outputs.",
+            "Add uncertainty or conformal intervals before deployment decisions.",
+        ),
+        architecture="scalar response surface (kriging / XGBoost)",
+        install="pip install smt",
+    ),
+    "F": RouteSpec(
+        min_packages=("numpy", "pyMOR"),
+        optimal_packages=("numpy", "pyMOR"),
+        primary="pyMOR",
+        library_alternatives=("libROM (MPI-parallel, MFEM)",),
+        primary_packages=("pyMOR",),
+        alternative_packages=(),
+        implementation_recipe=(
+            "Expose the high-fidelity operator or matrices through a pyMOR "
+            "discretization/model wrapper.",
+            "Build a POD-Galerkin or LSPG reduced model and choose modes with "
+            "held-out error.",
+            "Add DEIM, GNAT or ECSW hyper-reduction for nonlinear terms.",
+            "Check the estimator or projection residual plus the reconstructed "
+            "full-field error.",
+        ),
+        architecture="projection ROM (POD-Galerkin + hyper-reduction)",
+        install="pip install pymor",
+    ),
+}
+
+
+def _derived_views() -> tuple[dict, dict, dict, dict, dict, dict, dict]:
+    requirements = {
+        route: {
+            "min": list(spec.min_packages),
+            "optimal": list(spec.optimal_packages),
+        }
+        for route, spec in ROUTE_SPECS.items()
+    }
+    libraries = {
+        route: {
+            "primary": spec.primary,
+            "alternatives": list(spec.library_alternatives),
+        }
+        for route, spec in ROUTE_SPECS.items()
+    }
+    primary_packages = {
+        route: list(spec.primary_packages) for route, spec in ROUTE_SPECS.items()
+    }
+    alternative_packages = {
+        route: list(spec.alternative_packages) for route, spec in ROUTE_SPECS.items()
+    }
+    recipes = {
+        route: list(spec.implementation_recipe)
+        for route, spec in ROUTE_SPECS.items()
+    }
+    architectures = {
+        route: spec.architecture for route, spec in ROUTE_SPECS.items()
+    }
+    details = {}
+    for route, spec in ROUTE_SPECS.items():
+        detail = {
+            "primary": spec.primary,
+            "install": spec.install,
+            "docker_needed": spec.docker_needed,
+        }
+        if spec.library_alternatives:
+            detail["alternatives"] = ", ".join(spec.library_alternatives)
+        if spec.docker_image:
+            detail["docker_image"] = spec.docker_image
+        details[route] = detail
+    return (
+        requirements, libraries, primary_packages, alternative_packages,
+        recipes, architectures, details,
+    )
+
+
+(
+    ROUTE_REQUIREMENTS,
+    ROUTE_LIBRARIES,
+    ROUTE_PRIMARY_PACKAGES,
+    ROUTE_ALTERNATIVE_PACKAGES,
+    ROUTE_IMPLEMENTATION_RECIPES,
+    ROUTE_ARCHITECTURE,
+    ROUTE_LIBRARIES_DETAIL,
+) = _derived_views()

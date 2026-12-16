@@ -12,8 +12,8 @@ aero on Ahmed body -> AeroGraphNet (MGN + BSMS MGN), official validation
 RRMSE MGN 0.21 / BSMS-L6 0.11. Only when no official pairing exists (or it
 does not fit the task shape) fall through to empirical routing below.
 
-**Mandatory delegation**: if the `physicsnemo-discover` skill is available in
-the environment, you MUST hand model / example / datapipe discovery to it -
+**Preferred delegation**: if the `physicsnemo-discover` skill is available in
+the environment, hand model / example / datapipe discovery to it first -
 it live-verifies paths and class names against the user's installed version.
 Do not duplicate its work and do not recommend a model from static references
 alone. If it is NOT installed, proceed with the static index above plus the

@@ -299,7 +299,6 @@ def build_response_surface(root):
 def build_dynamic_rom(root, n=51, seed=9):
     """Ansys Dynamic ROM layout: scenario_i/scenario_i_{exc,out}.csv."""
     root = Path(root)
-    rng = np.random.default_rng(seed)
     t = np.arange(n, dtype=float)
     for s in range(1, 4):
         d = root / f"scenario{s}"
@@ -320,7 +319,6 @@ def build_lti_tdvf(root, seed=18):
     """TDVF-style MIMO step-response package with two inputs and two outputs."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(seed)
     inputs = ["IGBT", "Diode"]
     outputs = ["IGBT_temp", "Diode_temp"]
     refs = [295.0, 300.0]
@@ -372,7 +370,6 @@ def build_lpv_thermal(root, seed=19):
     """Small LPV package with one scheduling parameter and synthetic truth."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(seed)
     inputs = ["heat_a", "heat_b"]
     outputs = ["out_temp"]
     parameters = [1.0, 2.0]

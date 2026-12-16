@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -101,7 +100,6 @@ def polynomial_narx(data: dict, train: list[str], validation: list[str],
     scale = np.where(raw.std(axis=0) == 0, 1.0, raw.std(axis=0))
     poly = PolynomialFeatures(degree=degree, include_bias=False)
     model = Ridge(alpha=alpha).fit(poly.fit_transform((raw - mean) / scale), target)
-    fit = {"mean": mean, "scale": scale, "poly": poly, "model": model}
     scenarios = {}
     for name in validation:
         scenario = data[name]
