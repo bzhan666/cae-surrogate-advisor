@@ -140,10 +140,10 @@ def _run(args: list[str], timeout: int = 3600) -> tuple[int, str]:
             stdout = stdout.decode("utf-8", errors="replace")
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace")
-        return 124, f"{stdout}{stderr}\nERROR: command timed out after {timeout}s"
+        return 124, stdout, f"{stderr}\nERROR: command timed out after {timeout}s"
     except OSError as exc:
-        return 127, f"ERROR: could not start analysis process: {exc}"
-    return proc.returncode, proc.stdout + proc.stderr
+        return 127, "", f"ERROR: could not start analysis process: {exc}"
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 # --------------------------------------------------------------------------
@@ -346,7 +346,7 @@ def _auto_route(g1_config):
     return {'route': None, 'reason': 'no route is feasible; install missing dependencies'}
 
 # --------------------------------------------------------------------------
-def env_probe(response_format: str = "compact") -> dict:
+def env_probe(response_format: str = "compact", check_discover: bool = False) -> dict:
     """Read-only Python/route/GPU availability probe."""
     libs = _library_status()
     routes = route_feasibility()
@@ -386,36 +386,26 @@ def env_probe(response_format: str = "compact") -> dict:
         "docker_available": docker,
         "docker_note": "optional - G1 scripts run natively with numpy+scipy+pyvista",
     }
-    # Check physicsnemo-discover skill version against GitHub main.
-    discover_status = _check_discover_skill_version()
-    if discover_status:
-        result["physicsnemo_discover_skill"] = discover_status
+    # Only check physicsnemo-discover version when explicitly requested (avoids network in default probe).
+    if check_discover:
+        discover_status = _check_discover_skill_version()
+        if discover_status:
+            result["physicsnemo_discover_skill"] = discover_status
     if response_format == "compact":
         missing = [name for name, status in result["libraries"].items()
                    if not status.get("installed")]
         return {
             "python": result["python"],
             "missing_libraries": missing,
+            "install_commands": [
+                LIBRARY_SPECS[name]["install"] for name in missing
+            ],
             "routes_feasible": [route for route, status in result["route_feasibility"].items()
                                 if status.get("feasible")],
             "gpu": result["gpu"],
             "solvers_on_path": result["solvers_on_path"],
             "docker_available": result["docker_available"],
         }
-        if discover_status:
-            result_compact = result.get("physicsnemo_discover_skill")
-            return_dict = {
-                "python": result["python"],
-                "missing_libraries": missing,
-                "routes_feasible": [route for route, status in result["route_feasibility"].items()
-                                    if status.get("feasible")],
-                "gpu": result["gpu"],
-                "solvers_on_path": result["solvers_on_path"],
-                "docker_available": result["docker_available"],
-            }
-            if discover_status.get("sync_needed"):
-                return_dict["physicsnemo_discover_warning"] = discover_status.get("message")
-            return return_dict
     return result
 
 
@@ -660,11 +650,11 @@ def _g0_audit_impl(path: str) -> dict:
         out["evidence"] = ev
         return out
     if kind == "ansys_twin_builder":
-        rc, txt = _run([sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
+        rc, txt, _stderr = _run([sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
                         "--dir", str(p)])
         return {"kind": kind, "evidence": ev, "returncode": rc, "report": txt[-8000:]}
     if kind == "format_adapter":
-        rc, txt = _run([
+        rc, txt, _stderr = _run([
             sys.executable,
             str(SCRIPTS / "format_adapters.py"),
             "--file", ev["file"],
@@ -675,7 +665,7 @@ def _g0_audit_impl(path: str) -> dict:
             "format": ev["format"],
             "evidence": ev,
             "returncode": rc,
-            "report": txt[-8000:],
+            "report": (txt + ("\n" + _stderr if _stderr.strip() else ""))[-8000:],
             "next_step": (
                 "export CGNS to VTU before G1"
                 if ev["format"] == "cgns"
@@ -823,10 +813,8 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
         basis_path = Path(output).expanduser().resolve()
         basis_path.parent.mkdir(parents=True, exist_ok=True)
     else:
-        with tempfile.NamedTemporaryFile(
-            prefix="cae_g1_", suffix=".npz", delete=True
-        ) as handle:
-            basis_path = Path(handle.name)
+        tmp_dir = tempfile.mkdtemp(prefix="cae_g1_")
+        basis_path = Path(tmp_dir) / "basis.npz"
 
     args = [
         sys.executable, str(script_path), "--config", str(cfg_path),
@@ -834,7 +822,7 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
     ]
     if kind not in ("scalar", "ansys_response_surface"):
         args += ["--svd-max", str(svd_max)]
-    returncode, txt = _run(args, timeout=timeout)
+    returncode, txt, _g1_stderr = _run(args, timeout=timeout)
 
     if re.search(r"VERDICT:\s*N/A", txt):
         verdict = "N/A"
@@ -965,7 +953,7 @@ def convert_format(source: str, output: str = None,
                 "error": f"unsupported output extension: {suffix or '<none>'}",
                 "supported_outputs": [".vtu", ".npz"],
             }
-    rc, txt = _run(args, timeout=600)
+    rc, txt, _stderr = _run(args, timeout=600)
     lines = [l for l in txt.splitlines() if l.strip()]
     result = {
         "source": str(source_path),
@@ -1535,15 +1523,18 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
                       zero_tolerance: float = 0.002,
                       lpv_method: str = "both", reference_map: str = "",
                       export: bool = False, output: str = "",
+                      response_format: str = "compact",
                       timeout: int = 1800) -> dict:
     """Auto-detect and compute a deterministic Dynamic/LTI/LPV ROM baseline."""
     source_path = Path(path).expanduser()
     if not source_path.exists():
         return {"error": f"path not found: {source_path}"}
     package_type = package_type.lower() or "auto"
+    if package_type not in ("auto", "dynamic", "lti", "lpv"):
+        return {"error": f"invalid package_type: {package_type!r}; must be auto/dynamic/lti/lpv"}
     if not output:
-        output = str(source_path / f"open_source_{package_type}_result.json") \
-            if source_path.is_dir() else str(source_path.parent / f"open_source_{package_type}_result.json")
+        tmp_dir = Path(tempfile.mkdtemp(prefix="cae_rom_"))
+        output = str(tmp_dir / f"{package_type}_result.json")
     output_path = Path(output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     args = ["--root", str(source_path), "--package-type", package_type,
@@ -1568,15 +1559,15 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
     if export:
         export_dir = str(output_path.parent / f"surrogate_package_{package_type}")
         args.extend(["--export-dir", export_dir])
-    returncode, text = _run(
+    returncode, stdout, stderr = _run(
         [sys.executable, str(SCRIPTS / "run_rom_case.py"), *args], timeout=timeout,
     )
     compact = None
     try:
-        compact = json.loads(text)
+        compact = json.loads(stdout)
     except Exception:
         compact = None
-    return {
+    result = {
         "package_type": package_type,
         "returncode": returncode,
         "output_path": str(output_path) if output_path.exists() else None,
@@ -1586,8 +1577,11 @@ def compute_ansys_rom(path: str, package_type: str = "auto",
             str(Path(export_dir) / "model" / "selected_model.npz")
             if export and (Path(export_dir) / "model" / "selected_model.npz").is_file() else None
         ),
-        "report_tail": None if returncode == 0 else text[-3000:],
+        "report_tail": None if returncode == 0 else f"{stdout[-2000:]}\n--- stderr ---\n{stderr[-1000:]}",
     }
+    if response_format == "compact":
+        result.pop("report_tail", None)
+    return result
 
 
 TOOLS = [

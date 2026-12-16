@@ -4,7 +4,7 @@ description: Audit finished CAE/CFD/FEA datasets, run linearity and ROM gates, r
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.10.4
+  version: 0.10.9
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
