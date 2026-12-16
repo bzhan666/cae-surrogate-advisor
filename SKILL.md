@@ -1,10 +1,18 @@
 ---
 name: cae-surrogate-advisor
-description: Audit finished CAE/CFD/FEA datasets, run linearity and ROM gates, route to open-source surrogate or ROM methods, compute deterministic local baselines, and compare against vendor ROMs when available.
+description: >
+  Use when the user asks to evaluate whether simulation/CAE/CFD/FEA data can
+  be used to build a surrogate model or ROM, asks which open-source algorithm
+  fits their data, or requests a deterministic local baseline or portable
+  model package. Typical triggers include: "can I replace this CFD run with a
+  surrogate?", "which ROM should I use for this data?", "compare against Twin
+  Builder ROM", "build a portable surrogate model". Do NOT use for real-time
+  sensor data ingestion, online state estimation, or full digital twin
+  runtime setup.
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.10.9
+  version: 0.11.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -75,6 +83,21 @@ asks for raw evidence.
 See `references/ROUTE_AND_DISCOVERY.md` for route selection rules and
 PhysicsNeMo model discovery policy (mandatory delegation to
 `physicsnemo-discover` skill for Route D).
+
+## References loading guide
+
+| Reference | Read when |
+|-----------|----------|
+| `G0_DATA_AUDIT.md` | User asks about data format, layout, or feasibility |
+| `G1_LINEARITY_ROM.md` | Running the linearity/superposition gate |
+| `G2_ROUTE_SELECTION.md` | Choosing between routes A-F after G1 |
+| `G2_POD_SURROGATE.md` | Route B implementation details |
+| `G3_NEURAL_ARCHITECTURE.md` | Route D model selection |
+| `G4_TRAINING_DISCIPLINE.md` | Acceptance criteria before deployment |
+| `PHYSICSNEMO_EXAMPLES.md` | Route D fallback (no physicsnemo-discover skill) |
+| `ROUTE_AND_DISCOVERY.md` | Route selection rules and model discovery policy |
+| `TUTORIALS_CLASSICAL.md` | User asks for EZyRB/pyMOR/PyDMD/SMT tutorials |
+| `CASE_STUDY_BOOM.md` / `CASE_STUDIES_EXTENDED.md` | User asks for prior validation evidence |
 
 Keep detailed explanations, case studies, and roadmap text out of the context
 unless the user asks for diagnosis or method selection.

@@ -427,7 +427,7 @@ def main():
         cfg["linear"], route="D", training_entrypoint=str(entrypoint),
     )
     check("mcp training command guard",
-          {"docker", "native"} <= set(plan_with_entry["commands"]))
+          {"docker_argv", "native_argv"} <= set(plan_with_entry["commands"]))
     routes = mcp_mod.route_feasibility()
     check("mcp route install guidance",
           all("install_commands" in route for route in routes.values())

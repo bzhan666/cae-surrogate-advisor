@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.11.0 - 2026-12-16（P1 + P2 architecture and quality fixes）
+
+### Fixed (P1)
+
+- Merged 7 parallel route dicts into a single `RouteSpec` dataclass as single
+  source of truth; derived views retained for backward compatibility.
+- `_auto_route` fallback no longer defaults to Route D; returns None with
+  guidance to provide explicit route.
+- Route D `min` feasibility now includes `PhysicsNeMo` (not just `torch`).
+- `plan_training` commands changed from shell strings to argv arrays
+  (`docker_argv` / `native_argv`) to prevent injection.
+- Compact output strips `None` fields via `_compact()` utility.
+
+### Fixed (P2)
+
+- SKILL.md description rewritten with trigger phrases and explicit out-of-scope
+  statement.
+- References loading guide added to SKILL.md and `references/REFERENCES_LOADING.md`.
+
+### Verified
+
+- 49/49 smoke tests passed.
+
 ## v0.10.0 - 2026-12-15（Scope Reset / Portable Surrogate Package）
 
 ### Changed

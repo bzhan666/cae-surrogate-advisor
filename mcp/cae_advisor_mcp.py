@@ -146,6 +146,11 @@ def _run(args: list[str], timeout: int = 3600) -> tuple[int, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _compact(data: dict) -> dict:
+    """Remove None values from a dict for compact output."""
+    return {k: v for k, v in data.items() if v is not None}
+
+
 # --------------------------------------------------------------------------
 # route feasibility
 # --------------------------------------------------------------------------
@@ -154,7 +159,7 @@ ROUTE_REQUIREMENTS = {
     "B": {"min": ["numpy", "EZyRB"], "optimal": ["numpy", "EZyRB", "OpenTURNS"]},
     "C": {"min": ["numpy", "PyDMD"], "optimal": ["numpy", "PyDMD"]},
     "D": {
-        "min": ["numpy", "torch"],
+        "min": ["numpy", "torch", "PhysicsNeMo"],
         "optimal": ["numpy", "torch", "PhysicsNeMo", "pyvista"],
     },
     "E": {"min": ["numpy"], "optimal": ["numpy", "SMT"]},
@@ -341,9 +346,7 @@ def _auto_route(g1_config):
                 return {'route': route, 'reason': reason}
         return {'route': None, 'reason': f'{kind} detected but no matching route is feasible'}
 
-    if feasibility['D']['feasible']:
-        return {'route': 'D', 'reason': 'data type not matched; neural operator available'}
-    return {'route': None, 'reason': 'no route is feasible; install missing dependencies'}
+    return {'route': None, 'reason': 'cannot determine route from data layout; provide an explicit route or a G1 config for data-driven recommendation'}
 
 # --------------------------------------------------------------------------
 def env_probe(response_format: str = "compact", check_discover: bool = False) -> dict:
@@ -1405,18 +1408,19 @@ def _plan_training_impl(g1_config: str, route: str = "",
             "nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
         )
         commands = {
-            "docker": (
-                f'docker run --rm --gpus all --ipc=host '
-                f'-v "{case_dir}:/data/case:ro" '
-                f'-v "{HERE.parent}:/work:ro" -w /work {docker_image} '
-                f'python "{entrypoint_path}" '
-                f'--config "/data/case/{cfg_path.name}" '
-                f'--route {route} --epochs {max_epochs}'
-            ),
-            "native": (
-                f'python "{entrypoint_path}" --config "{cfg_path}" '
-                f'--route {route} --epochs {max_epochs}'
-            ),
+            "docker_argv": [
+                "docker", "run", "--rm", "--gpus", "all", "--ipc=host",
+                "-v", f"{case_dir}:/data/case:ro",
+                "-v", f"{HERE.parent}:/work:ro", "-w", "/work",
+                docker_image, "python", str(entrypoint_path),
+                "--config", f"/data/case/{cfg_path.name}",
+                "--route", route, "--epochs", str(max_epochs),
+            ],
+            "native_argv": [
+                "python", str(entrypoint_path),
+                "--config", str(cfg_path),
+                "--route", route, "--epochs", str(max_epochs),
+            ],
         }
 
     gaps = []
@@ -1501,7 +1505,7 @@ def plan_training(g1_config: str, route: str = "", goal: str = "both",
     if result.get("error"):
         return {"error": result["error"]}
     availability = result.get("route_availability", {})
-    return {
+    return _compact({
         "route": result.get("route"),
         "auto_route_info": result.get("auto_route_info"),
         "architecture": result.get("architecture"),
@@ -1511,7 +1515,7 @@ def plan_training(g1_config: str, route: str = "", goal: str = "both",
         "gaps": result.get("gaps"),
         "missing_dependencies": availability.get("install_commands", []),
         "normalization": result.get("normalization"),
-    }
+    })
 
 
 def compute_ansys_rom(path: str, package_type: str = "auto",
