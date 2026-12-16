@@ -1,0 +1,14 @@
+{
+  "data_root": "/data/boom_box",
+  "manifest": "manifest.json",
+  "split_key": "split",
+  "cases": { "pattern": "samples/{sid}/fields.vtu" },
+  "inputs": { "type": "loads_json", "key": "q4_N" },
+  "field_arrays": ["U_m", "S_Pa"],
+  "mask_array": "far_field_mask",
+  "affine": true,
+  "derived": [
+    { "name": "von_mises", "type": "von_mises", "from": "S_Pa",
+      "order": ["xx", "yy", "zz", "xy", "yz", "xz"] }
+  ]
+}

@@ -1,0 +1,219 @@
+"""Detect and run an open-source Ansys ROM baseline from one case root."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+
+SCRIPTS = Path(__file__).resolve().parent
+
+
+def discover_dynamic(root: Path) -> Path | None:
+    candidates = []
+    for path in [root, *root.glob("*"), *root.glob("*/*")]:
+        if not path.is_dir():
+            continue
+        scenario_dirs = [
+            child for child in path.iterdir()
+            if child.is_dir()
+            and (child / f"{child.name}_exc.csv").is_file()
+            and (child / f"{child.name}_out.csv").is_file()
+        ]
+        if scenario_dirs:
+            candidates.append(path)
+    return min(candidates, key=lambda path: len(path.parts)) if candidates else None
+
+
+def discover_lti(root: Path) -> Path | None:
+    candidates = [
+        path for path in [root, *root.glob("*"), *root.glob("*/*"), *root.glob("*/*/*")]
+        if path.is_dir() and (path / "Input_PortNames.txt").is_file()
+        and list(path.glob("*.out"))
+    ]
+    return min(candidates, key=lambda path: len(path.parts)) if candidates else None
+
+
+def discover_lpv(root: Path) -> Path | None:
+    candidates = [
+        path for path in [root, *root.glob("*"), *root.glob("*/*")]
+        if path.is_dir() and (path / "dataInfo.txt").is_file()
+    ]
+    return min(candidates, key=lambda path: len(path.parts)) if candidates else None
+
+
+def scenarios(root: Path) -> list[str]:
+    return sorted(path.name for path in root.iterdir()
+                  if path.is_dir() and (path / f"{path.name}_exc.csv").is_file()
+                  and (path / f"{path.name}_out.csv").is_file())
+
+
+def infer_dynamic_split(root: Path, all_scenarios: list[str]) -> tuple[list[str], list[str]]:
+    from official_rom_header import parse_rom_header
+    learned = set()
+    for path in sorted(root.glob("roms/*.rom")):
+        try:
+            learned.update(parse_rom_header(path).get("learnCases", []))
+        except Exception:
+            continue
+    if learned and set(learned).issubset(all_scenarios):
+        train = sorted(learned)
+        validation = sorted(set(all_scenarios) - learned)
+        return train, validation
+    raise SystemExit("cannot infer Dynamic ROM split; pass --train and --validation")
+
+
+def run_script(script: str, args: list[str], timeout: int) -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS / script), *args],
+        capture_output=True, text=True, timeout=timeout,
+        encoding="utf8", errors="replace",
+    )
+    text = proc.stdout + proc.stderr
+    try:
+        compact = json.loads(proc.stdout)
+    except Exception:
+        compact = None
+    return {"returncode": proc.returncode, "compact": compact, "report_tail": text[-3000:]}
+
+
+def compare_dynamic(result: dict, validation: list[str]) -> list[dict]:
+    rows = []
+    vendor_rows = {
+        case.get("scenario"): case
+        for header in result.get("official_roms", [])
+        for case in header.get("cases", [])
+    }
+    model = result.get("selected_model") or result.get("quadratic_narx") or {}
+    narx = model.get("scenarios", {})
+    for name in validation:
+        vendor = vendor_rows.get(name, {})
+        model = narx.get(name, {})
+        if not vendor or not model:
+            continue
+        rows.append({
+            "scenario": name,
+            "vendor_relErr": vendor.get("relErr"),
+            "vendor_maxAbs": vendor.get("maxAbs"),
+            "open_source_relL2": model.get("relL2_max"),
+            "open_source_relL2_percent": 100.0 * model.get("relL2_max", 0.0),
+            "open_source_max_abs": model.get("max_abs"),
+            "stable": model.get("stable"),
+            "diverged": model.get("diverged"),
+        })
+    return rows
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--root", required=True, type=Path)
+    ap.add_argument("--package-type", choices=("auto", "dynamic", "lti", "lpv"), default="auto")
+    ap.add_argument("--train")
+    ap.add_argument("--validation")
+    ap.add_argument("--aedt-file", type=Path)
+    ap.add_argument("--schedule-dataset")
+    ap.add_argument("--amplitudes", default="1,1,1")
+    ap.add_argument("--degree", type=int, default=2)
+    ap.add_argument("--memory", type=int, default=1)
+    ap.add_argument("--model-selection", choices=("auto", "fixed"), default="auto")
+    ap.add_argument("--alpha", type=float, default=1e-6)
+    ap.add_argument("--lpv-method", choices=("state_space", "causal", "both"), default="both")
+    ap.add_argument("--reference-map")
+    ap.add_argument("--zero-tolerance", type=float, default=0.002)
+    ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--export-dir", type=Path)
+    ap.add_argument("--out", required=True, type=Path)
+    args = ap.parse_args()
+
+    package_type = args.package_type
+    if package_type == "auto":
+        if discover_dynamic(args.root):
+            package_type = "dynamic"
+        elif discover_lti(args.root):
+            package_type = "lti"
+        elif discover_lpv(args.root):
+            package_type = "lpv"
+        else:
+            raise SystemExit(f"no supported ROM layout under {args.root}")
+
+    if package_type == "dynamic":
+        package_root = discover_dynamic(args.root) or args.root
+        all_scenarios = scenarios(package_root)
+        train = [x.strip() for x in args.train.split(",")] if args.train else None
+        validation = [x.strip() for x in args.validation.split(",")] if args.validation else None
+        if train is None or validation is None:
+            train, validation = infer_dynamic_split(package_root, all_scenarios)
+        script_args = [
+            "--root", str(package_root), "--train", ",".join(train),
+            "--validation", ",".join(validation), "--degree", str(args.degree),
+            "--memory", str(args.memory), "--alpha", str(args.alpha),
+            "--model-selection", args.model_selection,
+        ]
+        script = "ansys_dynamic_rom.py"
+    elif package_type == "lti":
+        package_root = discover_lti(args.root) or args.root
+        script_args = ["--package", str(package_root), "--zero-tolerance", str(args.zero_tolerance)]
+        script = "ansys_lti_rom.py"
+    else:
+        package_root = discover_lpv(args.root) or args.root
+        if not args.aedt_file or not args.schedule_dataset:
+            raise SystemExit("LPV requires --aedt-file and --schedule-dataset")
+        script_args = [
+            "--data-root", str(package_root), "--aedt-file", str(args.aedt_file),
+            "--schedule-dataset", args.schedule_dataset, "--amplitudes", args.amplitudes,
+            "--method", args.lpv_method,
+        ]
+        if args.reference_map:
+            script_args.extend(["--reference-map", args.reference_map])
+        script = "ansys_lpv_rom.py"
+
+    output_path = args.out.resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    script_args.extend(["--out", str(output_path)])
+    execution = run_script(script, script_args, args.timeout)
+    result = json.loads(output_path.read_text(encoding="utf8")) if output_path.exists() else {}
+    comparison = compare_dynamic(result, validation) if package_type == "dynamic" and validation else []
+    export = None
+    if args.export_dir:
+        export_args = ["--result", str(output_path), "--output-dir", str(args.export_dir),
+                       "--kind", package_type, "--package-root", str(package_root)]
+        export_execution = run_script("export_surrogate_package.py", export_args, args.timeout)
+        export = {
+            "returncode": export_execution["returncode"],
+            "compact": export_execution["compact"],
+            "path": (
+                export_execution["compact"].get("output_dir")
+                if export_execution.get("compact") else str(args.export_dir)
+            ),
+        }
+    payload = {
+        "root": str(args.root),
+        "package_type": package_type,
+        "package_root": str(package_root),
+        "train": train if package_type == "dynamic" else None,
+        "validation": validation if package_type == "dynamic" else None,
+        "execution": execution,
+        "official_comparison": comparison,
+        "export": export,
+        "result_path": str(output_path),
+    }
+    args.out.with_suffix(".run.json").write_text(
+        json.dumps(payload, indent=2, allow_nan=False), encoding="utf8")
+    portable_model = None
+    if export and export.get("returncode") == 0:
+        candidate = Path(export["path"]) / "model" / "selected_model.npz"
+        portable_model = str(candidate) if candidate.is_file() else None
+    print(json.dumps({
+        "package_type": package_type,
+        "returncode": execution["returncode"],
+        "compact": execution.get("compact"),
+        "official_comparison_count": len(comparison),
+        "exported": bool(export and export.get("returncode") == 0),
+        "portable_model": portable_model,
+    }, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

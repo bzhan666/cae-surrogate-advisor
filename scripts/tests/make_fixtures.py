@@ -1,0 +1,486 @@
+"""Synthetic fixtures for the G1 smoke tests - no real CAE data required.
+
+    python scripts/tests/make_fixtures.py <outdir>
+
+Builds five tiny datasets (fixed mesh) plus one geometry-varying dataset:
+
+  linear     exact affine map (U3 + S6 + von Mises, masked)
+  nonlinear  same layout with a mu_i * mu_j cross term
+  constant   every case carries the same input vector  -> verdict N/A
+  underdet   fewer train cases than coefficients       -> verdict N/A
+  geometry   per-case meshes (different node counts), loads_json inputs
+
+The first test case of the linear fixture is forced to carry a negative
+input so the predictor's signed-value handling is exercised.
+"""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pyvista as pv
+
+
+def _grid():
+    x = np.linspace(0.0, 1.0, 8)
+    X, Y, Z = np.meshgrid(x, x, x, indexing="ij")
+    return pv.StructuredGrid(X, Y, Z).cast_to_unstructured_grid()
+
+
+def build_fixed(root, nonlinear=False, constant=False, n_train=12, n_test=5, seed=0):
+    """Fixed-mesh dataset: samples/<sid>/fields.vtu + loads.json + manifest."""
+    root = Path(root)
+    rng = np.random.default_rng(seed)
+    grid = _grid()
+    n = grid.n_points
+    u0 = rng.normal(size=(n, 3))
+    s0 = rng.normal(size=(n, 6)) * 100.0
+    ub = rng.normal(size=(3, n, 3))
+    sb = rng.normal(size=(3, n, 6)) * 50.0
+    mask = rng.random(n) > 0.1
+    rows = []
+    for i in range(n_train + n_test):
+        sid = f"case{i:03d}"
+        split = "train" if i < n_train else "test"
+        if constant:
+            mu = np.full(3, 2.0)
+        else:
+            mu = rng.normal(size=3) * np.array([1e5, 30.0, 0.4])
+            if i == n_train:                      # first test case: signed input
+                mu[0] = -abs(mu[0]) - 1e4
+        u = u0 + np.tensordot(mu, ub, axes=1)
+        s = s0 + np.tensordot(mu, sb, axes=1)
+        if nonlinear:
+            u = u + 0.7 * mu[0] * mu[1] * ub[0]
+            s = s + 40.0 * mu[0] * mu[1] * sb[1]
+        d = root / "samples" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        g = grid.copy()
+        g.point_data["U_m"] = u
+        g.point_data["S_Pa"] = s
+        g.point_data["far_field_mask"] = mask
+        g.save(str(d / "fields.vtu"))
+        (d / "loads.json").write_text(json.dumps(
+            {"sample_id": sid, "split": split,
+             "q4_N": [float(v) for v in mu]}), encoding="utf8")
+        rows.append({"sample_id": sid, "split": split})
+    (root / "manifest.json").write_text(json.dumps({"samples": rows}), encoding="utf8")
+    cfg = {
+        "data_root": str(root),
+        "manifest": "manifest.json",
+        "split_key": "split",
+        "cases": {"pattern": "samples/{sid}/fields.vtu"},
+        "inputs": {"type": "loads_json", "key": "q4_N"},
+        "field_arrays": ["U_m", "S_Pa"],
+        "mask_array": "far_field_mask",
+        "affine": True,
+        "derived": [{"name": "von_mises", "type": "von_mises", "from": "S_Pa",
+                     "order": ["xx", "yy", "zz", "xy", "yz", "xz"]}],
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_geometry(root, n_train=10, n_test=4, seed=1):
+    """Geometry-varying dataset: <split>/<sid>.vtp with different node counts."""
+    root = Path(root)
+    rng = np.random.default_rng(seed)
+    (root / "train").mkdir(parents=True, exist_ok=True)
+    (root / "test").mkdir(parents=True, exist_ok=True)
+
+    def write_case(sid, mu, split):
+        n = int(rng.integers(300, 500))
+        pts = rng.random((n, 3)) * np.array([1.0, 0.5, 0.25])
+        u = (mu[0] + 0.3 * mu[0] * mu[1]) * rng.normal(size=(n, 3))
+        p = (mu[1] ** 2) * rng.normal(size=n) * 10.0
+        g = pv.PolyData(pts)
+        g.point_data["U"] = u
+        g.point_data["p"] = p
+        g.save(str(root / split / f"{sid}.vtp"))
+        d = root / "samples" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "loads.json").write_text(json.dumps(
+            {"q4_N": [float(mu[0]), float(mu[1])]}), encoding="utf8")
+
+    for i in range(n_train):
+        write_case(f"g{i:03d}", rng.normal(size=2), "train")
+    for i in range(n_test):
+        write_case(f"h{i:03d}", rng.normal(size=2), "test")
+
+    cfg = {
+        "data_root": str(root),
+        "splits": {"train": {"pattern": "train/{sid}.vtp"},
+                   "test": {"pattern": "test/{sid}.vtp"}},
+        "inputs": {"type": "loads_json", "key": "q4_N"},
+        "field_arrays": ["U", "p"],
+        "affine": True,
+        "ref_stride": 3,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_scalar(root, nonlinear=False, constant=False, zero_row=False,
+                 n_train=40, n_test=12, seed=5):
+    """Simcenter-style scalar XY table: 3 inputs, 2 outputs, T/V files."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    b0 = np.array([1.0, -2.0])
+    b = np.array([[1.0, 0.5], [-0.7, 1.2], [0.3, -0.4]])
+    x_zero = -b0 @ np.linalg.pinv(b)      # exact zero-output input point
+
+    def rows(n):
+        out = []
+        for i in range(n):
+            if zero_row and i == 0:
+                out.append([*x_zero, 0.0, 0.0])
+                continue
+            x = np.full(3, [0.5, -1.0, 2.0]) if constant else rng.normal(size=3)
+            y = b0 + x @ b
+            if nonlinear:
+                y = y + np.array([0.8 * x[0] * x[1], 0.5 * x[1] * x[2]])
+            out.append([*x, *y])
+        return out
+
+    header = ("# Table format: XY\n# x1\n# x2\n# x3\n# y1\n# y2\n")
+    for name, n in (("scalar_T.data", n_train), ("scalar_V.data", n_test)):
+        body = "\n".join("  " + "  ".join(f"{v:.9e}" for v in r) for r in rows(n))
+        (root / name).write_text(header + body + "\n", encoding="utf8")
+
+    cfg = {
+        "files": {"train": str(root / "scalar_T.data"),
+                  "validation": str(root / "scalar_V.data")},
+        "input_columns": ["x1", "x2", "x3"],
+        "output_columns": ["y1", "y2"],
+        "affine": True,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_scalar_csv(root, n=60, seed=12):
+    """UTF-8 BOM CSV with a config-relative path and fixed row split."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n, 3))
+    y = np.column_stack([
+        1.0 + x @ np.array([0.5, -1.2, 0.8]),
+        -2.0 + x @ np.array([1.1, 0.4, -0.3]),
+    ])
+    lines = ["x1,x2,x3,y1,y2"]
+    for row in np.column_stack([x, y]):
+        lines.append(",".join(f"{value:.12e}" for value in row))
+    (root / "scalar.csv").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8-sig")
+    cfg = {
+        "file": "scalar.csv",
+        "split": {"method": "fraction", "train_fraction": 0.75},
+        "input_columns": ["x1", "x2", "x3"],
+        "output_columns": ["y1", "y2"],
+        "affine": True,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_route_c_arx(root, n=80):
+    """One output driven by two inputs through a known first-order ARX."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    t = np.arange(n, dtype=float)
+    u1 = np.sin(t / 6.0)
+    u2 = np.cos(t / 9.0)
+    y = np.zeros(n, dtype=float)
+    y[0] = 1.0
+    for i in range(1, n):
+        y[i] = 0.7 * y[i - 1] + 0.2 * u1[i - 1] + 0.3 * u2[i - 1] + 0.1
+    data = np.column_stack([t, u1, u2, y])
+    np.savetxt(
+        root / "arx.csv",
+        data,
+        delimiter=",",
+        header="time,u1,u2,y",
+        comments="",
+    )
+    return root
+
+
+def build_static_rom(root, n=20, n_points=12, seed=8):
+    """Ansys Static ROM layout: Snapshots/*.bin + doe.csv + settings.json."""
+    root = Path(root)
+    (root / "Snapshots").mkdir(parents=True, exist_ok=True)
+    (root / "roms").mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    direction = rng.normal(size=(n_points, 3))
+    pressure = np.linspace(1.0, 200.0, n)
+    doe = ["U;Pressure Magnitude"]
+    for i, p in enumerate(pressure):
+        payload = (p * direction).reshape(-1)
+        header = np.asarray([payload.size], dtype="<u8").tobytes()
+        (root / "Snapshots" / f"snapshot_{i+1}.bin").write_bytes(
+            header + payload.astype("<f8").tobytes())
+        doe.append(f"snapshot_{i+1}.bin;{p}")
+    (root / "doe.csv").write_text("\n".join(doe) + "\n", encoding="utf8")
+    (root / "settings.json").write_text(
+        '{"name": "Deformation", "location": "Nodal", "unit": "mm", "dimensionality": [3]}',
+        encoding="utf8")
+    rom_hdr = json.dumps({
+        "name": "myROM",
+        "nbSvdModes": 1,
+        "vectorSize": n_points * 3,
+        "nbParameter": 1,
+        "sbrelErr": 1e-13,
+        "sbMaxAbsErr": 1e-14,
+        "svdLearnSnapshots": list(range(0, n, 2)),
+    }).encode("utf8") + b"\x00\x01\x02\x03"
+    rom_prefix = np.asarray([1, len(rom_hdr)], dtype="<u4").tobytes()
+    (root / "roms" / "myROM.rom").write_bytes(rom_prefix + rom_hdr)
+    cfg = {
+        "package_type": "ansys_static_rom",
+        "data_root": str(root),
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    cfg_loo = {
+        "package_type": "ansys_static_rom",
+        "data_root": str(root),
+        "evaluation": "loo",
+    }
+    (root / "config_loo.json").write_text(json.dumps(cfg_loo, indent=2), encoding="utf8")
+    return root
+
+
+def build_response_surface(root):
+    """Ansys Response Surface layout: inputs.dat + outputs.dat (2 in, 3 out).
+
+    Includes a (0, 0) -> (0, 0, 0) zero-output row, two large linear outputs
+    (mode1, mode2 ~ O(100)), and a small cubic cross-term output
+    (mode3 = 0.2*x1 - 0.1*x2 + 1.5*x1^2*x2 - 1.2*x1*x2^2 ~ O(1e-3)) that would
+    be hidden by row-wise vector relL2 aggregation or an incomplete cubic basis
+    missing x1^2*x2 / x1*x2^2.
+    """
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    pts = [
+        (0.0, 0.0),
+        (0.0, 0.02),
+        (0.0, 0.03),
+        (0.01, 0.015),
+        (0.02, 0.0),
+        (0.02, 0.02),
+        (0.02, 0.03),
+        (0.03, 0.005),
+        (0.04, 0.01),
+        (0.04, 0.02),
+        (0.05, 0.0),
+        (0.05, 0.01),
+        (0.05, 0.03),
+    ]
+    in_lines = ["par1 ; par2"]
+    out_lines = ["mode1 ; mode2 ; mode3"]
+    for x1, x2 in pts:
+        m1 = 1800.0 * x1 + 600.0 * x2
+        m2 = 900.0 * x1 - 1400.0 * x2
+        m3 = 0.02 * x1 - 0.01 * x2 + 400.0 * (x1 ** 2) * x2 - 350.0 * x1 * (x2 ** 2)
+        in_lines.append(f"{x1:.6g} ; {x2:.6g}")
+        out_lines.append(f"{m1:.12e} ; {m2:.12e} ; {m3:.12e}")
+    (root / "inputs.dat").write_text("\n".join(in_lines) + "\n", encoding="utf8")
+    (root / "outputs.dat").write_text("\n".join(out_lines) + "\n", encoding="utf8")
+    cfg = {
+        "package_type": "ansys_response_surface",
+        "data_root": str(root),
+        "evaluation": "loo",
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_dynamic_rom(root, n=51, seed=9):
+    """Ansys Dynamic ROM layout: scenario_i/scenario_i_{exc,out}.csv."""
+    root = Path(root)
+    rng = np.random.default_rng(seed)
+    t = np.arange(n, dtype=float)
+    for s in range(1, 4):
+        d = root / f"scenario{s}"
+        d.mkdir(parents=True, exist_ok=True)
+        u1 = 300 + (700 - 300) * (t / t[-1]) * (0.5 + 0.1 * s)
+        u2 = 3 + 2 * np.sin(t / (10 + s))
+        y = 293 + 0.4 * (u1 - 300) + 0.5 * u2
+        exc = ["flow-time;temperature;velocity"]
+        exc += [f"{ti};{a};{b}" for ti, a, b in zip(t, u1, u2)]
+        out = ["flow-time;avg-temperature-out"]
+        out += [f"{ti};{v}" for ti, v in zip(t, y)]
+        (d / f"scenario{s}_exc.csv").write_text("\n".join(exc) + "\n", encoding="utf8")
+        (d / f"scenario{s}_out.csv").write_text("\n".join(out) + "\n", encoding="utf8")
+    return root
+
+
+def build_lti_tdvf(root, seed=18):
+    """TDVF-style MIMO step-response package with two inputs and two outputs."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    inputs = ["IGBT", "Diode"]
+    outputs = ["IGBT_temp", "Diode_temp"]
+    refs = [295.0, 300.0]
+    taus = {
+        ("IGBT", "IGBT_temp"): [20.0, 100.0],
+        ("IGBT", "Diode_temp"): [35.0, 140.0],
+        ("Diode", "IGBT_temp"): [30.0, 120.0],
+        ("Diode", "Diode_temp"): [25.0, 90.0],
+    }
+    gains = {
+        ("IGBT", "IGBT_temp"): [8.0, 92.0],
+        ("IGBT", "Diode_temp"): [0.8, 5.0],
+        ("Diode", "IGBT_temp"): [0.7, 4.5],
+        ("Diode", "Diode_temp"): [7.0, 93.0],
+    }
+    t = np.arange(0.0, 400.0, 2.0)
+    for input_name in inputs:
+        for output_name in outputs:
+            tau = taus[(input_name, output_name)]
+            gain = gains[(input_name, output_name)]
+            delta = gain[0] * (1.0 - np.exp(-t / tau[0]))
+            delta += gain[1] * (1.0 - np.exp(-t / tau[1]))
+            values = refs[outputs.index(output_name)] + delta
+            rows = [f"{ti:.8e} {yi:.8e}" for ti, yi in zip(t, values)]
+            (root / f"{input_name}.{output_name}.out").write_text(
+                "Convergence\n" + "\n".join(rows) + "\n", encoding="utf8")
+    (root / "Input_PortNames.txt").write_text(
+        " ".join(inputs) + "\n" + " ".join(outputs) + "\n", encoding="utf8")
+    (root / "Input_ROMconfig.txt").write_text(
+        "Fitting Method            TDVF_StepEle\n"
+        "Number of Inputs          2\n"
+        "Number of Outputs         2\n"
+        "State Space Max Order     4\n"
+        "Tolerance 0th Order       0.002\n", encoding="utf8")
+    fit_rows = []
+    for output_index in range(len(outputs)):
+        fit_rows.append(" ".join(["2", "2"]))
+    error_rows = []
+    for _ in outputs:
+        error_rows.append(" ".join(["0.0012", "0.0014"]))
+    (root / "FitErrorInfo.txt").write_text(
+        "Order matrix :\n" + "\n".join(fit_rows) +
+        "\n\nFitting error matrix in time domain:\n2 2\n" +
+        "\n".join(error_rows) + "\n", encoding="utf8")
+    return root
+
+
+def build_lpv_thermal(root, seed=19):
+    """Small LPV package with one scheduling parameter and synthetic truth."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    inputs = ["heat_a", "heat_b"]
+    outputs = ["out_temp"]
+    parameters = [1.0, 2.0]
+    schedule_t = np.arange(0.0, 2.0 + 0.25, 0.25)
+    schedule_p = 1.5 + 0.5 * np.sin(2.0 * np.pi * schedule_t / 2.0)
+    true_prediction = 293.0 + 1.6 * (1.0 - np.exp(-schedule_t / 0.7))
+    for input_index, input_name in enumerate(inputs):
+        for parameter in parameters:
+            tau = 0.8 + 0.2 * parameter
+            # Different unit gains exercise the MIMO B matrix.
+            gain = 1.0 if input_index == 0 else 0.6
+            t = np.arange(0.0, 4.0 + 0.25, 0.25)
+            response = 293.0 + gain * (1.0 - np.exp(-t / tau))
+            lines = [f"{index} {ti:.8e} {yi:.8e}"
+                     for index, (ti, yi) in enumerate(zip(t, response))]
+            (root / f"{input_name}_{parameter:g}LPM.txt").write_text(
+                "//TimeStep flowtime out_temp\n" + "\n".join(lines) + "\n",
+                encoding="utf8")
+    (root / "dataInfo.txt").write_text(
+        "inputNames = " + " ".join(inputs) + "\n"
+        "stepValues = 1 1\n"
+        "parameterNames = flow\n"
+        "parameterValues = " + " ".join(f"{p:g}" for p in parameters) + "\n"
+        "outputNames = " + " ".join(outputs) + "\n"
+        "ROMType = lpv\n", encoding="utf8")
+    schedule_values = ",".join(
+        f"{ti:.8e},{pi:.8e}" for ti, pi in zip(schedule_t, schedule_p))
+    truth_values = ",".join(
+        f"{ti:.8e},{yi:.8e}" for ti, yi in zip(schedule_t, true_prediction))
+    (root / "validation.aedt").write_text(
+        "$begin 'ProjectDatasets'\n"
+        "$begin '$CH33'\nID=0\n$begin 'Coordinates'\n"
+        f"Points[{2 * len(schedule_t)}: {schedule_values}]\n"
+        "$end 'Coordinates'\n$end '$CH33'\n"
+        "$begin '$CH34'\nID=1\n$begin 'Coordinates'\n"
+        f"Points[{2 * len(schedule_t)}: {truth_values}]\n"
+        "$end 'Coordinates'\n$end '$CH34'\n"
+        "$end 'ProjectDatasets'\n", encoding="utf8")
+    return root
+
+
+def build_tfrecord(root, n=2, seed=11):
+    """Minimal DeepMind MeshGraphNet-style tfrecord + meta.json."""
+    try:
+        import tensorflow as tf
+    except ImportError:
+        return None
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    meta = {
+        "field_names": ["mesh_pos", "cells", "node_type", "velocity", "pressure"],
+        "trajectory_length": 3,
+        "features": {
+            "mesh_pos": {"dtype": "float32", "shape": [6, 2], "type": "static"},
+            "cells": {"dtype": "int32", "shape": [4, 3], "type": "static"},
+            "node_type": {"dtype": "int32", "shape": [6], "type": "static"},
+            "velocity": {"dtype": "float32", "shape": [3, 6, 2], "type": "dynamic"},
+            "pressure": {"dtype": "float32", "shape": [3, 6, 1], "type": "dynamic"},
+        },
+    }
+    (root / "meta.json").write_text(json.dumps(meta), encoding="utf8")
+    writer = tf.io.TFRecordWriter(str(root / "train.tfrecord"))
+    cells = np.array([[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4]], dtype=np.int32)
+    for _ in range(n):
+        arrays = {
+            "mesh_pos": rng.random((6, 2), dtype=np.float32),
+            "cells": cells,
+            "node_type": np.array([0, 0, 1, 0, 1, 0], dtype=np.int32),
+            "velocity": rng.random((3, 6, 2), dtype=np.float32),
+            "pressure": rng.random((3, 6, 1), dtype=np.float32),
+        }
+        ex = tf.train.Example(features=tf.train.Features(feature={
+            k: tf.train.Feature(bytes_list=tf.train.BytesList(value=[v.tobytes()]))
+            for k, v in arrays.items()}))
+        writer.write(ex.SerializeToString())
+    writer.close()
+    return root
+
+
+def build_all(workdir):
+    workdir = Path(workdir)
+    return {
+        "linear": build_fixed(workdir / "linear"),
+        "nonlinear": build_fixed(workdir / "nonlinear", nonlinear=True, seed=2),
+        "constant": build_fixed(workdir / "constant", constant=True, seed=3),
+        "underdet": build_fixed(workdir / "underdet", n_train=2, n_test=3, seed=4),
+        "geometry": build_geometry(workdir / "geometry"),
+        "scalar_linear": build_scalar(workdir / "scalar_linear"),
+        "scalar_nonlinear": build_scalar(workdir / "scalar_nonlinear",
+                                         nonlinear=True, seed=6),
+        "scalar_constant": build_scalar(workdir / "scalar_constant",
+                                        constant=True, seed=7),
+        "scalar_zero": build_scalar(workdir / "scalar_zero",
+                                    zero_row=True, seed=10),
+        "scalar_csv": build_scalar_csv(workdir / "scalar_csv"),
+        "route_c_arx": build_route_c_arx(workdir / "route_c_arx"),
+        "static_rom": build_static_rom(workdir / "static_rom"),
+        "response_surface": build_response_surface(workdir / "response_surface"),
+        "dynamic_rom": build_dynamic_rom(workdir / "dynamic_rom"),
+        "lti_tdvf": build_lti_tdvf(workdir / "lti_tdvf"),
+        "lpv_thermal": build_lpv_thermal(workdir / "lpv_thermal"),
+        "tfrecord": build_tfrecord(workdir / "tfrecord"),
+    }
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit(__doc__)
+    for name, path in build_all(sys.argv[1]).items():
+        print(f"built {name}: {path}")

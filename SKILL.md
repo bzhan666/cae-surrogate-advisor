@@ -1,0 +1,102 @@
+---
+name: cae-surrogate-advisor
+description: Audit finished CAE/CFD/FEA datasets, run linearity and ROM gates, route to open-source surrogate or ROM methods, compute deterministic local baselines, and compare against vendor ROMs when available.
+license: Apache-2.0
+metadata:
+  author: internal
+  version: 0.10.4
+  tags: [cae, surrogate, rom, lti, lpv, data-audit]
+---
+
+# CAE Surrogate Advisor
+
+Audit finished simulation data before recommending a surrogate. Run the cheap
+linearity/superposition gate first, then route to a classical ROM/surrogate or
+neural operator. The final deliverable is a loadable open-source surrogate model
+package with inference, metadata and validation evidence. This is not a digital
+twin runtime and does not add live data, state estimation, online calibration or
+drift monitoring.
+
+## Use MCP first
+
+When the `cae-surrogate-advisor` MCP server is available, use its compact
+tools instead of recreating commands:
+
+| Tool | Use |
+|---|---|
+| `env_probe` | installed Python libraries, feasible routes, GPU/solver availability |
+| `g0_audit` | identify and inventory a CAE package |
+| `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
+| `convert_format` | audit/convert CGNS, TFRecord, d3plot |
+| `plan_training` | route-specific open-source implementation plan |
+| `compute_ansys_rom` | deterministic Dynamic/LTI/LPV local baseline |
+
+All MCP tools default to **compact output** for token efficiency. Pass
+`response_format="report"` only when a failure needs diagnosis or the user
+asks for raw evidence.
+
+## Gate order
+
+1. **G0 audit**: format, layout, units, channels, time grid, producer split,
+   input coverage, missing data, and extrapolation risk. See
+   `references/G0_DATA_AUDIT.md`.
+2. **G1 linearity/superposition**: fit on train only, evaluate on the producer
+   validation split, report max per-field/per-output error and train-mean
+   baseline. See `references/G1_LINEARITY_ROM.md`.
+3. **G2 route**: A exact linear basis; B POD + surrogate; C dynamic ROM / ARX /
+   DMD; E scalar response surface; F projection ROM. See
+   `references/G2_ROUTE_SELECTION.md`.
+4. **G3 neural route (Route D)**: when data characteristics indicate that
+   classical routes are not a good fit. **Mandatory**: delegate model discovery
+   to `physicsnemo-discover` skill. See `references/G3_NEURAL_ARCHITECTURE.md`.
+5. **G4 acceptance**: held-out error, peaks, phase/stability, deployment
+   format, latency, and applicability domain. See
+   `references/G4_TRAINING_DISCIPLINE.md`.
+
+## Execution paths
+
+- Static ROM / Response Surface: `ansys_g1.py`.
+- Dynamic ROM: `ansys_dynamic_rom.py` (training-only model zoo: ARX and
+  polynomial NARX; leave-one-learning-scenario-out selection).
+- LTI/TDVF: `ansys_lti_rom.py` (parsimonious exponential modal fit).
+- LPV: `ansys_lpv_rom.py` (causal convolution plus local diagonal state-space
+  interpolation; report both stability/error evidence).
+- LPV guard: report scheduling extrapolation and leave-one-parameter-out
+  uncertainty before deployment.
+- Vendor headers: `official_rom_header.py`.
+- Embedded AEDT datasets: `ansys_aedt_datasets.py`.
+- Unified MCP dispatch: `compute_ansys_rom`.
+- Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
+- Portable deliverable: `export_surrogate_package.py` (model, inference,
+  metadata, validation and reports). LTI additionally retains a Modelica block.
+
+## Route selection and model discovery
+
+See `references/ROUTE_AND_DISCOVERY.md` for route selection rules and
+PhysicsNeMo model discovery policy (mandatory delegation to
+`physicsnemo-discover` skill for Route D).
+
+Keep detailed explanations, case studies, and roadmap text out of the context
+unless the user asks for diagnosis or method selection.
+
+## Report contract
+
+End with: data audit, gate numbers, route, implementation, risks, and next
+action. Include units and evaluation region. For vendor comparisons, retain
+vendor metric names (`relErr`, `maxAbs`) separately from open-source metrics
+(`relL2`, `RMSE`, `max_abs`); do not imply identical definitions.
+
+## Hard rules
+
+- Never skip G1 for a new surrogate route.
+- Never re-split producer data randomly.
+- Never launch production training, GPU jobs, or commercial solvers unless the
+  user explicitly requests a local lightweight fit.
+- Model selection must not tune on the final validation split.
+- Do not report rank-deficient or diverged fits as measurements.
+- For Dynamic model selection, use learning scenarios only; if the final
+  rollout diverges, mark the model non-deployable instead of shipping its
+  error as evidence.
+- Always state validation split, units, and extrapolation risk.
+- Keep the boundary at a trained surrogate model package. Do not expand into a
+  digital twin runtime unless the user explicitly asks for a separate system.

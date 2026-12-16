@@ -1,0 +1,527 @@
+# Changelog
+
+## v0.10.0 - 2026-12-15（Scope Reset / Portable Surrogate Package）
+
+### Changed
+
+- Project boundary is fixed to open-source surrogate model building: data
+  routing, deterministic fitting, validation, and a portable model package.
+- The project explicitly excludes a digital twin runtime, live data ingestion,
+  state estimation, online calibration, and drift monitoring.
+
+### Added
+
+- Unified surrogate package exporter for Static/Response Surface, Dynamic NARX,
+  LTI/TDVF and LPV.
+- Portable inference runner for all four packaged model types.
+- Package metadata, validation evidence, model card and validation report.
+
+### Defaults
+
+- Existing `compute_ansys_rom(..., export=True)` writes the standard package.
+- MCP tool count remains six and compact output remains the default.
+- LPV portable packages use stable causal convolution kernels by default.
+
+## v0.9.1 - 2026-12-15（LPV 外推 guard / LOSO uncertainty / Dynamic deployment gate）
+
+### Added
+
+- LPV 每个实现自动携带：
+  - `schedule_guard`：调度点是否离开训练范围、外推步数、归一化距离、外推因子；
+  - `uncertainty`：leave-one-scheduling-point-out PCHIP 重建误差，
+    逐输出 RMSE / max abs / relL2。
+- Dynamic ROM：
+  - 每个验证工况新增 `deployable`；
+  - 汇总输出 `selected_deployable`；
+  - 发散或非有限 rollout 拒绝导出可部署 artifact。
+- MCP `compute_ansys_rom` compact 输出携带 `selected_deployable`，
+  可供调用方直接判断是否进入部署流程。
+
+### Verified
+
+- 合成回归升级至 **49/49 PASS**。
+- WS11.2 uncertainty：调度全程位于训练范围；LOSO 重建误差按输出单独记录。
+- WS13.3 model zoo：最终 rollout 稳定且 `selected_deployable=true`。
+
+## v0.9 - 2026-12-15（动态模型库 + 状态空间 LPV + 自动导出）
+
+### Added
+
+- **Dynamic ROM model zoo**：
+  - 候选：`ARX1`、`ARX2`、`Poly2`、`Poly2_M2`、`Poly3_M2`。
+  - 只用 learning 场景做 leave-one-learning-scenario-out 选型；不 tune final
+    validation。
+  - 选型在同误差带内优先简单结构；最终发散候选明确标记不可部署。
+- **LPV 双实现**：
+  - 局部对角状态空间 `A/B/C/D` + PCHIP 参数插值 + exact ZOH 离散；
+  - 保留因果卷积作为稳健 fallback。
+  - 支持嵌入 AEDT 参考曲线的同口径对比。
+- **LTI 稳定导出修复**：Modelica/NPZ 的 `B` 从 `1` 修正为 `1/tau`，
+  `C` 保持通道增益，并新增阶跃响应复现自检。
+- **LTI 稳定模型识别**：弱交叉通道和 cancellation-prone 双指数自动退回
+  单指数或零阶。
+- **MCP `compute_ansys_rom` 自动化**：支持 `package_type="auto"`、
+  Dynamic split/header 推断、LPV reference map 和 `export=True`。
+
+### Verified
+
+- 合成回归升级至 **47/47 PASS**。
+- WS13.3 model zoo：learning-only 选中 `Poly2`，两个官方验证工况
+  max relL2 约 `0.00936 / 0.00922`，稳定无发散。
+- WS11.2 state-space + causal：6001 步滚动完成。状态空间 absolute
+  relL2 `0.0027–0.0040`；因果 `0.00073–0.00123`。两模型均未发散。
+- LTI synthetic：Modelica/NPZ step-response max error `0.0`。
+
+## v0.8.1 - 2026-12-15（统一入口 / 导出器 / 合成回归）
+
+### Added
+
+- **`run_rom_case.py`**：从单个案例根目录自动识别 Dynamic / LTI / LPV，
+  复用官方 `learnCases` 推断 Dynamic split，调用拟合器、生成统一 comparison
+  和 `.run.json` 元数据。
+- **`export_rom_model.py`**：
+  - LTI → 状态空间 `.npz` + Modelica block；
+  - Dynamic NARX → 系数/标准化元数据 `.json` + `.npz`；
+  - LPV → 调度轨迹模型 `.npz` + `.json`。
+- **46 项合成回归**：新增 TDVF MIMO、LPV 调度验证、统一入口、模型导出测试。
+- LTI 结果新增官方 order / time-fit error 和同通道比值。
+
+### Verified
+
+- Dynamic synthetic：NARX max relL2 `2.053e-03`，stable；
+- LTI synthetic：max relL2 `7.180e-08`，Modelica/NPZ 导出成功；
+- LPV synthetic：41 步滚动，max delta error `0.246 C`，NPZ/JSON 导出成功；
+- 全量回归 **46/46 PASS**。
+
+## v0.8 - 2026-12-15（开源执行层产品化 + token 优化）
+
+### Added
+
+- **正式迁移真实案例验证过的执行路径**：
+  - `ansys_dynamic_rom.py`：多场景 Dynamic ROM 的静态仿射与固定二次多项式 NARX 基线；
+  - `ansys_lti_rom.py`：TDVF/MIMO 阶跃响应的每通道二指数模态 LTI 拟合；
+  - `ansys_lpv_rom.py`：局部阶跃响应的因果 LPV 卷积与 PCHIP 参数插值；
+  - `official_rom_header.py`：解析厂商 `.rom` JSON 头、官方学习工况和验证误差；
+  - `ansys_aedt_datasets.py`：解析 `.aedt` ProjectDatasets 及时间/数值曲线。
+- **MCP `compute_ansys_rom`**：统一调度 Dynamic / LTI / LPV 本地确定性基线。
+- **MCP token 策略**：所有工具默认 compact 输出；仅诊断或用户要求时返回
+  `response_format="report"`。`g1_linearity` 不再默认携带 4000 字符 report tail。
+- **递归 G0**：识别 `WS*/2_TwinBuilder_files/<package>` 顶层目录以及第二层
+  Dynamic ROM 子包。
+
+### Verified
+
+- v0.7 既有回归升级后 **43/43 PASS**；MCP 工具注册从 5 个扩展到 6 个。
+- 真实案例烟测：
+  - WS13.3 Dynamic ROM：NARX max relL2 `7.85e-04`，稳定无发散；
+  - WS11.1 TDVF LTI：6/6 通道保留，max relL2 `6.64e-04`；
+  - WS11.2 LPV：官方流量调度 6001 步滚动计算成功；
+  - WS13.3 `.rom` header 解析成功。
+
+### Token changes
+
+- `SKILL.md` 正文从约 12.4 KB 压缩到约 3.6 KB，判断规则保留、实现细节留在
+  references。
+- MCP 默认返回结构化关键字段；raw report 变为诊断模式。
+
+## v0.7 - 2026-12-15（Ansys Static ROM / Response Surface G1 闭环与口径修复）
+
+### Added
+
+- **`scripts/ansys_g1.py`**：Ansys Twin Builder Static ROM 与 Response Surface
+  专用 G1 闸门脚本，无需导出 VTU/VTP 网格即可完成 G1 判定并输出兼容
+  `linear_predict.py` 的 `.npz` 基文件：
+  - `package_type: "ansys_response_surface"`：读取 `inputs.dat` + `outputs.dat`，
+    支持 `evaluation: "loo"` 或显式 `train_indices` / `validation_indices`。
+  - `package_type: "ansys_static_rom"`：读取 `Snapshots/*.bin`（8 字节 `<u8`
+    计数头 + float64）、`doe.csv`、`settings.json`，自动解析 `roms/*.rom`
+    二进制头中的 `svdLearnSnapshots` 零基索引复现官方训练/验证划分，也支持
+    显式索引或 `evaluation: "loo"`。
+- **MCP `g1_linearity()` 与 `plan_training()` 原生支持 Ansys 包**：
+  `g1_linearity()` 直接识别 `ansys_static_rom` 与 `ansys_response_surface`，
+  返回 `evaluation`（`loo` / `rom_split` / `split`）、`verdict`、
+  `max_test_relL2`、`mean_test_relL2`、`baseline_mean`、`baseline_max`、
+  `design_rank`、`condition_number` 与 `basis_path`；`evaluation == "loo"` 时
+  `n_train` / `n_test` 保持 `None`，避免将全量样本误记为固定训练集。
+- **冒烟测试扩展至 43 项**：新增合成 Response Surface（含零输出点、大幅值
+  线性输出与小幅值三阶交叉项输出）、Static ROM `.rom` 头解析、以及 MCP
+  `g1_linearity` 对两类 Ansys 包的端到端回归测试。
+
+### Fixed
+
+- **Response Surface 逐输出（per-output）relL2 口径与训练折内标准化**：
+  修复 `ansys_g0_audit.py` 原先按整行向量计算 relL2 导致小量级高非线性输出
+  （如 WS12.4 `mode3`，幅值 `~1`）被大量级输出（`mode1 ~ 90`、`mode2 ~ 40`）
+  掩盖的问题（旧版报 `0.0365`，真实逐输出 max relL2 为 `1.065`）；同时修复
+  LOO 中使用全数据均值/标准差的标准化泄漏，改为每个训练折内部独立计算
+  `mu` / `sd`。
+- **完整三阶多项式基（含混合项 `x²y` / `xy²`）**：
+  `poly_design_matrix()` 使用 `itertools.combinations_with_replacement` 生成
+  完整 $d$ 阶多项式基；2 输入三阶由原先不完整的 8 项补齐为完整 10 项
+  （含 `x1²*x2` 与 `x1*x2²`）。
+- **顶层 Ansys 工作坊目录识别**：`ansys_g0_audit.py` 与 MCP `g0_audit()`
+  支持直接传入包含 `2_TwinBuilder_files/<field>/Snapshots` 的顶层目录
+  （如 `WS12.1` / `WS12.2` / `WS12.3`）。
+
+### Verified
+
+- **Ansys Module 12 四个官方案例复测**：
+  - `WS12.1`（线性静力 FEM，30 快照，`.rom` 15 train / 15 val）：
+    MCP `g1_linearity` 判 **EXACT**，max test relL2 `1.151e-14`（LOO `1.380e-14`），
+    1 阶 POD 能量 `100%`。
+  - `WS12.2`（2D 弯管 CFD，24 快照，`.rom` 15 train / 9 val）：
+    MCP `g1_linearity` 判 **NOT_LINEAR**，仿射 max test relL2 `7.115e-02`，
+    99.9% 能量仅需 3–5 阶模态 → 路由至 Route B（POD + RBF/Kriging）。
+  - `WS12.3`（非线性弹簧大变形 FEM，34 快照，LOO）：
+    MCP `g1_linearity` 判 **NOT_LINEAR**，仿射 LOO max relL2 `2.106e+01`，
+    单模态能量 `99.67%` → 路由至 Route B（1–3 阶 POD + 1D 非线性回归）。
+  - `WS12.4`（2 输入 3 输出 Response Surface，12 设计点，含 `(0,0)->(0,0,0)`）：
+    MCP `g1_linearity` 判 **NOT_LINEAR**，逐输出 LOO relL2 暴露
+    `mode1=9.125e-04`、`mode2=5.376e-03`、`mode3=1.065e+00`（不再被整行范数
+    掩盖）；二阶完整多项式（6 项）将 `mode3` 降至 `7.725e-01`，三阶 10 项在
+    11 点训练折上过拟合升至 `2.630e+00`。
+- **自动化回归**：Windows 开发机 **43/43 PASS**。
+
+## v0.6 - 2026-12-14（格式陷阱实测 + Route C 首个动态案例 + 版本合并）
+
+### 版本说明
+
+本版本将开发机上分散的 v0.5 与 v0.5-20261214 两份副本合并为单一主版本。
+以 2026-12-14 修复版（CSV/TSV、动态 ROM 场景、相对路径、UTF-8 BOM、34 项
+冒烟测试）为主体，合并本机实测补丁，去除重复目录。
+
+### Added
+
+- **`scripts/route_c_arx.py`**：Route C 参考实现（一阶 ARX 逐通道动力学模型），
+  来自电池热真实案例。静态仿射 G1 判 NOT_LINEAR 后，用
+  `T(t+1) = a*T(t) + b*Q(t) + c` 捕获热惯性；输出时间常数 tau、DC 增益、
+  逐通道序贯仿真 relL2，并与 G1 静态基线做同口径对比。
+- **S8 电池热案例**（`CASE_STUDIES_EXTENDED.md`）：Route C 首个动态系统
+  闭环案例——G0 `simcenter_scalar_table` → G1 NOT_LINEAR (0.219) →
+  ARX 动力学 mean relL2 0.072 vs 静态 0.159（2.2×，逐通道 1.6×-4.9×），
+  含 OOD 局限说明（测试段温度范围超出训练段）。
+- **MCP 闭环实测**：`g0_audit → g1_linearity → plan_training(Route C)` 在
+  真实电池热数据上端到端跑通，g1 数值与独立脚本逐位一致。
+
+### Fixed
+
+- **Route C ARX 多输入修复**：输入增益改为 `(n_channels, n_inputs)` 矩阵，
+  序贯仿真使用矩阵乘法；不再静默丢弃第二个及后续输入。新增单通道双输入
+  确定性回归，验证系数恢复和 `relL2 < 1e-9`。
+- **CGNS MultiBlock 导出修复**：多叶网格不再尝试把 MultiBlock 写成单个
+  `.vtu`，改为写入 `<stem>_leaves/leaf_XXXX.*`；每个叶按实际数据类型选择
+  `.vtu/.vtp/.vti/.vts/.vtr/.vtk`。新增嵌套 MultiBlock 展平和多叶导出回归。
+- **G0 单输入文案修复**：N/A 条件改为“无输入变化（数值秩 0）”，避免把
+  合法的一维参数或单输入动态案例误判为必须有至少两个输入。
+- **CGNS MultiBlock 崩溃**：CGNS 文件天然多层嵌套 zone，pyvista 返回嵌套
+  MultiBlock 树；`format_adapters.py` 新增 `_collect_leaves()` 递归展平，
+  正确报告叶子网格与场数组，导出 VTU 支持单叶/多叶两种路径。
+
+### Verified（真实文件实测）
+
+- **G0 陷阱 16（CGNS 字节序）**：F:\GGGG.cgns（Siemens 飞机外流场，1453 点
+  19 场）——结构读取正确、数值为垃圾（big-endian 文件），陷阱条目与
+  Known limits 均已更新为实测措辞。
+- **G0 陷阱 17（d3plot 版本碎片化）**：F:\d3plot（LS-DYNA，32.6 MB）——
+  lasso-python 2.0.4 报 `Unknown file type`，G0 正确停止并建议导出替代格式。
+- **箱体动臂 G1 零回归**：v0.6 代码重跑 max per-field relL2 = 1.983e-06
+  EXACT，与 v0.1 起的历史结果逐位一致。
+- **冒烟测试**：Windows 开发机 **37/37 PASS**；容器内最近一次完整运行是
+  加硬化补丁前的 29/29，最终补丁仍需在同步后的容器中复测。
+
+### Changed
+
+- `SKILL.md` / `PACKAGE_MANIFEST.json` / 交付脚本版本号统一 0.5 → 0.6；
+  交付包目录更名为 `cae-surrogate-advisor-v0.6`。
+
+## v0.5 - 2026-12-14（Skill + MCP 一条龙）
+
+### Added
+
+- **`mcp/cae_advisor_mcp.py`**：五工具执行层，补齐 Skill 判定之后的自动化入口：
+  - `env_probe()`：精确检测 A-F 路线依赖，返回可直接执行的
+    `pip install ...` 缺失项，并报告 GPU、求解器和 Docker。
+  - `g0_audit(path)`：统一调度 OpenFOAM、VTU/VTP、CGNS、TFRecord、d3plot、
+    Ansys Twin Builder、Simcenter 和样本目录审计。
+  - `g1_linearity(config)`：自动识别固定网格、几何变化和标量表，返回
+    verdict、max/mean relL2、基线、秩、条件数和几何匹配距离。
+  - `convert_format(...)`：检查格式与输出扩展名后导出 CGNS→VTU 或
+    TFRecord/d3plot→NPZ。
+  - `plan_training(...)`：从配置/manifest 统计训练与验证样本、输入维度，
+    给出路线可行性、损失、验收清单和缺口。只有提供真实训练入口时才生成命令，
+    MCP 本身从不启动训练。
+- **开源实现主链**：`plan_training` 新增 `open_source_toolchain`，区分 A-F 路线
+  的主栈、运行时、替代工具、安装命令和分步实现配方。Route D 不再只用
+  `torch` 代表 PhysicsNeMo 可用，而是同时报告 PhysicsNeMo 与 PyTorch 状态。
+- **Skill + MCP 路由**：`SKILL.md` 新增 MCP execution companion。MCP 可用时
+  按 `env_probe → g0_audit → g1_linearity → plan_training` 执行，不可用时回退
+  到同一组随包脚本。
+- **Open-source-first 原则**：主 Skill 明确商业 FEA/CFD/ROM 可用于产生或打包
+  数据，降阶、代理模型和训练实施默认推荐 EZyRB、SMT、pyMOR、PyDMD、
+  OpenTURNS、PhysicsNeMo 等开源工具。
+- **`mcp/requirements.txt`**：MCP server 的标准依赖；TensorFlow 和
+  `lasso-python` 作为格式可选依赖。
+- **`scripts/format_adapters.py`**：三类通用格式的审计/转换适配器：
+  - **CGNS**：pyvista/VTK `vtkCGNSReader` 读取，列出 point/cell 数组，
+    `--to-vtu` 导出后可直接交给 `linearity_check.py`
+  - **tfrecord**：DeepMind MeshGraphNet 风格（`meta.json` + 每字段 raw bytes，
+    `tf.io.parse_single_example` 解码），列出 shape/dtype/range，`--to-npz`
+    导出首条记录
+  - **d3plot**：LS-DYNA 二进制，依赖可选 `lasso-python`；缺依赖时给出安装提示
+- 冒烟测试新增 tfrecord 合成用例（2 条记录 × 5 字段：mesh_pos/cells/
+  node_type/velocity/pressure）。
+
+### Fixed
+
+- **标量 CSV 自动识别与路径/BOM 修复**：`g0_audit()` 现在识别单文件
+  CSV/TSV 表并返回行列清单；`scalar_linearity_check.py` 以配置文件所在目录
+  解析相对数据路径，并用 UTF-8 BOM 兼容方式读取表头。冒烟测试新增相对路径、
+  UTF-8 BOM CSV 和 MCP CSV G0 回归用例。
+- **MCP Dynamic ROM 目录识别**：`g0_audit()` 现在会检查一级场景子目录中成对的
+  `*_exc.csv` / `*_out.csv`，不再把 Ansys Dynamic ROM 包误判为 `unknown_dir`；
+  冒烟测试增加对应端到端回归用例。
+- 补齐 MCP 缺失的 `_run()` 子进程封装；此前 Ansys G0 和格式转换路径会直接
+  `NameError`。
+- 修正 G1 判定解析：不再硬编码 `1e-3`/`per-field`，可识别
+  `0.001`/`per-output`、非线性 verdict 和几何匹配污染标记。
+- MCP server 同时兼容 1.x `FastMCP` 与 2.x `MCPServer`，避免新版 SDK
+  导入时报 API 重命名错误。
+- 标量表 G1 现在同时输出 fit/baseline 的 mean 与 max relL2，MCP 返回字段
+  与网格版一致。
+- G0 不再把 TFRecord/d3plot 判成 `unknown_file`，`.cgns` 也统一走格式适配器
+  的 point/cell 数组与范围审计。
+- `plan_training()` 不再把未知样本数写成 0，也不再硬编码输入维度。样本数
+  无法确定时返回 `null` 并写入 `gaps`；训练入口不存在时不生成伪命令。
+- MCP G1 默认把 basis 写到系统临时文件并返回 `basis_path`，避免静默写进只读
+  数据目录；需要持久化时通过 `output` 显式指定。
+- 库检测统一使用真实模块名（`ezyrb`、`pymor`、`pydmd`、`openturns`），修复
+  跨平台大小写误报。
+
+### Verified
+
+- tfrecord 适配器：合成 2 条记录解码正确，shape/dtype/range 与写入一致；
+  Anaconda 基环境（pyvista 0.46.4 / tensorflow 2.20.0 / h5py 3.16.0）
+  冒烟测试 **31/31** 通过。
+- MCP 直接调用覆盖：标量表 EXACT、固定网格 EXACT、几何变化 NOT linear、
+  匹配距离污染、Ansys G0 子进程、TFRecord G0→NPZ 转换、d3plot 缺依赖提示、
+  训练样本统计、命令生成保护、路线安装建议，以及 server 注册 5 个工具。
+- MCP server 在 stdio 输入 EOF 后正常退出，`mcp 2.3.0` 下列表返回
+  `env_probe/g0_audit/g1_linearity/convert_format/plan_training`。
+- d3plot：本机未装 `lasso-python`，适配器按设计给出
+  `python -m pip install lasso-python` 提示。
+- CGNS：已通过 pyvista/VTK 路径实现；本机无真实 CGNS 样本，尚未做
+  真实文件验证。
+
+### Known limits
+
+- CGNS 适配器依赖 VTK 的 CGNS reader，结构/场清单可正确读取，但**字节序不匹配
+  时数值为垃圾**（G0 陷阱 16，F:\GGGG.cgns 实测）——待用 h5py 或真实
+  little-endian 文件补验证；MultiBlock 嵌套 zone 已支持递归展平。
+- d3plot 需要 `lasso-python`（可选依赖）；**lasso 不覆盖所有 LS-DYNA 版本变体**
+  （G0 陷阱 17，F:\d3plot 实测 `Unknown file type` 报错），G0 正确停止并建议
+  导出替代格式。
+- 本机完成的是 MCP 函数级、工具注册和 stdio 启动测试；开发机 Docker 容器内
+  的真实数据全流程仍需在同步后复测。
+- `.rom` / Amesim `.ame` 仍为厂商私有容器，无内置读取器；顾问会在 G0
+  停止并要求导出 CSV/VTU。
+
+## v0.4 - 2026-12-11（Ansys Twin Builder 测试轮）
+
+### Added
+
+- **`scripts/ansys_g0_audit.py`**：自动识别并审计 5 类 Ansys Twin Builder
+  数据包，无需网格：
+  - Static ROM（`Snapshots/*.bin` 8 字节计数头 + float64、`doe.csv`、
+    `settings.json`）：报快照矩阵、POD 谱、仿射 LOO、最小范数快照
+  - Dynamic ROM（`<scenario>/*_exc.csv` / `*_out.csv`）：报各场景时间栅格、
+    通道范围、输入/输出 SVD 降维谱
+  - LPV（`dataInfo.txt` + 训练文件）：报调度参数、各文件时间范围、
+    63% 上升时间
+  - Thermal Model Identification（`Input_PortNames.txt` + `*.out`）：
+    报阶跃响应范围、终值、FitErrorInfo
+  - Response Surface（`inputs.dat` + `outputs.dat`）：报设计点范围、
+    零输出点、1/2/3 阶 LOO
+- 冒烟测试新增 Static ROM 与 Dynamic ROM 合成用例，以及零输出标量表用例。
+
+### Changed（来自 9 个 Ansys 案例的增强建议）
+
+- **Route C 细节**：新增 LPV 子路线（固定调度参数局部 LTI + PCHIP 插值、
+  初始偏移对齐、单调度参数限制）；输入/输出通道多时先做 SVD 降维并用
+  留出场景验证；阶跃响应按各自时间栅格拟合；Conservative pins 保留映射。
+- **G0 陷阱表** 新增三条：(12) 5 类 Ansys Twin Builder 数据包布局；
+  (13) 动态覆盖是轨迹级而非 min/max 盒级；(14) 零/近零输出用绝对误差。
+- **G2 采样纪律**：动态数据要看输入时间轨迹；同一 min/max 下不同轨迹
+  可能导致 ROM 失效（Siemens CFD 动态 ROM：4 个场景同范围，单场景 ROM
+  在其它场景失败）。
+- **G4 事故目录** 新增两条：零/小量级输出的相对误差失效（FEM 非线性
+  snapshot 1 绝对误差 6.6e-7 m；Response Surface (0,0) 点）；单场景
+  过紧容差导致 over-learned、其它场景发散（Twin Builder WS13.1）。
+- **`scalar_linearity_check.py`**：支持 `;` 分隔（含空格）、`//` 表头；
+  零/近零验证输出改用绝对误差并从相对统计中排除。
+
+### Verified
+
+- 真实 Ansys 数据包复测：WS12.1 Static ROM（30 快照、秩 1、仿射 LOO
+  1.97e-14）；WS13.3 Dynamic ROM（4 场景 × 10,001 点）；WS11.2 LPV
+  （12 文件、63% 上升时间 15.2–117 s）；WS11.1 Thermal ID（6 个 `.out`
+  阶跃响应 + FitErrorInfo）；WS12.4 Response Surface（12 点、零输出点
+  识别、1/2/3 阶 LOO）。
+
+### Known limits（未变）
+
+- **二进制容器（`.rom`、Amesim `.ame`）没有内置读取器。** 这不是说文件
+  永远读不了：顾问会在 G0 明确报告"格式不支持"，停止拟合，并请你用原软件
+  导出 CSV/VTU，或先补适配器；它不会绕过 G0 猜测解析。
+- **tfrecord / CGNS / d3plot 适配器尚未内置。** 三者都有可行的开源读取
+  路径（tfrecord: tensorflow；CGNS: pyvista/VTK 或 h5py；d3plot:
+  lasso-python），待后续版本补充；在补上之前同样在 G0 停止并要求导出。
+
+## v0.3 - 2026-12-11（测试轮更新：8 个 Simcenter ROM 案例）
+
+### Added
+
+- **`scripts/scalar_linearity_check.py`**：标量响应表 G1 闸门，无需网格。
+  读取 Simcenter ROM Builder `.data`（`# Table format: XY` + 每列一行注释）、
+  CSV/TSV 表头，或纯空白分隔数值；支持列名或列索选择、T/V 双文件或单文件
+  按比例切分；输出与 `linear_predict.py` 兼容的 `scalar_basis.npz`。
+  判定沿用标准化仿射拟合 + max relL2 + train-mean 基线 + N/A。
+- 冒烟测试新增标量表用例（线性 / 非线性 / 常量输入 / 预测器往返），
+  与原有网格用例一起由 `scripts/tests/run_smoke_tests.py` 覆盖。
+
+### Changed（来自测试轮的增强建议）
+
+- **Route E**：明确"先最小尺寸/项选择多项式，再 MLP"。Siemens 官方
+  Compare models 的 44 系数高阶 RSM < 45 系数普通二次 RSM、且精度更高，
+  作为一手证据写入 `G2_ROUTE_SELECTION.md` 与 `G1_LINEARITY_ROM.md`。
+- **Route C**：补 time-domain vector fitting (TVDF) 与频域 Polymax /
+  FRF vector fitting；对应 Siemens 电池热 TVDF 与整车 FRF Polymax 案例。
+- **Route F**：补 Krylov moment matching (AKSA)、balanced truncation、
+  minimal realization；pyMOR 支持情况写入 quick reference。对应
+  MotorShaft 186,527→72 阶 Krylov 与 Beam2D BT/MinReal 案例。
+- **G0 陷阱表**：新增两条——(10) 2D 场以颜色映射 PNG 导出时须反演
+  colormap、取色标范围，否则 8-bit 量化淹没物理场（WakeFraction 案例
+  RGB-POD 验证误差 ~52%）；(11) 标量 QOI 表不是网格场，用
+  `scalar_linearity_check.py`。
+- **G1 文档**：新增"标量 QOI 表（无网格）"小节，含西门子发动机 map
+  实测数字与 Route E 的二次/三次多项式基线。
+
+### Verified
+
+- 真实 Simcenter `.data`（engine_mapping_T/V，4 输入 × 3 输出，
+  15,102 train / 3,352 validation）：max relL2 1.635e-1 → NOT linear，
+  与测试轮手工分析一致；baseline max 2.674e-1；`linear_predict.py`
+  可直接消费生成的 `scalar_basis.npz`。
+- 8 个 Simcenter ROM 案例的一致性核对全部通过（静态 RSM、Compare
+  models、电池 TVDF、NLMassSpring、WakeFraction POD、FRF Polymax、
+  MotorShaft Krylov）。详细记录见测试轮的问题清单（未随包分发）。
+
+### Known limits（未变）
+
+- 几何变化版暂不支持 `derived` 派生量。
+- tfrecord / CGNS / d3plot / `.ame` / `.red` 内部格式仍无读取器
+  （`.data`/CSV 标量表已由新脚本覆盖）。
+- CFD/瞬态的架构路由仍依据官方示例，缺少自有实证。
+
+## v0.2 - 2026-12-11
+
+### Fixed（会改变结论正确性）
+
+1. **`geometry_varying_linearity_check.py` 输入维度取错**：无条件读
+   `cfg["inputs"]["keys"]`，对 docstring 宣称支持的 `loads_json` /
+   `manifest_key`（只有 `key`）直接 KeyError → 改为从实际读到的输入向量取维度。
+2. **判定口径：平均 → 最大值**。两个脚本原先用"各场 relL2 的平均"判定，
+   1e-6 / 1e-6 / 2e-3 会被平均成 6.7e-4 而误判为 EXACT linear → 改为
+   `field_arrays` 上的 **max**，并同时打印 mean。
+3. **`linearity_check.py` 的 SVD 段内存爆炸**：float64 `np.stack(Ym)` 堆
+   200 × n_out（箱体动臂约 2.8 GB，matmul 里又堆一次），与"memory-safe
+   streaming"自相矛盾 → 单次读取 + float32 预分配缓存（`--svd-max`），
+   训练集读取次数由 3 遍降为 1 遍。
+4. **输入未标准化 / 秩亏无保护**：Re≈1e6 与角度≈25 混用时法方程条件数被
+   平方；秩亏时 `np.linalg.solve` 报错或返回垃圾 → TRAIN 统计量标准化，
+   改用 `lstsq` 最小范数解，并打印数值秩与条件数。
+5. **悬空引用**：`G2_POD_SURROGATE.md` 指向并不存在的 `linear_predict.py`；
+   G2/G4/案例集多处指向未随包分发的 `knowledge-map §x` → 前者补上真实脚本，
+   后者改为自包含表述（案例集保留为出处说明）。
+6. **`linear_predict.py` 负值输入解析失败**：argparse 把 `--mu -40061,...`
+   当成选项（载荷数据里负值是常态）→ 入口处改写为 `--mu=...` 形式。
+
+### Added
+
+- **N/A 判定分支**（SKILL.md 的 G0 exit + 两个脚本）：输入为空、输入无变化、
+  或 `n_train ≤ 系数个数` → 直接 N/A，不拟合、不推荐训练。案例集 S7 早已
+  写明该分支，但流程与脚本此前都没有。
+- **train-mean 基线**：每个测试工况同时给出"预测训练集均值场"的 relL2；
+  拟合不优于基线时给出 WARNING（先查秩/覆盖，再谈非线性）。
+- **匹配距离闸门**（几何版 `--match-tol`，默认 0.05）：归一化匹配距离超限时
+  判定标注 `contaminated by matching error`，提示该 relL2 只是非线性的上界。
+- **派生量支持**（固定网格版 config `derived`）：von Mises 等非线性泛函，
+  单独报告、**不参与判定**，并附说明（预测张量、下游再算）。
+- **`scripts/linear_predict.py`**：消费 `affine_basis.npz`（含 `mu_mean` /
+  `mu_std` / `meta`）预测新输入的场，可写 VTU 并与真值比对。
+- **固定网格版 `--audit`**：不拟合，只输出 G0 报告（splits / 网格 / 场 /
+  掩码 / 各 split 输入极值 / 数值秩）；几何版 `--audit` 现在读取**全部**
+  工况统计节点数与数组长度一致性（原先只看第一个工况）。
+- 基文件自带元数据（`meta` JSON），新增 `--out`、`--thresh`、`--svd-max`。
+- **随包冒烟测试** `scripts/tests/`：`make_fixtures.py` 生成 5 份合成数据集
+  （线性 / 非线性 / 常量输入 / 欠定 / 几何变化），`run_smoke_tests.py`
+  逐个调用脚本并校验判定分支（含派生量不参与判定、带符号输入的预测往返），
+  任一检查失败退出码非零；缺少 scipy 时几何用例记为 SKIP 而非 FAIL。
+
+### Changed
+
+- 几何版 `split_cases` 不再只认 `split/{sid}.ext`：支持 `{sid}` 出现在任意
+  位置（如 `case_{sid}.vtp`）与无 `{sid}` 的通配模式；空 split 直接报错。
+- 缺失输入记录的处理统一为 `filter_missing`，对三种输入类型都生效。
+- 几何版不再用 `float(x.split()[-1])` 从打印字符串还原数值。
+- `PHYSICSNEMO_EXAMPLES.md`：本地 checkout 已是 physicsnemo **2.4.0a0**，
+  v0.1 列出的"本地缺失"示例现已全部存在 → 改写为"以运行环境为准"的提醒；
+  补充 2.4 新增示例（unified_external_aero_recipe / aerojepa /
+  active_learning_aero / drop_test / openradioss_dataset_gen）与已核实的模型类
+  清单；Ahmed RRMSE 0.21 / 0.16 / 0.11 已对照本地 README 复核一致。
+- SKILL.md：新增 `metadata.version: 0.2`、G0 exit（N/A）、G1 判定口径
+  （max + 基线 + 秩）、工具表、两条硬规则、版本小节。
+- INSTALL.md：新增 Codex 安装位置（`~/.codex/skills/`），更新自检分支与清单。
+
+- SKILL.md 的 `description` 由 744 字符压到 453：去掉 12 个库名（skill-creator 规范要求，且已在
+  body/references 中），保留数据格式、CAE/FEA/CFD、surrogate、POD/ROM、neural operator 与
+  advisor-only 边界；不点名 PhysicsNeMo，避免与 `physicsnemo-discover` 抢触发。
+
+### Verified
+- 合成数据端到端冒烟测试（512 节点、3 输入、U3 + S6 + von Mises、含掩码）：
+  线性数据 max relL2 1.1e-15 → EXACT；非线性 → NOT linear 且触发基线
+  WARNING；常量输入 → N/A；2 个训练样本 vs 4 个系数 → N/A；
+  `linear_predict.py` 往返 relL2 2e-8 ~ 4e-8（float32 基的舍入量级，含负值输入）。
+- `scripts/tests/run_smoke_tests.py`：8/8 检查通过（本机无 scipy，几何用例 SKIP）。
+- 几何版（`loads_json` 输入、每工况节点数不同）跑通 `--audit` 与拟合：
+  原先 KeyError 的路径已修复，匹配距离闸门按预期触发（该轮使用 numpy 实现的
+  KDTree 桩件，真实 scipy 尚未在本机验证）。
+- **2026-12-11 真实数据验证（RTX 3090 + physicsnemo 26.03 容器 + 真实 scipy，
+  闭合上一条"桩件未验证"缺口）**：
+  - 箱体动臂（固定网格版，112 train / 24 test，含 derived von Mises）：
+    U_m / S_Pa 的 max test relL2 = 1.98e-06 → **EXACT**（与 v0.1 结论一致）；
+    train-mean 基线 mean 0.214 / max 0.568；von Mises 2.6e-03 ~ 8.1e-03
+    单独报告且未参与判定（派生量闸门按设计工作）。
+  - Ahmed body（几何版，60 train / 15 test 子集，真实 cKDTree）：设计矩阵
+    60×9 数值秩 9、条件数 13.9（输入标准化生效）；match-dist 中位 0.0052 /
+    最大 0.2214 > `--match-tol 0.05`，WARNING 正确标注"relL2 为非线性上界"；
+    判定 **NOT linear**（max 1.54），与 v0.1 结论一致。
+  - PHYSICSNEMO_EXAMPLES 的 2.4 新增示例名已通过官方文档/仓库独立复核
+    （unified_external_aero_recipe、aerojepa、active_learning_aero、
+    drop_test、openradioss_dataset_gen）。
+
+### Known limits（未变 / 仍开放）
+
+- 几何变化版暂不支持 `derived` 派生量。
+- tfrecord / CGNS / d3plot 读取适配器仍是 v0.3 计划项。
+- CFD/瞬态的架构路由仍依据官方示例，缺少自有实证。
+
+## v0.1 - 2026-12-09（2026-12-11 更新跨 agent 部署说明）
+
+- 首个版本：五闸门流程（G0 审计 / G1 线性 / G2 路线 / G3 神经架构 /
+  G4 训练纪律）+ 10 份参考文档 + 2 个 G1 脚本 + 2 份示例配置。
+### Doc-fix 2026-12-11 (post-review)
+- CASE_STUDY_BOOM / G1 / S6: 澄清 von Mises 两种口径（张量下游重算 ~1.2e-6 vs 直接线性拟合 2.6e-3~8.1e-3），v0.1 的 1e-6 不是错误，是部署口径；Peak ~0% 同理成立。
+- Ahmed 子集(60/15, max 1.54)与全量(408/50/50, mean 0.542)口径标注，不可直接比较。
+- 复核清单补 drop_test；SKILL.md G3 断行重排。
+- CASE_STUDY_BOOM 开头措辞：原 "All numbers are means" 与表内 max 口径矛盾，
+  改为 "除非另有标注为 mean；G1 表为 v0.2 的 max-per-field 复测"。

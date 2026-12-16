@@ -1,0 +1,377 @@
+"""Export a validated fit as a loadable open-source surrogate model package."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+
+SCHEMA_VERSION = "1.0"
+
+
+def _model_kind(payload: dict, run_payload: dict | None = None) -> str:
+    declared = (run_payload or {}).get("package_type")
+    if declared in {"static", "response_surface", "dynamic", "lti", "lpv"}:
+        return "static" if declared == "response_surface" else declared
+    if "channels" in payload:
+        return "lti"
+    if "selected_model" in payload or "quadratic_narx" in payload:
+        return "dynamic"
+    if "state_space_lpv" in payload or "causal_lpv" in payload:
+        return "lpv"
+    if "basis_path" in payload or "validation_max_relative_l2" in payload:
+        return "static"
+    raise ValueError(
+        "cannot infer model kind; expected Static/Response Surface, Dynamic, LTI, or LPV result"
+    )
+
+
+def _load_result(path: Path) -> tuple[dict, dict]:
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if isinstance(raw, dict) and raw.get("result_path") and raw.get("execution"):
+        result_path = Path(raw["result_path"])
+        if not result_path.is_absolute():
+            result_path = path.parent / result_path
+        return json.loads(result_path.read_text(encoding="utf-8-sig")), raw
+    return raw, {}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf8")
+
+
+def _validation_rows(payload: dict, kind: str, run_payload: dict) -> list[dict]:
+    rows: list[dict] = []
+    if kind == "dynamic":
+        model = payload.get("selected_model") or payload.get("quadratic_narx") or {}
+        for scenario, metric in model.get("scenarios", {}).items():
+            rows.append({"scenario": scenario, **metric})
+    elif kind == "lti":
+        for channel in payload.get("channels", []):
+            rows.append({
+                "input": channel.get("input"),
+                "output": channel.get("output"),
+                "selected_order": channel.get("selected_order"),
+                "relL2": channel.get("relL2"),
+            })
+    elif kind == "lpv":
+        model = payload.get("causal_lpv") or payload.get("state_space_lpv") or {}
+        rows.append({"scenario": "schedule_validation", "steps": len(model.get("validation_time", []))})
+    else:
+        rows.append({
+            "scenario": "producer_or_loo_validation",
+            "relL2_max": payload.get("validation_max_relative_l2"),
+            "relL2_mean": payload.get("validation_mean_relative_l2"),
+            "max_abs": payload.get("validation_max_absolute_error_mm"),
+        })
+    comparison = run_payload.get("official_comparison")
+    if comparison:
+        rows.append({"official_comparison": comparison})
+    return rows
+
+
+def _io(payload: dict, kind: str) -> tuple[list[str], list[str]]:
+    if kind == "dynamic":
+        return payload.get("input_names", []), payload.get("output_names", [])
+    if kind == "lti":
+        return payload.get("inputs", []), payload.get("outputs", [])
+    if kind == "lpv":
+        model = payload.get("causal_lpv") or payload.get("state_space_lpv") or {}
+        return model.get("inputs", []), model.get("outputs", [])
+    return payload.get("input_names", []), payload.get("output_names", [])
+
+
+def _export_static(payload: dict, model_dir: Path, model_file: Path | None) -> dict:
+    basis_path = model_file or Path(payload["basis_path"])
+    if not basis_path.exists():
+        raise ValueError(f"static model file not found: {basis_path}")
+    basis = np.load(basis_path, allow_pickle=False)
+    meta = json.loads(str(basis["meta"]))
+    active = meta.get("active")
+    if active is None:
+        active = (np.asarray(basis["mu_std"], dtype=float) > 0.0).tolist()
+    field_names = meta.get("names")
+    if not field_names:
+        field_names = [meta.get("field_name", "field")]
+    field_sizes = meta.get("sizes")
+    if not field_sizes:
+        field_sizes = [int(meta.get("components", 1))]
+    np.savez_compressed(
+        model_dir / "selected_model.npz",
+        **{name: basis[name] for name in basis.files},
+    )
+    model = {
+        "model_type": "affine_field_basis",
+        "input_names": payload.get("input_names", []),
+        "field_names": field_names,
+        "field_sizes": field_sizes,
+        "n_points": meta.get("n_points"),
+        "affine": meta.get("affine", True),
+        "active_inputs": active,
+        "source_basis_sha256": _sha256(basis_path),
+        "usage": "Compute [1,(inputs-active_mean)/active_scale] @ B and reshape by field sizes.",
+    }
+    _json(model_dir / "selected_model.json", model)
+    return {"format": ["npz", "json"], "model_type": model["model_type"]}
+
+
+def _export_dynamic(payload: dict, model_dir: Path) -> dict:
+    from export_rom_model import export_dynamic
+
+    detail = export_dynamic(payload, model_dir)
+    (model_dir / "narx_model.json").rename(model_dir / "selected_model.json")
+    (model_dir / "narx_model.npz").rename(model_dir / "selected_model.npz")
+    return detail
+
+
+def _export_lti(payload: dict, model_dir: Path) -> dict:
+    from export_rom_model import export_lti
+
+    detail = export_lti(payload, model_dir)
+    (model_dir / "lti_model.npz").rename(model_dir / "selected_model.npz")
+    state_space = np.load(model_dir / "selected_model.npz", allow_pickle=False)
+    model = {
+        "model_type": "continuous_lti_state_space",
+        "input_names": payload.get("inputs", []),
+        "output_names": payload.get("outputs", []),
+        "state_names": [str(item) for item in state_space["states"].tolist()],
+        "deployment_formats": ["npz", "modelica"],
+        "usage": "Integrate dx/dt=A*x+B*u and return y=C*x+D*u.",
+    }
+    _json(model_dir / "selected_model.json", model)
+    return detail
+
+
+def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dict:
+    model = payload.get("causal_lpv")
+    model_type = "causal_lpv_convolution"
+    if model is None:
+        from export_rom_model import export_lpv
+
+        detail = export_lpv(payload, model_dir)
+        (model_dir / "lpv_model.npz").rename(model_dir / "selected_model.npz")
+        (model_dir / "lpv_model.json").rename(model_dir / "selected_model.json")
+        return detail
+
+    time = np.asarray(model["validation_time"], dtype=float)
+    parameters = np.asarray(model["parameters"], dtype=float)
+    inputs = model["inputs"]
+    outputs = model["outputs"]
+    arrays = {
+        "time": time,
+        "schedule_time": np.asarray(model["schedule_time"], dtype=float),
+        "schedule_value": np.asarray(model["schedule_value"], dtype=float),
+        "parameters": parameters,
+        "inputs": np.asarray(inputs),
+        "outputs": np.asarray(outputs),
+        "prediction": np.asarray(model["prediction"], dtype=float),
+    }
+    kernel_keys = []
+    if package_root:
+        from ansys_lpv_rom import impulse_response, load_step
+
+        dt = float(np.median(np.diff(time))) if len(time) > 1 else 1.0
+        for input_name in inputs:
+            for parameter in parameters:
+                raw_time, response = load_step(Path(package_root), input_name, float(parameter))
+                local_time = np.arange(raw_time[0], raw_time[-1] + dt / 2.0, dt)
+                local_response = np.column_stack([
+                    np.interp(local_time, raw_time, response[:, column])
+                    for column in range(len(outputs))
+                ])
+                key = f"kernel__{input_name}__{parameter:.16g}"
+                arrays[key] = impulse_response(local_time, local_response)
+                kernel_keys.append(key)
+    np.savez_compressed(model_dir / "selected_model.npz", **arrays)
+    model_json = {
+        "model_type": model_type,
+        "input_names": inputs,
+        "output_names": outputs,
+        "parameters": parameters.tolist(),
+        "interpolation": "PCHIP over scheduling parameter and local impulse kernels",
+        "kernel_keys": kernel_keys,
+        "needs_source_data_for_kernels": not kernel_keys,
+        "usage": (
+            "Interpolate kernels at p(t-lag), integrate u(t-lag)*kernel[lag] over history."
+            if kernel_keys else
+            "NPZ contains the validation rollout only and is not reusable for a new schedule."
+        ),
+    }
+    if payload.get("reference_comparison"):
+        model_json["reference_comparison"] = payload["reference_comparison"]
+    _json(model_dir / "selected_model.json", model_json)
+    return {"format": ["npz", "json"], "model_type": model_type, "steps": len(time)}
+
+
+def _write_inference(package_dir: Path) -> None:
+    inference = package_dir / "inference"
+    inference.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).with_name("surrogate_inference.py")
+    (inference / "predict.py").write_bytes(source.read_bytes())
+    requirements = "numpy\nscipy\nscikit-learn\n"
+    (inference / "requirements.txt").write_text(requirements, encoding="utf8")
+
+
+def _write_metadata(
+    package_dir: Path, payload: dict, run_payload: dict, kind: str,
+    result_path: Path, detail: dict,
+) -> None:
+    metadata = package_dir / "metadata"
+    metadata.mkdir(parents=True, exist_ok=True)
+    inputs, outputs = _io(payload, kind)
+    _json(metadata / "inputs.json", {"names": inputs})
+    _json(metadata / "outputs.json", {"names": outputs})
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "package_role": "surrogate_model_package",
+        "not_included": [
+            "live data ingestion", "state estimation", "online calibration",
+            "drift monitoring", "digital twin runtime",
+        ],
+        "model_kind": kind,
+        "model_detail": detail,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "source_result": {
+            "path": str(result_path),
+            "sha256": _sha256(result_path),
+        },
+        "inference": {
+            "entrypoint": "inference/predict.py",
+            "input_format": "JSON: {inputs:{name:[values]}, time:[values]}",
+            "output_format": "JSON and NPZ",
+        },
+    }
+    _json(metadata / "manifest.json", manifest)
+    training = {
+        "package_root": run_payload.get("package_root", payload.get("package_root")),
+        "train": run_payload.get("train", payload.get("train")),
+        "validation": run_payload.get("validation", payload.get("validation")),
+        "result_payload": {
+            key: payload[key] for key in (
+                "model_selection", "selected_deployable", "retained_channels",
+                "retained_relL2_max", "retained_relL2_mean", "n_snapshots",
+                "input_ranges", "output_ranges",
+            ) if key in payload
+        },
+    }
+    _json(metadata / "training_config.json", training)
+    ports = {
+        "inputs": [{"name": name} for name in inputs],
+        "outputs": [{"name": name} for name in outputs],
+    }
+    if payload.get("input_ranges"):
+        for port in ports["inputs"]:
+            port["range"] = payload["input_ranges"].get(port["name"])
+    if payload.get("output_ranges"):
+        for port in ports["outputs"]:
+            port["range"] = payload["output_ranges"].get(port["name"])
+    if kind == "static" and payload.get("unit"):
+        for port in ports["outputs"]:
+            port["unit"] = payload["unit"]
+    _json(metadata / "ports_and_units.json", ports)
+
+    validation_dir = package_dir / "validation"
+    validation_dir.mkdir(parents=True, exist_ok=True)
+    _json(validation_dir / "scenarios.json", {"rows": _validation_rows(payload, kind, run_payload)})
+    metrics = {
+        "metric_definitions_are_open_source": ["relL2", "RMSE", "max_abs"],
+        "vendor_metrics_are_not_equivalent": ["relErr", "maxAbs"],
+    }
+    if kind == "dynamic":
+        model = payload.get("selected_model") or payload.get("quadratic_narx") or {}
+        values = [item.get("relL2_max") for item in model.get("scenarios", {}).values()]
+        metrics["selected_relL2_max"] = max(values) if values else None
+        metrics["selected_deployable"] = payload.get("selected_deployable")
+    elif kind == "lti":
+        metrics.update({
+            key: payload.get(key) for key in (
+                "retained_channels", "retained_relL2_max", "retained_relL2_mean"
+            )
+        })
+    elif kind == "lpv":
+        metrics["reference_comparison"] = payload.get("reference_comparison")
+    else:
+        metrics.update({
+            key: payload.get(key) for key in (
+                "validation_max_relative_l2", "validation_mean_relative_l2",
+                "validation_max_absolute_error_mm",
+            )
+        })
+    _json(validation_dir / "metrics.json", metrics)
+
+    reports = package_dir / "reports"
+    reports.mkdir(parents=True, exist_ok=True)
+    selected = payload.get("model_selection", {}).get("selected", detail.get("model_type", kind))
+    model_card = [
+        "# Model Card", "",
+        f"- Model kind: `{kind}`",
+        f"- Selected method: `{selected}`",
+        f"- Inputs: {', '.join(inputs) or 'not recorded'}",
+        f"- Outputs: {', '.join(outputs) or 'not recorded'}",
+        "- Intended use: offline surrogate inference from finished simulation data.",
+        "- Out of scope: live data, state estimation, online calibration and drift monitoring.",
+    ]
+    (reports / "model_card.md").write_text("\n".join(model_card) + "\n", encoding="utf8")
+    validation_report = [
+        "# Validation Report", "",
+        "Errors use open-source `relL2`, `RMSE` and `max_abs`; vendor `relErr`",
+        "and `maxAbs` are retained separately and are not treated as equivalent.",
+        "",
+        "See `validation/metrics.json` and `validation/scenarios.json`.",
+    ]
+    (reports / "validation_report.md").write_text("\n".join(validation_report) + "\n", encoding="utf8")
+
+
+def export_package(result: Path, output_dir: Path, kind: str = "auto",
+                   model_file: Path | None = None,
+                   package_root: str | Path | None = None) -> dict:
+    payload, run_payload = _load_result(result)
+    resolved_kind = kind if kind != "auto" else _model_kind(payload, run_payload)
+    if resolved_kind == "response_surface":
+        resolved_kind = "static"
+    package_dir = output_dir.resolve()
+    model_dir = package_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_kind == "static":
+        detail = _export_static(payload, model_dir, model_file)
+    elif resolved_kind == "dynamic":
+        detail = _export_dynamic(payload, model_dir)
+    elif resolved_kind == "lti":
+        detail = _export_lti(payload, model_dir)
+    elif resolved_kind == "lpv":
+        lpv_root = package_root or run_payload.get("package_root") or payload.get("package_root")
+        detail = _export_lpv(payload, model_dir, lpv_root)
+    else:
+        raise ValueError(f"unsupported model kind: {resolved_kind}")
+    _write_inference(package_dir)
+    _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail)
+    return {"kind": resolved_kind, "output_dir": str(package_dir), **detail}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--result", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--kind", choices=("auto", "static", "response_surface", "dynamic", "lti", "lpv"), default="auto")
+    parser.add_argument("--model-file", type=Path, help="Static basis NPZ when the result JSON has no basis_path")
+    parser.add_argument("--package-root", type=Path, help="Source package root; required to embed reusable LPV kernels")
+    args = parser.parse_args()
+    print(json.dumps(export_package(
+        args.result, args.output_dir, args.kind, args.model_file, args.package_root
+    ), allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

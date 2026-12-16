@@ -1,0 +1,10 @@
+mcp>=1.0
+numpy>=1.24
+scipy>=1.10
+pyvista>=0.43
+pandas>=2.0
+scikit-learn>=1.3
+
+# Optional format readers:
+# tensorflow
+# lasso-python

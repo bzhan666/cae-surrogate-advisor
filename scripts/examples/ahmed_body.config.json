@@ -1,0 +1,16 @@
+{
+  "data_root": "/data/ahmed",
+  "splits": {
+    "train": { "pattern": "train/{sid}.vtp" },
+    "validation": { "pattern": "validation/{sid}.vtp" },
+    "test": { "pattern": "test/{sid}.vtp" }
+  },
+  "inputs": {
+    "type": "info_txt_kv",
+    "keys": ["Length", "Width", "Height", "GroundClearance",
+             "SlantAngle", "FilletRadius", "Velocity", "Re (based on length)"]
+  },
+  "field_arrays": ["U", "p", "wallShearStress", "nut", "k", "omega", "yPlus"],
+  "affine": true,
+  "ref_stride": 5
+}

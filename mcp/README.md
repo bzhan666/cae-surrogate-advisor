@@ -1,0 +1,114 @@
+# cae-surrogate-mcp
+
+Execution companion for the `cae-surrogate-advisor` skill. The skill makes the
+engineering decision. The MCP server runs cheap, local checks and returns
+structured evidence.
+
+| Tool | Purpose | Side effects |
+|---|---|---|
+| `env_probe()` | Compact route/library/GPU availability | none |
+| `g0_audit(path)` | Detect and inventory supported CAE packages | none |
+| `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes a basis when requested |
+| `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only requested output |
+| `plan_training(...)` | Open-source route and implementation plan | none |
+| `compute_ansys_rom(...)` | Auto-detect and compute a Dynamic/LTI/LPV local baseline | writes JSON and optional portable model package |
+
+The MCP server never starts training, GPU jobs or commercial solvers. Its scope
+ends at a trained surrogate model package.
+It supports both MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
+
+## Token policy
+
+Every tool defaults to compact structured output. Use
+`response_format="report"` only for failure diagnosis or when the user asks for
+raw evidence. `g1_linearity` also caps raw diagnostics to a short head/tail;
+`g0_audit` omits the raw report in compact mode.
+
+## Supported audit paths
+
+- OpenFOAM case directories
+- VTU, VTP and VTK mesh files
+- CGNS, TFRecord and LS-DYNA d3plot through `scripts/format_adapters.py`
+- Ansys Twin Builder packages through `scripts/ansys_g0_audit.py` and `scripts/ansys_g1.py` (`package_type: "ansys_static_rom"` / `"ansys_response_surface"`)
+- Simcenter scalar `.data` tables and CSV/TSV time series
+- Fixed-mesh and geometry-varying sample packages
+
+## Local execution entries
+
+- `scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
+  Dynamic splits from official `learnCases`, performs training-only Dynamic
+  model-zoo selection, fits a compact open-source model, writes `.run.json` +
+  result JSON, and compares vendor metrics when present.
+- `scripts/export_surrogate_package.py` converts validated results to a portable
+  `model/`, `inference/`, `metadata/`, `validation/`, and `reports/` package.
+  LTI also exports a state-space Modelica block; LPV prefers stable causal
+  convolution for portable inference.
+
+Optional format readers:
+
+```bash
+pip install tensorflow       # TFRecord
+pip install lasso-python     # d3plot
+```
+
+## Install
+
+Use the interpreter that will host the MCP server:
+
+```bash
+pip install -r mcp/requirements.txt
+python mcp/cae_advisor_mcp.py
+```
+
+The server finds `<skill>/scripts/*.py` relative to `mcp/`, so keep both
+directories together.
+
+## Register with Codex
+
+Add the absolute path to the active Codex configuration:
+
+```toml
+[mcp_servers.cae-surrogate-advisor]
+command = "python"
+args = ["C:/absolute/path/to/cae-surrogate-advisor/mcp/cae_advisor_mcp.py"]
+```
+
+Point `command` at an interpreter that has `mcp` and the optional analysis
+dependencies installed. Restart Codex after changing the configuration.
+
+## Claude Code and OpenCode
+
+Claude Code:
+
+```bash
+claude mcp add cae-surrogate-advisor -- python /abs/path/to/mcp/cae_advisor_mcp.py
+```
+
+OpenCode:
+
+```json
+{
+  "mcp": {
+    "cae-surrogate-advisor": {
+      "type": "local",
+      "command": ["python", "/abs/path/to/mcp/cae_advisor_mcp.py"],
+      "enabled": true
+    }
+  }
+}
+```
+
+## One-stop flow
+
+1. `env_probe()` returns feasible routes and exact `pip install` commands.
+2. `g0_audit(path)` identifies the dataset and checks format/layout.
+3. `g1_linearity(config)` returns the gate verdict and numeric evidence.
+4. G2/G3 choose the route and architecture from that evidence.
+5. `plan_training(...)` returns the open-source primary stack, runtime,
+   alternatives, implementation recipe and missing install commands.
+   `training_entrypoint="..."` adds commands only when a real entrypoint is
+   supplied and exists. Without one, `commands` is empty and the missing
+   prerequisite is reported in `gaps`.
+
+If MCP is not connected, the skill falls back to the same scripts and keeps
+working.
