@@ -256,6 +256,130 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
     }
 
 
+def _predict_pod_rbf(
+    model: dict, npz: np.lib.npyio.NpzFile, request: dict,
+) -> tuple[np.ndarray, dict]:
+    arrays, _ = _named_arrays(request)
+    names = model["input_names"]
+    missing = [name for name in names if name not in arrays]
+    if missing:
+        raise ValueError(f"missing inputs: {missing}")
+    raw = np.column_stack([np.asarray(arrays[name]).reshape(-1) for name in names])
+    if raw.shape[0] != 1:
+        raise ValueError("POD+RBF inference expects one input point")
+    evaluated, applicability = _input_domain_guard(model, names, raw, request)
+    mean = np.asarray(npz["mu_mean"], dtype=float)
+    scale = np.asarray(npz["mu_std"], dtype=float)
+    standardized = (evaluated[0] - mean) / scale
+    centers = np.asarray(npz["centers"], dtype=float)
+    weights = np.asarray(npz["weights"], dtype=float)
+    basis = np.asarray(npz["basis"], dtype=float)
+    pod_mean = np.asarray(npz["pod_mean"], dtype=float)
+    length_scale = float(model.get("length_scale", 1.0))
+    if not np.isfinite(length_scale) or length_scale <= 0.0:
+        raise ValueError("length_scale must be a positive number")
+    distances = standardized[None, :] - centers
+    kernel = np.exp(
+        -np.sum(distances ** 2, axis=1) / (2.0 * length_scale ** 2)
+    )
+    field = pod_mean + basis @ (kernel @ weights)
+    names_out = list(
+        model.get("output_names") or model.get("field_names") or ["field"]
+    )
+    return field.reshape(1, -1), {
+        "output_names": names_out,
+        "outputs": {names_out[0]: field.reshape(1, -1).tolist()},
+        "applicability": applicability,
+    }
+
+
+def _predict_scalar_response_surface(
+    model: dict, npz: np.lib.npyio.NpzFile, request: dict,
+) -> tuple[np.ndarray, dict]:
+    arrays, _ = _named_arrays(request)
+    names = model["input_names"]
+    missing = [name for name in names if name not in arrays]
+    if missing:
+        raise ValueError(f"missing inputs: {missing}")
+    raw = np.column_stack([np.asarray(arrays[name]).reshape(-1) for name in names])
+    if raw.shape[0] != 1:
+        raise ValueError("response-surface inference expects one input point")
+    evaluated, applicability = _input_domain_guard(model, names, raw, request)
+    mean = np.asarray(npz["mu_mean"], dtype=float)
+    scale = np.asarray(npz["mu_std"], dtype=float)
+    standardized = (evaluated[0] - mean) / scale
+    exponents = np.asarray(npz["exponents"], dtype=float)
+    coefficients = np.asarray(npz["coefficients"], dtype=float)
+    features = np.prod(standardized[None, :] ** exponents, axis=1)
+    value = np.asarray([[float(features @ coefficients)]])
+    names_out = list(model.get("output_names") or ["value"])
+    return value, {
+        "output_names": names_out,
+        "outputs": {names_out[0]: [[float(value[0, 0])]]},
+        "applicability": applicability,
+    }
+
+
+def _predict_dmd(
+    model: dict, npz: np.lib.npyio.NpzFile, request: dict,
+) -> tuple[np.ndarray, dict]:
+    arrays, time = _named_arrays(request)
+    names = model["input_names"]
+    missing = [name for name in names if name not in arrays]
+    if missing:
+        raise ValueError(f"missing inputs: {missing}")
+    u = np.column_stack([np.asarray(arrays[name]).reshape(-1) for name in names])
+    if time is not None and len(time) != len(u):
+        raise ValueError("time and input lengths differ")
+    u, applicability = _input_domain_guard(model, names, u, request)
+    a_tilde = np.asarray(npz["A_tilde"])
+    modes = np.asarray(npz["modes"])
+    b = np.asarray(npz["B"]) if "B" in npz.files else None
+    if a_tilde.shape[0] != a_tilde.shape[1]:
+        raise ValueError("A_tilde must be square")
+    if modes.shape[1] != a_tilde.shape[0]:
+        raise ValueError("modes columns must match the reduced state")
+    if len(model["output_names"]) != modes.shape[0]:
+        raise ValueError("output_names must match the number of DMD mode rows")
+    if b is not None and b.shape != (a_tilde.shape[0], u.shape[1]):
+        raise ValueError("DMDc B must have shape [state, input]")
+    order = a_tilde.shape[0]
+    initial_state = request.get("initial_state")
+    initial_output = request.get("initial_output")
+    if initial_state is not None:
+        state = np.asarray(initial_state, dtype=a_tilde.dtype).reshape(-1)
+        if state.shape != (order,):
+            raise ValueError("initial_state must have one value per reduced state")
+    elif initial_output is not None:
+        y0 = np.asarray(initial_output, dtype=float).reshape(-1)
+        if y0.shape != (modes.shape[0],):
+            raise ValueError("initial_output must match the full state dimension")
+        state = np.linalg.lstsq(modes, y0, rcond=None)[0]
+    else:
+        state = np.zeros(order, dtype=a_tilde.dtype)
+    rows = []
+    for step in range(len(u)):
+        rows.append(modes @ state)
+        state = a_tilde @ state
+        if b is not None:
+            state = state + b @ u[step]
+    result = np.asarray(rows)
+    if np.iscomplexobj(result):
+        if np.max(np.abs(result.imag)) > 1e-10 * max(
+            1.0, float(np.max(np.abs(result.real)))
+        ):
+            raise ValueError("complex DMD rollout has a non-negligible imaginary part")
+        result = result.real
+    return result, {
+        "output_names": model["output_names"],
+        "outputs": {
+            name: result[:, index].tolist()
+            for index, name in enumerate(model["output_names"])
+        },
+        "applicability": applicability,
+    }
+
+
 def _ordered_kernel_keys(input_name: str, parameters: np.ndarray, all_keys: list[str]) -> list[str]:
     prefix = f"kernel__{input_name}__"
     candidates = [key for key in all_keys if key.startswith(prefix)]
@@ -467,9 +591,12 @@ def predict(package_dir: str | Path, request: dict) -> dict:
     npz = np.load(root / "model" / "selected_model.npz", allow_pickle=False)
     handlers: dict[str, Callable[..., tuple[np.ndarray, dict]]] = {
         "affine_field_basis": _predict_static,
+        "pod_rbf": _predict_pod_rbf,
         "polynomial_narx": _predict_dynamic,
         "continuous_lti_state_space": _predict_lti,
         "causal_lpv_convolution": _predict_lpv,
+        "dmd_operator": _predict_dmd,
+        "scalar_response_surface": _predict_scalar_response_surface,
     }
     handler = handlers.get(str(model.get("model_type")))
     if handler is None:
@@ -495,9 +622,12 @@ def predict_unguarded(
     """
     handlers: dict[str, Callable[..., tuple[np.ndarray, dict]]] = {
         "affine_field_basis": _predict_static,
+        "pod_rbf": _predict_pod_rbf,
         "polynomial_narx": _predict_dynamic,
         "continuous_lti_state_space": _predict_lti,
         "causal_lpv_convolution": _predict_lpv,
+        "dmd_operator": _predict_dmd,
+        "scalar_response_surface": _predict_scalar_response_surface,
     }
     handler = handlers.get(str(model.get("model_type")))
     if handler is None:

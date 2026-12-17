@@ -19,21 +19,101 @@ class FitResultError(ValueError):
 
 _REQUIRED = {
     "affine_field_basis": ("B", "mu_mean", "mu_std"),
+    "pod_rbf": (
+        "basis", "pod_mean", "centers", "weights", "mu_mean", "mu_std",
+    ),
     "polynomial_narx": ("mean", "scale", "coefficients", "intercept"),
     "continuous_lti_state_space": ("A", "B", "C", "D"),
     "causal_lpv_convolution": (
         "time", "schedule_time", "schedule_value", "parameters",
     ),
+    "dmd_operator": ("A_tilde", "modes", "eigvals"),
+    "scalar_response_surface": (
+        "coefficients", "exponents", "mu_mean", "mu_std",
+    ),
+}
+
+_OPTIONAL = {
+    "dmd_operator": ("B",),
+}
+
+_SHAPE_RULES = {
+    "pod_rbf": {
+        "basis": 2, "pod_mean": 1, "centers": 2, "weights": 2,
+        "mu_mean": 1, "mu_std": 1,
+    },
+    "dmd_operator": {
+        "A_tilde": 2, "modes": 2, "eigvals": 1, "B": 2,
+    },
+    "scalar_response_surface": {
+        "coefficients": 1, "exponents": 2, "mu_mean": 1, "mu_std": 1,
+    },
 }
 
 
 def _validated_array(name: str, value: Any) -> np.ndarray:
     array = np.asarray(value)
-    if array.dtype.kind not in "biuf":
+    if array.dtype.kind not in "biufc":
         raise FitResultError(f"fit-result array {name!r} must be numeric")
-    if array.dtype.kind == "f" and not np.isfinite(array).all():
+    if array.dtype.kind in "fc" and not (
+        np.isfinite(array.real).all() and np.isfinite(array.imag).all()
+    ):
         raise FitResultError(f"fit-result array {name!r} contains non-finite values")
     return array
+
+
+def _validate_shapes(model_type: str, arrays: dict[str, np.ndarray]) -> None:
+    rules = _SHAPE_RULES.get(model_type)
+    if not rules:
+        return
+    for name, ndim in rules.items():
+        if name not in arrays:
+            continue
+        if arrays[name].ndim != ndim:
+            raise FitResultError(
+                f"fit-result array {name!r} must be {ndim}D, "
+                f"got shape {arrays[name].shape}"
+            )
+    if model_type == "pod_rbf":
+        basis, centers = arrays["basis"], arrays["centers"]
+        if arrays["pod_mean"].shape != (basis.shape[0],):
+            raise FitResultError("pod_mean length must match basis rows")
+        if arrays["weights"].shape != (centers.shape[0], basis.shape[1]):
+            raise FitResultError("weights must have shape [centers, basis_cols]")
+        if arrays["mu_mean"].shape != (centers.shape[1],):
+            raise FitResultError("mu_mean length must match centers columns")
+        if arrays["mu_std"].shape != arrays["mu_mean"].shape:
+            raise FitResultError("mu_std must match mu_mean")
+        if not np.all(arrays["mu_std"] > 0.0):
+            raise FitResultError("mu_std must be strictly positive")
+    elif model_type == "dmd_operator":
+        a_tilde, modes, eigvals = (
+            arrays["A_tilde"], arrays["modes"], arrays["eigvals"]
+        )
+        if a_tilde.shape[0] != a_tilde.shape[1]:
+            raise FitResultError("A_tilde must be square")
+        if modes.shape[1] != a_tilde.shape[0]:
+            raise FitResultError("modes columns must match A_tilde order")
+        if eigvals.shape != (a_tilde.shape[0],):
+            raise FitResultError("eigvals length must match A_tilde order")
+        if "B" in arrays and arrays["B"].shape[0] != a_tilde.shape[0]:
+            raise FitResultError("B rows must match A_tilde order")
+    elif model_type == "scalar_response_surface":
+        coefficients, exponents = arrays["coefficients"], arrays["exponents"]
+        if coefficients.ndim != 1:
+            raise FitResultError("coefficients must be 1D")
+        if exponents.shape[0] != coefficients.shape[0]:
+            raise FitResultError("exponents rows must match coefficients")
+        if arrays["mu_mean"].shape != (exponents.shape[1],):
+            raise FitResultError("mu_mean length must match exponents columns")
+        if arrays["mu_std"].shape != arrays["mu_mean"].shape:
+            raise FitResultError("mu_std must match mu_mean")
+        if not np.all(arrays["mu_std"] > 0.0):
+            raise FitResultError("mu_std must be strictly positive")
+        if not np.all(exponents >= 0.0) or not np.all(
+            np.isclose(exponents, np.round(exponents))
+        ):
+            raise FitResultError("exponents must be non-negative integers")
 
 
 def _finite_array(npz: np.lib.npyio.NpzFile, name: str) -> np.ndarray:
@@ -64,6 +144,13 @@ def load_fit_result(model_json: str | Path, npz_path: str | Path) -> tuple[dict,
         raise FitResultError(f"cannot read fit-result NPZ: {npz_path}") from exc
     for name in required_arrays:
         _finite_array(npz, name)
+    optional_arrays = {
+        name: _validated_array(name, npz[name])
+        for name in _OPTIONAL.get(model_type, ()) if name in npz.files
+    }
+    shape_arrays = {name: np.asarray(npz[name]) for name in required_arrays}
+    shape_arrays.update(optional_arrays)
+    _validate_shapes(model_type, shape_arrays)
     if model_type == "causal_lpv_convolution" and not model.get("kernel_keys"):
         raise FitResultError("LPV fit results must include reusable kernel_keys")
     return model, npz
@@ -84,6 +171,13 @@ def write_fit_result(
         )
     for name in _REQUIRED[model_type]:
         _validated_array(name, arrays[name])
+    optional = {
+        name: arrays[name]
+        for name in _OPTIONAL.get(model_type, ()) if name in arrays
+    }
+    for name, value in optional.items():
+        _validated_array(name, value)
+    _validate_shapes(model_type, {**arrays, **optional})
     json_path, array_path = Path(model_json), Path(npz_path)
     json_path.parent.mkdir(parents=True, exist_ok=True)
     array_path.parent.mkdir(parents=True, exist_ok=True)

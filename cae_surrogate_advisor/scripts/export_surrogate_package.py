@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 from datetime import datetime, timezone
 from importlib import import_module
 from pathlib import Path
@@ -21,7 +22,22 @@ try:
 except ImportError:
     from export_formats.contract import FitResultError  # type: ignore[no-redef]
 
+try:
+    from .export_formats.contract import load_fit_result
+except ImportError:
+    from export_formats.contract import load_fit_result  # type: ignore[no-redef]
+
 SCHEMA_VERSION = "1.0"
+
+_FIT_KIND = {
+    "affine_field_basis": "static",
+    "pod_rbf": "static",
+    "scalar_response_surface": "static",
+    "polynomial_narx": "dynamic",
+    "dmd_operator": "dynamic",
+    "continuous_lti_state_space": "lti",
+    "causal_lpv_convolution": "lpv",
+}
 
 
 def _model_kind(payload: dict, run_payload: dict | None = None) -> str:
@@ -435,12 +451,25 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
     else:
         raise ValueError(f"unsupported model kind: {resolved_kind}")
     _write_inference(package_dir)
+    model_json = package_dir / "model" / "selected_model.json"
+    model_npz = package_dir / "model" / "selected_model.npz"
+    exports = _run_exporters(package_dir, model_json, model_npz, export_formats)
+    _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail, exports)
+    return {
+        "kind": resolved_kind,
+        "output_dir": str(package_dir),
+        "exports": exports,
+        **detail,
+    }
+
+
+def _run_exporters(
+    package_dir: Path, model_json: Path, model_npz: Path, export_formats: str,
+) -> dict[str, dict]:
     exports: dict[str, dict] = {}
     requested = [
         item.strip().lower() for item in export_formats.split(",") if item.strip()
     ]
-    model_json = package_dir / "model" / "selected_model.json"
-    model_npz = package_dir / "model" / "selected_model.npz"
     exporters = {
         "onnx": ("onnx_export", "export"),
         "torch": ("torch_export", "export"),
@@ -478,18 +507,47 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
                 f"{', '.join(sorted(unsupported))}; use the native package or ONNX"
             ),
         }
-    _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail, exports)
-    return {
-        "kind": resolved_kind,
-        "output_dir": str(package_dir),
-        "exports": exports,
-        **detail,
+    return exports
+
+
+def export_fit_result(
+    model_json: str | Path, npz_path: str | Path, output_dir: str | Path,
+    export_formats: str = "onnx",
+) -> dict:
+    """Package a validated fit-result pair without a producer result JSON."""
+    payload, _ = load_fit_result(model_json, npz_path)
+    kind = _FIT_KIND.get(str(payload.get("model_type")))
+    if kind is None:
+        raise ValueError(
+            f"unsupported fit-result model_type: {payload.get('model_type')!r}"
+        )
+    package_dir = Path(output_dir).resolve()
+    model_dir = package_dir / "model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(model_json, model_dir / "selected_model.json")
+    shutil.copyfile(npz_path, model_dir / "selected_model.npz")
+    _write_inference(package_dir)
+    exports = _run_exporters(
+        package_dir, model_dir / "selected_model.json",
+        model_dir / "selected_model.npz", export_formats,
+    )
+    detail = {
+        "format": ["npz", "json"],
+        "model_type": payload["model_type"],
     }
+    _write_metadata(package_dir, payload, {}, kind, Path(model_json), detail, exports)
+    return {"kind": kind, "output_dir": str(package_dir), "exports": exports, **detail}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--result", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--result", type=Path)
+    source.add_argument(
+        "--fit-model", type=Path,
+        help="Fit-result model JSON written by write_fit_result (needs --fit-npz)",
+    )
+    parser.add_argument("--fit-npz", type=Path, help="Fit-result NPZ path")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument(
         "--kind",
@@ -504,10 +562,17 @@ def main() -> None:
     )
     parser.add_argument("--json-out", type=Path, help="Structured result file for MCP callers")
     args = parser.parse_args()
-    result = export_package(
-        args.result, args.output_dir, args.kind, args.model_file, args.package_root,
-        args.export_formats
-    )
+    if args.fit_model:
+        if not args.fit_npz:
+            parser.error("--fit-model requires --fit-npz")
+        result = export_fit_result(
+            args.fit_model, args.fit_npz, args.output_dir, args.export_formats
+        )
+    else:
+        result = export_package(
+            args.result, args.output_dir, args.kind, args.model_file,
+            args.package_root, args.export_formats
+        )
     if args.json_out:
         write_result(args.json_out, result)
     print(json.dumps(result, allow_nan=False))

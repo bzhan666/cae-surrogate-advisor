@@ -62,7 +62,7 @@ def probe_requests(model: dict, npz: np.lib.npyio.NpzFile) -> list[dict]:
     model_type = model["model_type"]
     names = list(model["input_names"])
     ranges = input_ranges(model, names)
-    if model_type == "affine_field_basis":
+    if model_type in ("affine_field_basis", "pod_rbf", "scalar_response_surface"):
         requests = []
         for label, values in (
             ("training_domain", [(low + high) * 0.5 for low, high in ranges.values()]),
@@ -102,6 +102,12 @@ def probe_requests(model: dict, npz: np.lib.npyio.NpzFile) -> list[dict]:
         elif model_type == "continuous_lti_state_space":
             dt = float(model.get("sample_period", 1.0))
             request["time"] = (np.arange(n_steps) * dt).tolist()
+        elif model_type == "dmd_operator":
+            order = int(np.asarray(npz["A_tilde"]).shape[0])
+            request["time"] = list(range(n_steps))
+            request["initial_state"] = np.linspace(
+                -0.1, 0.1, order
+            ).tolist() if order else []
         else:
             request["time"] = list(range(n_steps))
         requests.append(request)
@@ -153,7 +159,9 @@ def _schedule_sweep_request(
 def reference_array(response: dict, names: list[str]) -> np.ndarray:
     """Flatten a predict-style response into the [step, output] comparison grid."""
     outputs = response["outputs"]
-    if response["model_type"] == "affine_field_basis":
+    if response["model_type"] in (
+        "affine_field_basis", "pod_rbf", "scalar_response_surface"
+    ):
         return np.concatenate([
             np.asarray(outputs[name], dtype=float).reshape(1, -1)
             for name in names

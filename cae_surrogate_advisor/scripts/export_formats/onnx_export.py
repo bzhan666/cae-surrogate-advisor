@@ -331,6 +331,220 @@ def _lti_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     )
 
 
+def _pod_rbf_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
+    input_names = list(model["input_names"])
+    output_names = list(
+        model.get("output_names") or model.get("field_names") or ["field"]
+    )
+    if len(output_names) != 1:
+        raise ValueError("pod_rbf ONNX export requires exactly one output name")
+    centers = np.asarray(npz["centers"], dtype=float)
+    weights = np.asarray(npz["weights"], dtype=float)
+    basis = np.asarray(npz["basis"], dtype=float)
+    pod_mean = np.asarray(npz["pod_mean"], dtype=float)
+    mu_mean = np.asarray(npz["mu_mean"], dtype=float).reshape(1, -1)
+    mu_std = np.asarray(npz["mu_std"], dtype=float).reshape(1, -1)
+    length_scale = float(model.get("length_scale", 1.0))
+    if not np.isfinite(length_scale) or length_scale <= 0.0:
+        raise ValueError("length_scale must be a positive number")
+    nodes: list = []
+    columns: list[str] = []
+    for index, name in enumerate(input_names):
+        shape = f"active_{index}_shape"
+        column = f"active_{index}_2d"
+        nodes.append(_constant(shape, np.asarray([-1, 1]), "int64"))
+        nodes.append(helper.make_node("Reshape", [name, shape], [column]))
+        columns.append(column)
+    nodes.extend([
+        helper.make_node("Concat", columns, ["active_raw"], axis=1),
+        helper.make_node("Sub", ["active_raw", "mu_mean"], ["centered"]),
+        helper.make_node("Div", ["centered", "mu_std"], ["standardized"]),
+        helper.make_node("Sub", ["standardized", "centers"], ["distance"]),
+        helper.make_node("Mul", ["distance", "distance"], ["distance_sq"]),
+        helper.make_node(
+            "ReduceSum", ["distance_sq", "reduce_axes"], ["distance_norm"],
+            keepdims=0,
+        ),
+        helper.make_node(
+            "Mul", ["distance_norm", "minus_inv_two_ls2"], ["scaled_distance"]
+        ),
+        helper.make_node("Exp", ["scaled_distance"], ["kernel"]),
+        helper.make_node("MatMul", ["kernel", "weights"], ["coefficients"]),
+        helper.make_node("MatMul", ["basis", "coefficients"], ["field_no_mean"]),
+        helper.make_node("Add", ["field_no_mean", "pod_mean"], ["field_flat"]),
+        helper.make_node("Reshape", ["field_flat", "field_shape"], [output_names[0]]),
+    ])
+    return helper.make_graph(
+        nodes, "pod_rbf",
+        [_value_info(name, dtype, [1]) for name in input_names],
+        [_value_info(output_names[0], dtype, [int(basis.shape[0])])],
+        [
+            _initializer("mu_mean", mu_mean, dtype),
+            _initializer("mu_std", mu_std, dtype),
+            _initializer("centers", centers, dtype),
+            _initializer("weights", weights, dtype),
+            _initializer("basis", basis, dtype),
+            _initializer("pod_mean", pod_mean, dtype),
+            _initializer(
+                "minus_inv_two_ls2",
+                np.asarray(-1.0 / (2.0 * length_scale ** 2)), dtype,
+            ),
+            _initializer("reduce_axes", np.asarray([1], dtype=np.int64), "int64"),
+            _initializer("field_shape", np.asarray([-1], dtype=np.int64), "int64"),
+        ],
+    )
+
+
+def _scalar_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
+    input_names = list(model["input_names"])
+    output_names = list(model.get("output_names") or ["value"])
+    if len(output_names) != 1:
+        raise ValueError("scalar_response_surface ONNX export requires one output")
+    exponents = np.asarray(npz["exponents"], dtype=float)
+    coefficients = np.asarray(npz["coefficients"], dtype=float).reshape(-1, 1)
+    mu_mean = np.asarray(npz["mu_mean"], dtype=float).reshape(1, -1)
+    mu_std = np.asarray(npz["mu_std"], dtype=float).reshape(1, -1)
+    nodes: list = []
+    columns: list[str] = []
+    for index, name in enumerate(input_names):
+        shape = f"active_{index}_shape"
+        column = f"active_{index}_2d"
+        nodes.append(_constant(shape, np.asarray([-1, 1]), "int64"))
+        nodes.append(helper.make_node("Reshape", [name, shape], [column]))
+        columns.append(column)
+    nodes.extend([
+        helper.make_node("Concat", columns, ["active_raw"], axis=1),
+        helper.make_node("Sub", ["active_raw", "mu_mean"], ["centered"]),
+        helper.make_node("Div", ["centered", "mu_std"], ["standardized"]),
+    ])
+    monomials: list[str] = []
+    for row in range(exponents.shape[0]):
+        terms: list[str] = []
+        for col in range(exponents.shape[1]):
+            exponent = float(exponents[row, col])
+            if exponent == 0.0:
+                continue
+            index_name = f"mono{row}_gather{col}"
+            value_name = f"mono{row}_value{col}"
+            unsqueeze_axes = f"mono{row}_axes{col}"
+            power_name = f"mono{row}_power{col}"
+            exponent_name = f"mono{row}_exponent{col}"
+            nodes.append(_constant(
+                index_name, np.asarray(col, dtype=np.int64), "int64"
+            ))
+            nodes.append(helper.make_node(
+                "Gather", ["standardized", index_name], [value_name], axis=1
+            ))
+            nodes.append(_constant(
+                unsqueeze_axes, np.asarray([1], dtype=np.int64), "int64"
+            ))
+            nodes.append(helper.make_node(
+                "Unsqueeze", [value_name, unsqueeze_axes], [power_name + "_base"]
+            ))
+            nodes.append(_constant(
+                exponent_name, np.asarray(exponent), dtype
+            ))
+            nodes.append(helper.make_node(
+                "Pow", [power_name + "_base", exponent_name], [power_name]
+            ))
+            terms.append(power_name)
+        if not terms:
+            constant_name = f"mono{row}_one"
+            nodes.append(_constant(constant_name, np.asarray([[1.0]]), dtype))
+            monomial = constant_name
+        else:
+            monomial = terms[0]
+            for position, term in enumerate(terms[1:], 1):
+                target = (
+                    f"mono{row}_product" if position == len(terms) - 1
+                    else f"mono{row}_product{position}"
+                )
+                nodes.append(helper.make_node("Mul", [monomial, term], [target]))
+                monomial = target
+        monomials.append(monomial)
+    if len(monomials) == 1:
+        feature_name = monomials[0]
+    else:
+        feature_name = "monomial_features"
+        nodes.append(helper.make_node("Concat", monomials, [feature_name], axis=1))
+    nodes.extend([
+        helper.make_node("MatMul", [feature_name, "coefficients"], ["scalar_raw"]),
+        helper.make_node("Reshape", ["scalar_raw", "scalar_shape"], [output_names[0]]),
+    ])
+    return helper.make_graph(
+        nodes, "scalar_response_surface",
+        [_value_info(name, dtype, [1]) for name in input_names],
+        [_value_info(output_names[0], dtype, [1])],
+        [
+            _initializer("mu_mean", mu_mean, dtype),
+            _initializer("mu_std", mu_std, dtype),
+            _initializer("coefficients", coefficients.reshape(-1, 1), dtype),
+            _initializer("scalar_shape", np.asarray([-1], dtype=np.int64), "int64"),
+        ],
+    )
+
+
+def _dmd_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
+    input_names, output_names = list(model["input_names"]), list(model["output_names"])
+    a_tilde = np.asarray(npz["A_tilde"])
+    modes = np.asarray(npz["modes"])
+    if np.iscomplexobj(a_tilde) or np.iscomplexobj(modes):
+        raise ValueError(
+            "dmd_operator ONNX export requires real A_tilde/modes; "
+            "write the real block form from the Route C fit"
+        )
+    b = (
+        np.asarray(npz["B"], dtype=float)
+        if "B" in npz.files
+        else np.zeros((a_tilde.shape[0], len(input_names)))
+    )
+    n_input, n_output, n_state = len(input_names), len(output_names), a_tilde.shape[0]
+    if b.shape != (n_state, n_input):
+        raise ValueError("DMDc B must have shape [state, input]")
+    initializers = [
+        _initializer("c_t", modes.T, dtype),
+        _initializer("ad_t", a_tilde.T, dtype),
+        _initializer("bd_t", b.T, dtype),
+        _initializer("body_state_shape", np.asarray([1, n_state], dtype=np.int64), "int64"),
+        _initializer("body_u_shape", np.asarray([1, n_input], dtype=np.int64), "int64"),
+        _initializer("body_y_shape", np.asarray([-1], dtype=np.int64), "int64"),
+        _initializer("body_next_shape", np.asarray([-1], dtype=np.int64), "int64"),
+    ]
+    nodes = [
+        helper.make_node("Reshape", ["body_state", "body_state_shape"], ["body_state_row"]),
+        helper.make_node("Reshape", ["body_u", "body_u_shape"], ["body_u_row"]),
+        helper.make_node("MatMul", ["body_state_row", "c_t"], ["body_y_row"]),
+        helper.make_node("Reshape", ["body_y_row", "body_y_shape"], ["body_y"]),
+        helper.make_node("MatMul", ["body_state_row", "ad_t"], ["body_x_state"]),
+        helper.make_node("MatMul", ["body_u_row", "bd_t"], ["body_x_input"]),
+        helper.make_node("Add", ["body_x_state", "body_x_input"], ["body_next_row"]),
+        helper.make_node("Reshape", ["body_next_row", "body_next_shape"], ["body_next"]),
+    ]
+    body = helper.make_graph(
+        nodes, "dmd_body",
+        [_value_info("body_state", dtype, [n_state]), _value_info("body_u", dtype, [n_input])],
+        [_value_info("body_next", dtype, [n_state]), _value_info("body_y", dtype, [n_output])],
+        initializers,
+    )
+    outer_nodes, u_sequence = _stack_sequence_nodes(input_names, "u")
+    scan = helper.make_node(
+        "Scan", ["initial_state", u_sequence], ["unused_state", "scan_y"], body=body,
+        num_scan_inputs=1, scan_input_axes=[0], scan_output_axes=[0],
+        scan_input_directions=[0], scan_output_directions=[0],
+    )
+    outer_nodes.append(scan)
+    outer_nodes.extend(_scan_output_nodes("scan_y", output_names, "out"))
+    return helper.make_graph(
+        outer_nodes, "dmd_operator",
+        [
+            *[_value_info(name, dtype, ["sequence"]) for name in input_names],
+            _value_info("initial_state", dtype, [n_state]),
+        ],
+        [_value_info(name, dtype, ["sequence"]) for name in output_names],
+        [_initializer("initial_state", np.zeros(n_state), dtype)],
+    )
+
+
 def _linear_kernel_nodes(
     kernel_name: str, parameter_name: str, parameters: np.ndarray, output: str,
     dtype: str, prefix: str,
@@ -662,6 +876,11 @@ def _onnx_inputs(
         return result
     for name in model["input_names"]:
         result[name] = np.asarray(request["inputs"][name], dtype=dtype)
+    if model_type == "dmd_operator":
+        initial = request.get("initial_state")
+        if initial is None:
+            initial = np.zeros(int(model.get("order", 0)))
+        result["initial_state"] = np.asarray(initial, dtype=dtype)
     if model_type == "causal_lpv_convolution":
         result["schedule_time"] = np.asarray(request["schedule_time"], dtype=dtype)
         result["schedule_value"] = np.asarray(request["schedule_value"], dtype=dtype)
@@ -671,8 +890,12 @@ def _onnx_inputs(
 def _onnx_output_array(
     outputs: list[np.ndarray], model: dict,
 ) -> np.ndarray:
-    if model["model_type"] == "affine_field_basis":
-        return np.concatenate([np.asarray(item) for item in outputs], axis=1).reshape(-1)
+    if model["model_type"] in (
+        "affine_field_basis", "pod_rbf", "scalar_response_surface"
+    ):
+        return np.concatenate([
+            np.asarray(item).reshape(1, -1) for item in outputs
+        ], axis=1).reshape(-1)
     return np.column_stack([np.asarray(item) for item in outputs])
 
 
@@ -786,7 +1009,10 @@ def export(
 
 _BUILDERS = {
     "affine_field_basis": _static_graph,
+    "pod_rbf": _pod_rbf_graph,
     "polynomial_narx": _dynamic_graph,
     "continuous_lti_state_space": _lti_graph,
     "causal_lpv_convolution": _lpv_graph,
+    "dmd_operator": _dmd_graph,
+    "scalar_response_surface": _scalar_graph,
 }

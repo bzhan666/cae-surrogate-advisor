@@ -344,6 +344,107 @@ def main():
           torch_accepted(static_torch),
           json.dumps(static_torch.get("validation", static_torch))[:400])
 
+    from export_formats.contract import write_fit_result
+    from export_surrogate_package import export_fit_result
+
+    fit_rng = np.random.default_rng(0)
+    fit_cases = {
+        "pod_rbf": {
+            "model": {
+                "model_type": "pod_rbf",
+                "input_names": ["p", "q"],
+                "output_names": ["field"],
+                "length_scale": 0.8,
+                "input_ranges": {"p": [-1.0, 1.0], "q": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "basis": fit_rng.standard_normal((8, 3)),
+                "pod_mean": fit_rng.standard_normal(8),
+                "centers": fit_rng.standard_normal((4, 2)),
+                "weights": fit_rng.standard_normal((4, 3)),
+                "mu_mean": np.zeros(2),
+                "mu_std": np.ones(2),
+            },
+            "request": {"inputs": {"p": [0.3], "q": [-0.2]}},
+        },
+        "dmd_operator": {
+            "model": {
+                "model_type": "dmd_operator",
+                "input_names": ["u"],
+                "output_names": ["y0", "y1", "y2", "y3"],
+                "input_ranges": {"u": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "A_tilde": np.asarray([[0.9, 0.0], [0.0, 0.5]]),
+                "modes": fit_rng.standard_normal((4, 2)),
+                "eigvals": np.asarray([0.9, 0.5]),
+                "B": np.asarray([[0.1], [0.2]]),
+            },
+            "request": {"inputs": {"u": [0.0, 1.0, 0.5]}},
+        },
+        "scalar_response_surface": {
+            "model": {
+                "model_type": "scalar_response_surface",
+                "input_names": ["a", "b"],
+                "output_names": ["value"],
+                "input_ranges": {"a": [-1.0, 1.0], "b": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "coefficients": np.asarray([1.5, -0.5, 0.25]),
+                "exponents": np.asarray([[1.0, 0.0], [0.0, 1.0], [2.0, 1.0]]),
+                "mu_mean": np.zeros(2),
+                "mu_std": np.ones(2),
+            },
+            "request": {"inputs": {"a": [0.7], "b": [-0.3]}},
+        },
+    }
+    for fit_name, fit_case in fit_cases.items():
+        fit_dir = work / f"fit_{fit_name}"
+        write_fit_result(
+            fit_case["model"], fit_case["arrays"],
+            fit_dir / "fit_model.json", fit_dir / "fit_model.npz",
+        )
+        fit_export = export_fit_result(
+            fit_dir / "fit_model.json", fit_dir / "fit_model.npz",
+            fit_dir / "package", export_formats="onnx",
+        )
+        fit_onnx = fit_export.get("exports", {}).get("onnx", {})
+        fit_request = fit_dir / "request.json"
+        fit_request.write_text(json.dumps(fit_case["request"]), encoding="utf8")
+        fit_rc, fit_out = run([
+            str(fit_dir / "package" / "inference" / "predict.py"),
+            "--package", str(fit_dir / "package"),
+            "--request", str(fit_request),
+        ])
+        try:
+            fit_portable = json.loads(fit_out)
+        except Exception:
+            fit_portable = {}
+        fit_expected = surrogate_inf.predict(
+            str(fit_dir / "package"), fit_case["request"],
+        ).get("outputs", {})
+        fit_portable_outputs = fit_portable.get("outputs", {})
+        fit_outputs_match = bool(fit_expected) and all(
+            np.allclose(
+                np.asarray(fit_expected[key], dtype=float),
+                np.asarray(fit_portable_outputs.get(key, []), dtype=float),
+                atol=1e-6,
+            )
+            for key in fit_expected
+        )
+        check(
+            f"fit-result {fit_name} -> ONNX + portable inference",
+            combine(
+                fit_rc == 0 and fit_portable.get("finite") is True
+                and fit_outputs_match,
+                onnx_accepted(fit_onnx),
+            ),
+            json.dumps({
+                "onnx": fit_onnx.get("validation", fit_onnx),
+                "portable": str(fit_portable)[:120],
+            })[:400],
+        )
+
     if have_scipy:
         from scipy.linalg import expm
 
