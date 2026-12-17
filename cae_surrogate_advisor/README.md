@@ -10,8 +10,9 @@ structured evidence.
 | `g0_audit(path)` | Detect and inventory supported CAE packages | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
-| `plan_training(...)` | Open-source route and implementation plan | none |
-| `compute_ansys_rom(...)` | Auto-detect and compute a Dynamic/LTI/LPV local baseline | writes JSON and optional portable model package |
+| `plan_training(...)` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call | none |
+| `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E and export a portable package | writes the fit and package directories; ephemeral when `output=""` |
+| `compute_ansys_rom(...)` | Deprecated alias of `fit_surrogate` for Dynamic/LTI/LPV | writes JSON and optional portable model package |
 
 The MCP server never starts training, GPU jobs or commercial solvers. Its scope
 ends at a trained surrogate model package.
@@ -34,14 +35,22 @@ those files and does not scrape verdict text or parse JSON from stdout.
 - OpenFOAM case directories
 - VTU, VTP and VTK mesh files
 - CGNS, TFRecord and LS-DYNA d3plot through `cae_surrogate_advisor/scripts/format_adapters.py`
-- Ansys Twin Builder packages through `cae_surrogate_advisor/scripts/g0_audit.py`
-  and `cae_surrogate_advisor/scripts/g1_linearity.py`
-  (`package_type: "static_rom"` / `"response_surface"`)
+- Ansys Twin Builder packages through
+  `cae_surrogate_advisor/scripts/loaders/twin_builder_exports.py`,
+  `scripts/g0_audit.py` and `scripts/g1_linearity.py`
+  (`package_type: "static_rom"` / `"response_surface"`); the exports are
+  fixtures and comparison baselines only
 - Simcenter scalar `.data` tables and CSV/TSV time series
 - Fixed-mesh and geometry-varying sample packages
 
 ## Local execution entries
 
+- `cae_surrogate_advisor/cae_fitting.py` exposes `fit_surrogate` for routes
+  A/B/C/E. Each fitter runs as a subprocess (the MCP process never imports
+  EZyRB, PyDMD, SMT or pyMOR), then `export_surrogate_package.py` runs
+  immediately. Datasets follow one layout: `train/inputs.csv + outputs.csv
+  (+time.csv)` or `samples.npz`, optional `validation/`, plus `inputs.json`,
+  `outputs.json` and `ports.json`.
 - `cae_surrogate_advisor/scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
   Dynamic splits from official `learnCases`, performs training-only Dynamic
   model-zoo selection, fits a compact open-source model, writes `.run.json` +
@@ -136,12 +145,13 @@ OpenCode:
 3. `g1_linearity(config)` returns the gate verdict and numeric evidence.
 4. G2/G3 choose the route and architecture from that evidence.
 5. `plan_training(...)` returns the open-source primary stack, runtime,
-   alternatives, implementation recipe and missing install commands.
-   `training_entrypoint="..."` adds commands only when a real entrypoint is
-   supplied and exists. Commands are returned as argument lists in
-   `commands.docker_argv` and `commands.native_argv` (never shell strings).
-   Without a valid entrypoint, `commands` is `{}` and the missing prerequisite
-   is reported in `gaps`.
+   alternatives, implementation recipe and missing install commands. Routes
+   A/B/C/E return `commands.mcp`, a ready `fit_surrogate` call, with
+   `executable: true` and `reference_tutorials`. Route D keeps
+   `commands.docker_argv` and `commands.native_argv` (argument lists, never
+   shell strings) only when a real `training_entrypoint` is supplied and
+   exists; without one, `commands` is `{}` and the missing prerequisite is
+   reported in `gaps`. Route F is plan-only with `executable: false`.
 
 If MCP is not connected, the skill falls back to the same scripts and keeps
 working.

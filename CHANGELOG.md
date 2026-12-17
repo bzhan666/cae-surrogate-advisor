@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.16.0 - 2026-12-17（Route A/B/C/E execution layer）
+
+### Added
+
+- Fit-result contract now covers `pod_rbf` (POD basis + RBF kernel),
+  `dmd_operator` (DMD/DMDc modal operator) and `scalar_response_surface`
+  (polynomial surface). Each has portable NumPy inference and an ONNX builder
+  validated against `predict.py`.
+- `scripts/route_fits/` adds per-route subprocess fitters: `route_a_lstsq.py`
+  (numpy), `route_b_pod_surrogate.py` (EZyRB), `route_c_dmd.py` (PyDMD) and
+  `route_e_smt.py` (SMT), all reading one dataset layout (`train/` or the
+  root, optional `validation/`, `inputs.json`, `outputs.json`, `ports.json`).
+- New MCP tool `fit_surrogate(route, data_dir, params, output,
+  export_formats)` for routes A/B/C/E: runs the fitter, exports immediately
+  and returns the export summary. Missing libraries produce a structured
+  error with the exact `pip install` command.
+- `plan_training` returns `executable` and `reference_tutorials`, and for
+  routes A/B/C/E a ready `fit_surrogate` call in `commands.mcp` instead of
+  requiring `training_entrypoint`. Route D keeps the entrypoint semantics;
+  Route F is explicitly plan-only.
+- `references/TUTORIALS_CLASSICAL.md` links the concrete EZyRB, PyDMD, SMT
+  PODI and pyMOR tutorials; the stale SMT PODI path was corrected.
+
+### Changed
+
+- Fitters and loaders are named by role, not by the vendor used to test them:
+  `fit_dynamic_rom.py`, `fit_lti_state_space.py`, `fit_lpv.py`, `fit_arx.py`
+  and `loaders/twin_builder_exports.py`. `official_rom_header.py` moved into
+  `loaders/`.
+- `compute_ansys_rom` is a deprecated alias of `fit_surrogate` and returns
+  `deprecated: true` with `successor: "fit_surrogate"`.
+- Route B fitting uses an uncentered POD basis, matching EZyRB's `POD`
+  implementation; the previous mean subtraction was incompatible with a
+  Gaussian RBF kernel that has no constant term.
+
+### Verified
+
+- Full synthetic regression: **100/100 PASS**, including route A/B/C/E fits,
+  DMD eigenvalue recovery, ONNX roundtrips for all new model types and the
+  LPV schedule-sweep checks from v0.15.1.
+- `compileall`, `pyflakes`, `ruff` and `mypy` pass across 43 source files.
+- No commercial solver is called anywhere in the package; `compute_ansys_rom`
+  remains only as the deprecated alias required for one release.
+
 ## v0.15.1 - 2026-12-17（LPV export validation patch）
 
 ### Fixed

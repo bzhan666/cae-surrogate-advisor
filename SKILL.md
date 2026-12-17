@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.15.1
+  version: 0.16.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -37,16 +37,20 @@ tools instead of recreating commands:
 | `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
 | `plan_training` | route-specific open-source implementation plan |
-| `compute_ansys_rom` | deterministic Dynamic/LTI/LPV local baseline |
+| `fit_surrogate` | fit routes A/B/C/E from a dataset directory and export |
+| `compute_ansys_rom` | deprecated alias of `fit_surrogate` |
 
 All MCP tools default to **compact output** for token efficiency. Pass
 `response_format="report"` only when a failure needs diagnosis or the user
 asks for raw evidence.
 
-`plan_training` returns `commands.docker_argv` and `commands.native_argv` as
-argument lists (never shell strings) when `training_entrypoint` resolves to an
-existing file; otherwise `commands` is `{}`. `env_probe` performs network
-access only when `check_discover=True`.
+For routes A/B/C/E, `plan_training` returns `commands.mcp`, a ready
+`fit_surrogate` call, plus `executable: true` and `reference_tutorials`. Route
+D keeps `commands.docker_argv` / `commands.native_argv` (argument lists, never
+shell strings) only when `training_entrypoint` resolves to an existing file;
+without one, `commands` is `{}`. Route F is plan-only with
+`executable: false`. `env_probe` performs network access only when
+`check_discover=True`.
 
 ## Gate order
 
@@ -72,7 +76,8 @@ access only when `check_discover=True`.
 
 - Static ROM / Response Surface: `g1_linearity.py`.
 - Dynamic ROM: `route_fits/fit_dynamic_rom.py` (training-only model zoo: ARX
-  and polynomial NARX; leave-one-learning-scenario-out selection).
+  and polynomial NARX; leave-one-learning-scenario-out selection). Reference
+  data: Twin Builder exports, used only as fixtures and comparison baselines.
 - LTI/TDVF: `route_fits/fit_lti_state_space.py` (parsimonious exponential
   modal fit).
 - LPV: `route_fits/fit_lpv.py` (causal convolution plus local diagonal
@@ -82,7 +87,9 @@ access only when `check_discover=True`.
 - Vendor headers: `loaders/official_rom_header.py`.
 - Embedded AEDT datasets: `loaders/twin_builder_exports.py`.
 - Unified MCP dispatch: `fit_surrogate` (the `compute_ansys_rom` name stays
-  as a deprecated alias for one release).
+  as a deprecated alias for one release). Routes A/B/C/E run a per-route
+  subprocess fitter and export immediately; Route D training is deferred and
+  Route F has no fitter.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
 - Portable deliverable: `export_surrogate_package.py` (model, inference,
   metadata, validation and reports). LTI additionally retains a Modelica block.

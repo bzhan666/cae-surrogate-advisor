@@ -14,24 +14,34 @@ calibration, drift monitoring, and a full digital twin runtime.
 
 ## Routes
 
-| Route | Method | Primary library |
-|-------|--------|----------------|
-| A | Exact affine/linear basis | numpy lstsq |
-| B | POD + surrogate (RBF/Kriging/MLP) | EZyRB |
-| C | Dynamic ROM / ARX / DMD | PyDMD |
-| D | Neural operator (MGN/BSMS/Transolver) | PhysicsNeMo |
-| E | Scalar response surface | SMT |
-| F | Projection ROM | pyMOR |
+| Route | Method | Primary library | MCP execution entry |
+|-------|--------|----------------|---------------------|
+| A | Exact affine/linear basis | numpy lstsq | `fit_surrogate` |
+| B | POD + surrogate (RBF/Kriging/MLP) | EZyRB | `fit_surrogate` |
+| C | Dynamic ROM / ARX / DMD (reference data: Twin Builder exports, used only as fixtures and comparison baselines) | PyDMD | `fit_surrogate` |
+| D | Neural operator (MGN/BSMS/Transolver) | PhysicsNeMo | `plan_training` (training deferred) |
+| E | Scalar response surface | SMT | `fit_surrogate` |
+| F | Projection ROM | pyMOR | `plan_training` only |
 
 Route selection is data-driven, not priority-ordered. Route D is a valid
 primary recommendation for geometry-varying / high-rank / strongly nonlinear
 datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
 explicitly unverified fallback when that skill is unavailable.
 
-## MCP tools (7)
+## MCP tools (8)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
-`compute_ansys_rom`, `export_surrogate`
+`fit_surrogate`, `compute_ansys_rom` (deprecated alias), `export_surrogate`
+
+## Fitting
+
+`fit_surrogate(route=..., data_dir=...)` runs the matching route fitter in a
+subprocess, so the MCP process never imports EZyRB, PyDMD, SMT or pyMOR, and
+exports the result immediately. Datasets follow one layout:
+`train/inputs.csv + outputs.csv (+time.csv)` or `samples.npz`, an optional
+`validation/` directory, and `inputs.json`, `outputs.json`, `ports.json`.
+`scripts/loaders/twin_builder_exports.py` converts producer exports to this
+layout. Route F is plan-only; Route D training is deferred.
 
 ## Portable exports
 
@@ -41,7 +51,7 @@ truth. `--export-formats onnx,torch` adds derived artifacts under `export/`:
 
 | Format | Status | Validation |
 |---|---|---|
-| `onnx` | static, NARX, LTI, LPV | `onnxruntime` roundtrip, float64 `rel_L2 <= 1e-8` (float32 `<= 1e-4`) |
+| `onnx` | static, POD+RBF, DMD, scalar surface, NARX, LTI, LPV | `onnxruntime` roundtrip, float64 `rel_L2 <= 1e-8` (float32 `<= 1e-4`) |
 | `torch` | static, NARX, LTI, LPV | `torch` roundtrip, float64 `rel_L2 <= 1e-8` |
 | `fmu` | not exported | reported as `unsupported` with the reason |
 
@@ -61,13 +71,16 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `cae_surrogate_advisor/cae_server.py` | six-tool registration, tool schemas and response shaping |
+| `cae_surrogate_advisor/cae_server.py` | eight-tool registration, tool schemas and response shaping |
 | `cae_surrogate_advisor/cae_detection.py` | bounded, exception-safe dataset and format detection |
 | `cae_surrogate_advisor/cae_route_specs.py` | frozen RouteSpec single source of truth |
 | `cae_surrogate_advisor/cae_planning.py` | data-driven route resolution and training plans |
+| `cae_surrogate_advisor/cae_fitting.py` | route A/B/C/E fitter dispatch and portable export |
 | `cae_surrogate_advisor/cae_runner.py` | Dynamic/LTI/LPV execution contract |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
+| `scripts/route_fits/` | per-route subprocess fitters (numpy/EZyRB/PyDMD/SMT) |
+| `scripts/loaders/` | producer export readers and official ROM header parsing |
 | `scripts/export_formats/` | ONNX and PyTorch exporters derived from the fit-result contract |
 
 Scripts remain independent CLI tools and communicate with the MCP layer through
