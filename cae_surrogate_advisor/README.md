@@ -90,6 +90,7 @@ Add the absolute path to the active Codex configuration:
 [mcp_servers.cae-surrogate-advisor]
 command = "python"
 args = ["-m", "cae_surrogate_advisor.cae_server"]
+cwd = "C:/absolute/path/to/cae-surrogate-advisor"
 ```
 
 Point `command` at an interpreter that has `mcp` and the optional analysis
