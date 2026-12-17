@@ -1,6 +1,6 @@
 [project]
 name = "cae-surrogate-advisor"
-version = "0.13.1"
+version = "0.13.2"
 description = "Open-source CAE/ROM surrogate routing, validation and portable model packaging"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,13 +32,20 @@ build-backend = "setuptools.build_meta"
 package-dir = {"cae_surrogate_advisor" = "mcp", "cae_surrogate_advisor.scripts" = "scripts"}
 packages = ["cae_surrogate_advisor", "cae_surrogate_advisor.scripts"]
 
+[tool.setuptools.package-data]
+"cae_surrogate_advisor.scripts" = ["examples/*.json"]
+
 [tool.ruff]
 target-version = "py310"
+line-length = 120
 
 [tool.ruff.lint]
-select = ["E9", "F"]
+select = ["E", "F", "I", "W"]
+
+[tool.ruff.lint.per-file-ignores]
+"mcp/cae_advisor_mcp.py" = ["E402"]
 
 [tool.mypy]
 python_version = "3.12"
 ignore_missing_imports = true
-exclude = ["scripts/"]
+check_untyped_defs = true

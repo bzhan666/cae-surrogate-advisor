@@ -48,7 +48,6 @@ from pathlib import Path
 
 import numpy as np
 import pyvista as pv
-
 from result_contract import numeric_ranges, write_result
 
 DEFAULT_VOIGT = ["xx", "yy", "zz", "xy", "yz", "xz"]
@@ -87,7 +86,8 @@ def rel_l2(pred, gt, lo, hi, mask=None):
     p, g = pred[:, lo:hi], gt[:, lo:hi]
     if mask is not None:
         p, g = p[mask], g[mask]
-    return float(np.linalg.norm(p - g) / max(np.linalg.norm(g), 1e-30))
+    denominator = max(float(np.linalg.norm(g)), 1e-30)
+    return float(np.linalg.norm(p - g) / denominator)
 
 
 def main():
@@ -121,7 +121,7 @@ def main():
             loads = json.loads(f.read_text(encoding="utf8"))
             sid = loads.get("sample_id", f.parent.name)
             cases[sid] = loads.get(split_key, "train")
-    splits = {}
+    splits: dict[str, list[str]] = {}
     for sid, sp in cases.items():
         splits.setdefault(sp, []).append(sid)
     print("splits:", {k: len(v) for k, v in splits.items()}, flush=True)
@@ -215,7 +215,7 @@ def main():
         n_pts = grid.n_points
         arrays, names, sizes = [], [], []
         for name in field_arrays:
-            arr = np.asarray(grid[name], dtype=np.float64)
+            arr = np.asarray(grid.point_data[name], dtype=np.float64)
             if arr.ndim == 1:
                 arr = arr.reshape(-1, 1)
             if arr.shape[0] != n_pts:
@@ -248,7 +248,7 @@ def main():
         if mask_name:
             if mask_name not in grid.point_data:
                 raise ValueError(f"{sid}: mask_array '{mask_name}' not found in point_data")
-            mask = np.asarray(grid[mask_name]).astype(bool)
+            mask = np.asarray(grid.point_data[mask_name]).astype(bool)
         if ref is not None and (names != ref[0] or sizes != ref[1] or n_pts != ref[2]):
             raise ValueError(f"{sid}: layout differs from the first train case "
                              f"(names/sizes/n_points) - this script needs ONE "
@@ -320,7 +320,8 @@ def main():
     base = mean_y.reshape(n_pts0, n_cols)
     print("\nTEST evaluation (affine least-squares basis | train-mean baseline):",
           flush=True)
-    fit_all, base_all = [], []
+    fit_all: list[list[float]] = []
+    base_all: list[list[float]] = []
     for sid, mu in zip(test_sids, mu_test):
         Y, mask, _, _, _ = read_case(sid, ref)
         z = (mu[active] - mu_mean[active]) / mu_std[active]
@@ -334,17 +335,17 @@ def main():
             f"{n} {f:.3e} (base {b:.3e})" for n, f, b in zip(names0, r_fit, r_base)),
             flush=True)
 
-    fit_all = np.asarray(fit_all)
-    base_all = np.asarray(base_all)
+    fit_array = np.asarray(fit_all, dtype=float)
+    base_array = np.asarray(base_all, dtype=float)
     n_base = len(field_arrays)
-    fit_mean, fit_max = float(fit_all[:, :n_base].mean()), float(fit_all[:, :n_base].max())
-    base_mean, base_max = float(base_all[:, :n_base].mean()), float(base_all[:, :n_base].max())
+    fit_mean, fit_max = float(fit_array[:, :n_base].mean()), float(fit_array[:, :n_base].max())
+    base_mean, base_max = float(base_array[:, :n_base].mean()), float(base_array[:, :n_base].max())
     print(f"\nfit      : mean relL2 {fit_mean:.3e} | max relL2 {fit_max:.3e} "
           f"(over field_arrays)")
     print(f"baseline : mean relL2 {base_mean:.3e} | max relL2 {base_max:.3e} "
           f"(predict the train mean)")
     if derived:
-        d_fit = float(fit_all[:, n_base:].max())
+        d_fit = float(fit_array[:, n_base:].max())
         print(f"derived  : max relL2 {d_fit:.3e} (informational - NOT part of the verdict)")
         if d_fit >= args.thresh:
             print("  note: a nonlinear functional such as von Mises is not affine in "

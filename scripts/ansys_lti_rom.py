@@ -5,11 +5,11 @@ import argparse
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from scipy.optimize import least_squares
-
 from result_contract import write_result
+from scipy.optimize import least_squares
 
 
 def numeric_table(path: Path) -> np.ndarray:
@@ -39,8 +39,8 @@ def parse_fit_errors(package: Path) -> tuple[list[list[int]], list[list[float]]]
     order_match = re.search(r"(?:Final Order Matrix|Order matrix)\s*:\s*(.*)", text, re.S)
     error_match = re.search(r"Fitting error matrix in time domain\s*:\s*(.*)", text, re.S)
 
-    def numbers(block: str, skip_dimension: bool = False) -> list:
-        rows = []
+    def numbers(block: str, skip_dimension: bool = False) -> list[list[float]]:
+        rows: list[list[float]] = []
         for line in block.splitlines():
             if not line.strip():
                 if rows:
@@ -55,7 +55,13 @@ def parse_fit_errors(package: Path) -> tuple[list[list[int]], list[list[float]]]
             rows = rows[1:]
         return rows
 
-    return numbers(order_match.group(1)), numbers(error_match.group(1), True)
+    if order_match is None or error_match is None:
+        raise ValueError("FitErrorInfo.txt is missing an expected matrix")
+    order_rows = [
+        [int(value) for value in row]
+        for row in numbers(order_match.group(1))
+    ]
+    return order_rows, numbers(error_match.group(1), True)
 
 
 def _fit_exponential(t: np.ndarray, delta: np.ndarray, modes: int) -> dict:
@@ -78,12 +84,14 @@ def _fit_exponential(t: np.ndarray, delta: np.ndarray, modes: int) -> dict:
             np.log([horizon / 10, horizon]),
             np.log([horizon / 100, horizon / 5]),
         ])
-    best = None
+    best: Any = None
     for start in starts:
         result = least_squares(residual, start, max_nfev=2500,
                                xtol=1e-13, ftol=1e-13, gtol=1e-13)
         if best is None or result.cost < best.cost:
             best = result
+    if best is None:
+        raise RuntimeError("exponential fit did not evaluate any start")
     basis_values = basis(t, best.x)
     gain = np.linalg.lstsq(basis_values, delta, rcond=None)[0]
     prediction = basis_values @ gain
@@ -92,7 +100,9 @@ def _fit_exponential(t: np.ndarray, delta: np.ndarray, modes: int) -> dict:
         "tau_s": np.exp(best.x).tolist(),
         "coefficients_delta_K": gain.tolist(),
         "dc_gain_delta_K": float(gain.sum()),
-        "relL2": float(np.linalg.norm(error) / max(np.linalg.norm(delta), 1e-300)),
+        "relL2": float(
+            np.linalg.norm(error) / max(float(np.linalg.norm(delta)), 1e-300)
+        ),
         "rmse": float(np.sqrt(np.mean(error ** 2))),
         "max_abs": float(np.max(np.abs(error))),
         "prediction": prediction,
@@ -103,9 +113,13 @@ def fit_channel(t: np.ndarray, delta: np.ndarray) -> dict:
     """Parsimonious stable exponential fit; reject cancellation-prone two modes."""
     one = _fit_exponential(t, delta, 1)
     two = _fit_exponential(t, delta, 2)
-    improvement = (one["relL2"] - two["relL2"]) / max(one["relL2"], 1e-300)
-    gain_scale = max(abs(one["dc_gain_delta_K"]), 1e-12)
-    cancellation = max(abs(value) for value in two["coefficients_delta_K"]) > 20.0 * gain_scale
+    one_rel = float(one["relL2"])
+    two_rel = float(two["relL2"])
+    improvement = (one_rel - two_rel) / max(one_rel, 1e-300)
+    gain_scale = max(abs(float(one["dc_gain_delta_K"])), 1e-12)
+    cancellation = max(
+        abs(float(value)) for value in two["coefficients_delta_K"]
+    ) > 20.0 * gain_scale
     if improvement >= 0.10 and not cancellation:
         return two
     return one
@@ -124,16 +138,24 @@ def fit_package(package: Path, zero_tolerance: float) -> dict:
             delta = table[:, 1] - table[0, 1]
             raw_fits[output_name] = (time, delta, fit_channel(time, delta))
             gains.append(raw_fits[output_name][2]["dc_gain_delta_K"])
-        reference_gain = max(max(abs(value), abs(value)) for value in gains)
+        reference_gain = max(float(value) for value in gains)
         for output_name in outputs:
             time, delta, fit = raw_fits[output_name]
-            gain_ratio = fit["dc_gain_delta_K"] / max(reference_gain, 1e-300)
+            gain_ratio = float(fit["dc_gain_delta_K"]) / max(reference_gain, 1e-300)
             selected_order = len(raw_fits[output_name][2]["tau_s"]) if abs(gain_ratio) >= zero_tolerance else 0
             official_order = None
             official_error = None
-            if official_orders and output_index < len(official_orders) and input_index < len(official_orders[output_index]):
+            if (
+                official_orders
+                and output_index < len(official_orders)
+                and input_index < len(official_orders[output_index])
+            ):
                 official_order = int(official_orders[output_index][input_index])
-            if official_errors and output_index < len(official_errors) and input_index < len(official_errors[output_index]):
+            if (
+                official_errors
+                and output_index < len(official_errors)
+                and input_index < len(official_errors[output_index])
+            ):
                 official_error = float(official_errors[output_index][input_index])
             rows.append({
                 "input": input_name,

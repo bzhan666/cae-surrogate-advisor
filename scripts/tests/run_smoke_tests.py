@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
@@ -80,7 +81,9 @@ def main():
     pred = str(SCRIPTS / "linear_predict.py")
     mcp_path = SCRIPTS.parent / "mcp" / "cae_advisor_mcp.py"
     mcp_spec = importlib.util.spec_from_file_location("cae_advisor_mcp", mcp_path)
-    mcp_mod = importlib.util.module_from_spec(mcp_spec)
+    if mcp_spec is None or mcp_spec.loader is None:
+        raise RuntimeError("could not load MCP module for smoke tests")
+    mcp_mod: Any = importlib.util.module_from_spec(mcp_spec)
     mcp_spec.loader.exec_module(mcp_mod)
     cfg = {k: str(v / "config.json") for k, v in fx.items() if v is not None}
 
@@ -281,9 +284,13 @@ def main():
     else:
         print("SKIP  portable LTI exact ZOH (scipy not installed)", flush=True)
 
-    rows = [l.split() for l in
-            (fx["scalar_linear"] / "scalar_V.data").read_text(encoding="utf8").splitlines()
-            if l.strip() and not l.strip().startswith("#")]
+    rows = [
+        line.split()
+        for line in (fx["scalar_linear"] / "scalar_V.data")
+        .read_text(encoding="utf8")
+        .splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
     mu_s = [float(v) for v in rows[0][:3]]
     y_true = np.asarray([float(v) for v in rows[0][3:]])
     out_npz = fx["scalar_linear"] / "pred_scalar.npz"
@@ -475,6 +482,13 @@ def main():
         },
     )
 
+    from run_rom_case import compact_script_result
+    empty_dynamic = compact_script_result(
+        "ansys_dynamic_rom.py", {"selected_model": {"scenarios": {}}}
+    )
+    check("dynamic compact rejects empty metrics as deployable",
+          empty_dynamic.get("selected_deployable") is False)
+
     rc, out = run([
         run_rom, "--root", str(fx["lti_tdvf"]), "--package-type", "auto",
         "--zero-tolerance", "0.002",
@@ -525,7 +539,8 @@ def main():
           and state_max < 0.5 and causal_max < 0.3
           and state_abs_rel < 0.002 and causal_abs_rel < 0.002
           and lpv_run.get("export", {}).get("returncode") == 0,
-          f"rc={rc} state max/absrel={state_max:.6f}/{state_abs_rel:.6f} causal max/absrel={causal_max:.6f}/{causal_abs_rel:.6f}")
+          f"rc={rc} state={state_max:.6f}/{state_abs_rel:.6f} "
+          f"causal={causal_max:.6f}/{causal_abs_rel:.6f}")
 
     schedule_guard = lpv_schedule_context(
         np.asarray([1.0, 2.0]), np.asarray([0.5, 1.5, 2.5]),
@@ -629,23 +644,29 @@ def main():
           f"max {mcp_rs_g1.get('max_test_relL2')}")
 
     mcp_default_g1 = mcp_mod.g1_linearity(cfg["linear"], timeout=120)
-    default_result_path = Path(mcp_default_g1.get("result_path", ""))
-    default_contract = (
-        json.loads(default_result_path.read_text(encoding="utf8"))
-        if default_result_path.is_file() else {}
-    )
     check("mcp g1 default output + structured contract",
           mcp_default_g1.get("verdict") == "EXACT"
-          and default_result_path.is_file()
-          and default_contract.get("schema_version") == "1.0"
-          and default_contract.get("input_ranges")
+          and mcp_default_g1.get("result_schema_version") == "1.0"
+          and mcp_default_g1.get("input_ranges")
+          and "result_path" not in mcp_default_g1
           and "report_head" not in mcp_default_g1,
-          f"result={default_result_path.name if default_result_path.name else 'missing'}")
+          f"schema={mcp_default_g1.get('result_schema_version')}")
+
+    explicit_basis = work / "sidecar_check_basis.npz"
+    mcp_explicit_g1 = mcp_mod.g1_linearity(
+        cfg["linear"], timeout=120, output=str(explicit_basis)
+    )
+    check("mcp g1 explicit output has no result sidecar",
+          explicit_basis.is_file()
+          and mcp_explicit_g1.get("result_schema_version") == "1.0"
+          and not explicit_basis.with_suffix(".result.json").exists())
 
     import pyvista as pv
     fa_path = SCRIPTS / "format_adapters.py"
     fa_spec = importlib.util.spec_from_file_location("format_adapters_smoke", fa_path)
-    fa_mod = importlib.util.module_from_spec(fa_spec)
+    if fa_spec is None or fa_spec.loader is None:
+        raise RuntimeError("could not load format adapters for smoke tests")
+    fa_mod: Any = importlib.util.module_from_spec(fa_spec)
     fa_spec.loader.exec_module(fa_mod)
     leaf_a = pv.ImageData(dimensions=(2, 2, 2)).cast_to_unstructured_grid()
     leaf_b = pv.ImageData(dimensions=(3, 2, 2)).cast_to_unstructured_grid()
@@ -679,7 +700,10 @@ def main():
             output=str(converted),
         )
         check("mcp format conversion",
-              mcp_convert["returncode"] == 0 and converted.exists())
+              mcp_convert["returncode"] == 0
+              and converted.exists()
+              and not converted.with_suffix(".result.json").exists()
+              and mcp_convert.get("structured", {}).get("format") == "tfrecord")
 
     fake_d3plot = work / "d3plot"
     fake_d3plot.write_bytes(b"")
@@ -706,6 +730,10 @@ def main():
           and plan["primary_library"]
           and plan["normalization"]
           and plan["gaps"])
+    plan_stress = mcp_mod.plan_training(cfg["linear"], route="D", goal="stress")
+    check("mcp plan goal schema matches G3 model routing",
+          plan_stress.get("goal") == "stress"
+          and "MGN local message passing" in plan_stress.get("goal_guidance", ""))
     entrypoint = work / "train & echo unsafe.py"
     entrypoint.write_text("# test-only training entrypoint\n", encoding="utf8")
     plan_with_entry = mcp_mod.plan_training(

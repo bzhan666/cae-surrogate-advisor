@@ -9,7 +9,6 @@ from pathlib import Path
 
 from result_contract import read_result, write_result
 
-
 SCRIPTS = Path(__file__).resolve().parent
 
 
@@ -28,7 +27,7 @@ def compact_script_result(script: str, result: dict) -> dict | None:
             "selected_max_relL2": max(
                 (item["relL2_max"] for item in metrics.values()), default=None
             ),
-            "selected_deployable": all(
+            "selected_deployable": bool(metrics) and all(
                 item.get("deployable") for item in metrics.values()
             ),
         }

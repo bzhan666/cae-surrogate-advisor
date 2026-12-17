@@ -6,11 +6,10 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-
 from result_contract import write_result
-
 
 SCHEMA_VERSION = "1.0"
 
@@ -342,13 +341,14 @@ def _write_metadata(
     validation_dir = package_dir / "validation"
     validation_dir.mkdir(parents=True, exist_ok=True)
     _json(validation_dir / "scenarios.json", {"rows": _validation_rows(payload, kind, run_payload)})
-    metrics = {
+    metrics: dict[str, Any] = {
         "metric_definitions_are_open_source": ["relL2", "RMSE", "max_abs"],
         "vendor_metrics_are_not_equivalent": ["relErr", "maxAbs"],
     }
     if kind == "dynamic":
         model = payload.get("selected_model") or payload.get("quadratic_narx") or {}
-        values = [item.get("relL2_max") for item in model.get("scenarios", {}).values()]
+        scenarios = model.get("scenarios") or {}
+        values = [item.get("relL2_max") for item in scenarios.values()]
         metrics["selected_relL2_max"] = max(values) if values else None
         metrics["selected_deployable"] = payload.get("selected_deployable")
     elif kind == "lti":
@@ -409,7 +409,9 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
         detail = _export_lti(payload, model_dir)
     elif resolved_kind == "lpv":
         lpv_root = package_root or run_payload.get("package_root") or payload.get("package_root")
-        detail = _export_lpv(payload, model_dir, lpv_root)
+        detail = _export_lpv(
+            payload, model_dir, str(lpv_root) if lpv_root else None
+        )
     else:
         raise ValueError(f"unsupported model kind: {resolved_kind}")
     _write_inference(package_dir)
@@ -421,7 +423,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--kind", choices=("auto", "static", "response_surface", "dynamic", "lti", "lpv"), default="auto")
+    parser.add_argument(
+        "--kind",
+        choices=("auto", "static", "response_surface", "dynamic", "lti", "lpv"),
+        default="auto",
+    )
     parser.add_argument("--model-file", type=Path, help="Static basis NPZ when the result JSON has no basis_path")
     parser.add_argument("--package-root", type=Path, help="Source package root; required to embed reusable LPV kernels")
     parser.add_argument("--json-out", type=Path, help="Structured result file for MCP callers")

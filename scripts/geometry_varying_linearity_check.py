@@ -51,16 +51,18 @@ import glob
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+from result_contract import numeric_ranges, write_result
 from scipy.spatial import cKDTree
+
+pv: Any
 
 try:
     import pyvista as pv
 except ImportError:
     pv = None
-
-from result_contract import numeric_ranges, write_result
 
 
 def get_nested(d, dotted):
@@ -73,7 +75,8 @@ def get_nested(d, dotted):
 def rel_l2(pred, gt, lo, hi):
     """Relative L2 error of pred[:, lo:hi] against gt[:, lo:hi]."""
     p, g = pred[:, lo:hi], gt[:, lo:hi]
-    return float(np.linalg.norm(p - g) / max(np.linalg.norm(g), 1e-30))
+    denominator = max(float(np.linalg.norm(g)), 1e-30)
+    return float(np.linalg.norm(p - g) / denominator)
 
 
 def read_inputs(cfg, root, split, sid):
@@ -108,7 +111,7 @@ def read_case(cfg, root, split, sid):
     grid = pv.read(str(f))
     arrays, sizes = [], []
     for name in cfg["field_arrays"]:
-        arr = np.asarray(grid[name], dtype=np.float64)
+        arr = np.asarray(grid.point_data[name], dtype=np.float64)
         if arr.ndim == 1:
             arr = arr.reshape(-1, 1)
         arrays.append(arr)
@@ -351,7 +354,9 @@ def main():
     names = cfg["field_arrays"]
     print("\nTEST evaluation (affine least-squares basis | train-mean baseline):",
           flush=True)
-    fit_all, base_all, test_dist = [], [], []
+    fit_all: list[list[float]] = []
+    base_all: list[list[float]] = []
+    test_dist: list[tuple[float, float]] = []
     for sid, mu in zip(test_sids, mu_test):
         pts_n, fields, sizes, _, _ = read_case(cfg, root, "test", sid)
         if sizes != sizes0:
@@ -371,10 +376,10 @@ def main():
             f"{n} {f:.3e} (base {b:.3e})" for n, f, b in zip(names, r_fit, r_base)),
             flush=True)
 
-    fit_all = np.asarray(fit_all)
-    base_all = np.asarray(base_all)
-    fit_mean, fit_max = float(fit_all.mean()), float(fit_all.max())
-    base_mean, base_max = float(base_all.mean()), float(base_all.max())
+    fit_array = np.asarray(fit_all, dtype=float)
+    base_array = np.asarray(base_all, dtype=float)
+    fit_mean, fit_max = float(fit_array.mean()), float(fit_array.max())
+    base_mean, base_max = float(base_array.mean()), float(base_array.max())
     print(f"\nfit      : mean relL2 {fit_mean:.3e} | max relL2 {fit_max:.3e}")
     print(f"baseline : mean relL2 {base_mean:.3e} | max relL2 {base_max:.3e} "
           f"(predict the train mean)")

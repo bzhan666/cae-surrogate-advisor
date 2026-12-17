@@ -46,7 +46,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-
 from result_contract import named_ranges, numeric_ranges, write_result
 
 
@@ -124,7 +123,8 @@ def resolve(names, selector):
 
 
 def rel_l2(pred, gt):
-    return float(np.linalg.norm(pred - gt) / max(np.linalg.norm(gt), 1e-30))
+    denominator = max(float(np.linalg.norm(gt)), 1e-30)
+    return float(np.linalg.norm(pred - gt) / denominator)
 
 
 def load_config(path):

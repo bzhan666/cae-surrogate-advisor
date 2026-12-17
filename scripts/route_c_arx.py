@@ -51,7 +51,8 @@ import numpy as np
 
 
 def rel_l2(pred, gt):
-    return float(np.linalg.norm(pred - gt) / max(np.linalg.norm(gt), 1e-30))
+    denominator = max(float(np.linalg.norm(gt)), 1e-30)
+    return float(np.linalg.norm(pred - gt) / denominator)
 
 
 def load(path, sep=","):

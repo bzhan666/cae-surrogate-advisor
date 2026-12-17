@@ -8,8 +8,8 @@ structured evidence.
 |---|---|---|
 | `env_probe()` | Compact route/library/GPU availability | none by default; GitHub read only when `check_discover=True` |
 | `g0_audit(path)` | Detect and inventory supported CAE packages | none |
-| `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes a basis when requested |
-| `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only requested output |
+| `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
+| `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
 | `plan_training(...)` | Open-source route and implementation plan | none |
 | `compute_ansys_rom(...)` | Auto-detect and compute a Dynamic/LTI/LPV local baseline | writes JSON and optional portable model package |
 

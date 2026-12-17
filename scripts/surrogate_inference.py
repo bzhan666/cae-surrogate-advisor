@@ -167,7 +167,12 @@ def _predict_dynamic(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> t
     y = np.asarray(request.get("initial_outputs", np.zeros((memory, len(output_names)))), dtype=float)
     if y.ndim != 2 or y.shape[1] != len(output_names):
         raise ValueError("initial_outputs must be [memory,output_dim]")
-    raw_history = np.asarray(request.get("initial_history", np.concatenate([y, u[:min(memory, n_steps)]], axis=1)), dtype=float)
+    default_history = np.concatenate(
+        [y, u[:min(memory, n_steps)]], axis=1
+    )
+    raw_history = np.asarray(
+        request.get("initial_history", default_history), dtype=float
+    )
     mean = np.asarray(model["mean"], dtype=float)
     scale = np.asarray(model["scale"], dtype=float)
     coefficients = np.asarray(model["coefficients"], dtype=float)
@@ -210,7 +215,8 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
         low, high = map(float, fitted_time)
         time_outside = (time < low) | (time > high)
     else:
-        low = high = None
+        low = None
+        high = None
         time_outside = np.zeros(len(time), dtype=bool)
     applicability = {
         "status": "in_domain" if not np.any(time_outside) else "out_of_domain",
@@ -352,7 +358,7 @@ def _predict_lpv(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
 
     all_keys = list(model["kernel_keys"])
     stacks: dict[str, np.ndarray] = {}
-    n_kernel_rows = None
+    n_kernel_rows: int | None = None
     for input_name in input_names:
         keys = _ordered_kernel_keys(input_name, parameters, all_keys)
         stack = np.stack([np.asarray(npz[key], dtype=float) for key in keys], axis=0)
@@ -366,6 +372,8 @@ def _predict_lpv(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
         elif stack.shape[1] != n_kernel_rows:
             raise ValueError("kernel horizons differ across inputs")
         stacks[input_name] = stack
+    if n_kernel_rows is None:
+        raise ValueError("exported LPV package has no impulse kernels")
     kernel_horizon = (n_kernel_rows - 1) * package_dt
     request_horizon = (n_steps - 1) * dt_request
     if request_horizon > kernel_horizon + max(1e-9, 1e-9 * kernel_horizon):

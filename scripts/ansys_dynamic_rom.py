@@ -4,14 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
-from sklearn.preprocessing import PolynomialFeatures
-
 from official_rom_header import parse_rom_header
 from result_contract import write_result
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import PolynomialFeatures
 
 
 def named_ranges(names: list[str], values: np.ndarray) -> dict[str, list[float]]:
@@ -45,25 +45,27 @@ def load_scenario(root: Path, name: str) -> dict:
 
 
 def channel_metrics(prediction: np.ndarray, truth: np.ndarray, names: list[str]) -> dict:
-    per_channel = []
+    per_channel: list[dict[str, Any]] = []
     for j, name in enumerate(names):
         error = prediction[:, j] - truth[:, j]
         finite = np.isfinite(error)
         per_channel.append({
             "channel": name,
             "relL2": float(np.linalg.norm(error[finite] - 0) /
-                           max(np.linalg.norm(truth[finite, j]), 1e-30)),
+                           max(float(np.linalg.norm(truth[finite, j])), 1e-30)),
             "rmse": float(np.sqrt(np.mean(error[finite] ** 2))),
             "max_abs": float(np.max(np.abs(error[finite]))),
             "bias": float(np.mean(error[finite])),
             "nonfinite_steps": int((~finite).sum()),
         })
-    finite_rels = [row["relL2"] for row in per_channel]
+    finite_rels = [float(row["relL2"]) for row in per_channel]
     return {
         "per_channel": per_channel,
         "relL2_mean": float(np.mean(finite_rels)),
         "relL2_max": float(np.max(finite_rels)),
-        "max_abs": float(np.max([row["max_abs"] for row in per_channel])),
+        "max_abs": float(np.max([
+            float(row["max_abs"]) for row in per_channel
+        ])),
         "stable": all(row["nonfinite_steps"] == 0 for row in per_channel),
     }
 
@@ -74,7 +76,7 @@ def static_affine(data: dict, train: list[str], validation: list[str]) -> dict:
     theta = np.linalg.lstsq(
         np.column_stack([np.ones(len(u_train)), u_train]), y_train, rcond=None
     )[0]
-    scenarios = {}
+    scenarios: dict[str, Any] = {}
     for name in validation:
         scenario = data[name]
         prediction = np.column_stack(
@@ -121,8 +123,9 @@ def polynomial_narx(data: dict, train: list[str], validation: list[str],
                 np.r_[prediction[k - lag], scenario["u"][k - lag]]
                 for lag in range(memory)
             ]).reshape(1, -1)
-            raw = history
-            prediction[k + 1] = model.predict(poly.transform((raw - mean) / scale))[0]
+            prediction[k + 1] = model.predict(
+                poly.transform((history - mean) / scale)
+            )[0]
             if not np.isfinite(prediction[k + 1]).all() or np.max(np.abs(prediction[k + 1])) > 1e8:
                 prediction[k + 1:] = np.nan
                 diverged = True
@@ -163,7 +166,7 @@ def select_dynamic_model(data: dict, train: list[str], validation: list[str],
                          degree: int = 2, alpha: float = 1e-6,
                          mode: str = "auto") -> tuple[dict, dict, dict]:
     """Select a NARX structure with leave-one-learning-scenario-out only."""
-    candidates = [
+    candidates: list[dict[str, Any]] = [
         {"name": "ARX1", "degree": 1, "memory": 1},
         {"name": "ARX2", "degree": 1, "memory": 2},
         {"name": "Poly2", "degree": 2, "memory": 1},
@@ -172,8 +175,8 @@ def select_dynamic_model(data: dict, train: list[str], validation: list[str],
     ]
     if mode == "fixed":
         candidates = [{"name": f"Poly{degree}_M1", "degree": degree, "memory": 1}]
-    candidate_scores = []
-    fits = {}
+    candidate_scores: list[dict[str, Any]] = []
+    fits: dict[str, Any] = {}
     for candidate in candidates:
         if len(train) > 1:
             fold_scores = []
@@ -207,7 +210,7 @@ def select_dynamic_model(data: dict, train: list[str], validation: list[str],
     eligible = [row for row in candidate_scores if row["selection_stable"]]
     if not eligible:
         raise SystemExit("no stable Dynamic ROM candidate passed learning-only selection")
-    minimum_score = min(row["selection_relL2_mean"] for row in eligible)
+    minimum_score = min(float(row["selection_relL2_mean"]) for row in eligible)
     parsimony_band = [
         row for row in eligible
         if row["selection_relL2_mean"] <= minimum_score * 1.10

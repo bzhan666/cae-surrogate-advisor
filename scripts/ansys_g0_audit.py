@@ -104,10 +104,13 @@ def loo_affine(U, Y):
 
 def read_doe(path):
     """DOE table whose first column may be a snapshot filename."""
-    lines = [l.strip() for l in Path(path).read_text(encoding="utf8").splitlines()
-             if l.strip()]
+    lines = [
+        line.strip()
+        for line in Path(path).read_text(encoding="utf8").splitlines()
+        if line.strip()
+    ]
     header = [t.strip() for t in lines[0].split(";")]
-    raw = [[t.strip() for t in l.split(";")] for l in lines[1:]]
+    raw = [[t.strip() for t in line.split(";")] for line in lines[1:]]
     keep = [i for i in range(len(header))
             if all(_is_float(r[i]) for r in raw if i < len(r))]
     names = [header[i] for i in keep] or [f"in{j}" for j in range(len(keep))]
@@ -227,8 +230,11 @@ def audit_thermal_id(d):
     if not os.path.exists(ports) or not outs:
         return False
     print(f"\n== Thermal Model Identification package: {d} ==")
-    lines = [l.strip() for l in Path(ports).read_text(encoding="utf8").splitlines()
-             if l.strip()]
+    lines = [
+        line.strip()
+        for line in Path(ports).read_text(encoding="utf8").splitlines()
+        if line.strip()
+    ]
     print(f"  inputs: {lines[0] if lines else '?'}")
     print(f"  outputs: {lines[1] if len(lines) > 1 else '?'}")
     for f in sorted(outs, key=natural_key):
@@ -275,7 +281,7 @@ def audit_response_surface(d):
         print(f"  zero-output points: {int((~nz).sum())} "
               f"(relative error undefined; absolute error shown)")
 
-    best = (None, float("inf"))
+    best: tuple[int | None, float] = (None, float("inf"))
     for deg in (1, 2, 3):
         try:
             res = evaluate_response_surface_degree(X, Y, ho, degree=deg, affine=True)

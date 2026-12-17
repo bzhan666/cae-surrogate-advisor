@@ -31,7 +31,8 @@ import numpy as np
 
 
 def rel_l2(pred, gt):
-    return float(np.linalg.norm(pred - gt) / max(np.linalg.norm(gt), 1e-30))
+    denominator = max(float(np.linalg.norm(gt)), 1e-30)
+    return float(np.linalg.norm(pred - gt) / denominator)
 
 
 def fix_negative_values(argv):
@@ -99,13 +100,13 @@ def main():
         mask = None
         mname = meta.get("mask_array")
         if mname and mname in grid.point_data:
-            mask = np.asarray(grid[mname]).astype(bool)
+            mask = np.asarray(grid.point_data[mname]).astype(bool)
         print("relative L2 vs truth:")
         for j, name in enumerate(names):
             if name not in grid.point_data:
                 print(f"  {name}: not present in {args.truth} - skipped")
                 continue
-            gt = np.asarray(grid[name], dtype=np.float64)
+            gt = np.asarray(grid.point_data[name], dtype=np.float64)
             if gt.ndim == 1:
                 gt = gt.reshape(-1, 1)
             p = fields[:, offsets[j]:offsets[j + 1]]

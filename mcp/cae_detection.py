@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-
 KIND_ROUTE_TABLE = {
     "tfrecord_mgn_dataset": {
         "routes": ["D"],
@@ -50,6 +49,12 @@ KIND_ROUTE_TABLE = {
 CONFIG_PKG_ROUTE = {
     "ansys_static_rom": "ansys_static_rom",
     "ansys_response_surface": "ansys_response_surface",
+}
+
+DETECT_MAX_DEPTH = 6
+PRUNED_DIRECTORY_NAMES = {
+    ".git", ".hg", ".svn", "__pycache__", ".venv", "node_modules",
+    "site-packages",
 }
 
 
@@ -172,11 +177,8 @@ def detect(path: Path) -> tuple[str, dict]:
     base_depth = len(path.parts)
     for current, dirs, files in os.walk(path):
         depth = len(Path(current).parts) - base_depth
-        dirs[:] = [
-            name for name in dirs
-            if name not in {".git", "__pycache__", "node_modules"}
-        ]
-        if depth >= 6:
+        dirs[:] = [name for name in dirs if name not in PRUNED_DIRECTORY_NAMES]
+        if depth >= DETECT_MAX_DEPTH:
             dirs[:] = []
         if any(item == "meta.json" for item in files) and any(
             item.endswith(".tfrecord") for item in files

@@ -1,5 +1,51 @@
 # Changelog
 
+## v0.13.2 - 2026-12-17（Code-review follow-up）
+
+### Fixed
+
+- Corrected `plan_training(goal=...)` to use the actual G3 model-selection
+  values (`stress`, `displacement`, `both`) instead of the incompatible
+  documentation/implementation values introduced with the MCP enum. Compact
+  plan output now includes `goal` and `goal_guidance` so callers can verify the
+  selected Route D model intent.
+- Added `scripts/examples/*.json` to wheel package data so installed console or
+  MCP launches can resolve `box_boom.config.json` and `ahmed_body.config.json`.
+- Removed `.result.json` sidecars beside user-requested G1 bases and format
+  conversions. Structured subprocess results now live in temporary directories
+  and are removed after parsing; MCP returns the parsed contract inline.
+- Fixed empty Dynamic scenario sets being summarized as `selected_deployable`.
+- Extended detection pruning to `.hg`, `.svn`, `.venv` and `site-packages`, and
+  made the bounded depth a named constant.
+- Completed LPV method enum validation and removed the obsolete text-scraping
+  helper.
+
+### Changed
+
+- Ruff now enables the full `E`, `F`, `I` and `W` families with a 120-column
+  project limit; import order and legacy style findings were cleaned up.
+- mypy now checks all scripts with untyped-function bodies enabled. Dynamic
+  containers and NumPy boundary conversions were typed or normalized; the
+  suite passes across all 24 source files.
+- Documented exact G1/format side effects, including the ephemeral basis path
+  returned when no explicit output is supplied.
+
+### Added
+
+- Regression coverage for the corrected `goal` enum and MGN guidance, explicit
+  output calls without `.result.json` sidecars, empty-scenario deployability,
+  inline structured G1 schemas and format-conversion contract parsing.
+
+### Verified
+
+- `python -m compileall -q mcp scripts` passed.
+- `python -m pyflakes mcp scripts` passed.
+- `python -m ruff check mcp scripts` passed.
+- `python -m mypy mcp scripts` passed across 24 source files.
+- Full synthetic regression suite: **69/69 PASS**.
+- Isolated wheel build/install passed for `0.13.2`; the installed package
+  exposed both `scripts/examples/*.json` resources and result contract 1.0.
+
 ## v0.13.1 - 2026-12-17（CI compatibility fix）
 
 ### Fixed

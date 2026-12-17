@@ -21,6 +21,10 @@ if str(HERE) not in sys.path:
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+from cae_detection import KIND_ROUTE_TABLE as _KIND_ROUTE_TABLE  # noqa: E402
+from cae_detection import adapter_format as _adapter_format
+from cae_detection import config_to_kind as _config_to_kind
+from cae_detection import detect as _detect
 from cae_route_specs import (  # noqa: E402
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_ARCHITECTURE,
@@ -31,12 +35,6 @@ from cae_route_specs import (  # noqa: E402
     ROUTE_REQUIREMENTS,
     ROUTE_SPECS,
     RouteSpec,
-)
-from cae_detection import (  # noqa: E402
-    KIND_ROUTE_TABLE as _KIND_ROUTE_TABLE,
-    adapter_format as _adapter_format,
-    config_to_kind as _config_to_kind,
-    detect as _detect,
 )
 from result_contract import read_result  # noqa: E402
 
@@ -52,7 +50,7 @@ __all__ = [
     "RouteSpec",
 ]
 
-__version__ = "0.13.1"
+__version__ = "0.13.2"
 
 try:
     from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore[attr-defined]
@@ -248,13 +246,15 @@ def _auto_route(g1_config):
 
     if raw_path.is_dir() or (raw_path.is_file() and raw_path.suffix.lower() in ('.vtk', '.vtu', '.vtp')):
         kind, _ev = _detect(raw_path)
-        entry = _KIND_ROUTE_TABLE.get(kind)
+        entry: dict[str, Any] | None = _KIND_ROUTE_TABLE.get(kind)
         if entry:
+            routes_for_kind = list(entry["routes"])
+            route_reason = str(entry["reason"])
             if not entry['routes']:
-                return {'route': None, 'reason': entry['reason']}
-            for route in entry['routes']:
+                return {'route': None, 'reason': route_reason}
+            for route in routes_for_kind:
                 if feasibility[route]['feasible']:
-                    reason = entry['reason'] + discover_hint if route == 'D' else entry['reason']
+                    reason = route_reason + discover_hint if route == 'D' else route_reason
                     return {'route': route, 'reason': reason}
             return {'route': None, 'reason': f'{kind} detected but no matching route is feasible'}
 
@@ -268,15 +268,23 @@ def _auto_route(g1_config):
     kind = _config_to_kind(cfg)
     entry = _KIND_ROUTE_TABLE.get(kind)
     if entry:
+        routes_for_kind = list(entry["routes"])
+        route_reason = str(entry["reason"])
         if not entry['routes']:
-            return {'route': None, 'reason': entry['reason']}
-        for route in entry['routes']:
+            return {'route': None, 'reason': route_reason}
+        for route in routes_for_kind:
             if feasibility[route]['feasible']:
-                reason = entry['reason'] + discover_hint if route == 'D' else entry['reason']
+                reason = route_reason + discover_hint if route == 'D' else route_reason
                 return {'route': route, 'reason': reason}
         return {'route': None, 'reason': f'{kind} detected but no matching route is feasible'}
 
-    return {'route': None, 'reason': 'cannot determine route from data layout; provide an explicit route or a G1 config for data-driven recommendation'}
+    return {
+        "route": None,
+        "reason": (
+            "cannot determine route from data layout; provide an explicit "
+            "route or a G1 config for data-driven recommendation"
+        ),
+    }
 
 # --------------------------------------------------------------------------
 def env_probe(
@@ -293,9 +301,17 @@ def env_probe(
     if spec:
         try:
             import torch
-            gpu = {"cuda": torch.cuda.is_available(),
-                   "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-                   "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1) if torch.cuda.is_available() else None}
+            gpu = {
+                "cuda": torch.cuda.is_available(),
+                "device": (
+                    torch.cuda.get_device_name(0)
+                    if torch.cuda.is_available() else None
+                ),
+                "vram_gb": (
+                    round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
+                    if torch.cuda.is_available() else None
+                ),
+            }
         except Exception as exc:
             gpu = {"error": str(exc)}
 
@@ -368,11 +384,20 @@ def _check_discover_skill_version() -> dict | None:
                 "local_sha256": local_hash[:12],
                 "remote_sha256": remote_hash[:12],
                 "sync_needed": True,
-                "message": "physicsnemo-discover SKILL.md differs from GitHub main; sync from github.com/NVIDIA/physicsnemo/skills/",
+                "message": (
+                    "physicsnemo-discover SKILL.md differs from GitHub main; "
+                    "sync from github.com/NVIDIA/physicsnemo/skills/"
+                ),
             }
         return {"local_sha256": local_hash[:12], "sync_needed": False}
     except Exception:
-        return {"local_sha256": local_hash[:12], "sync_needed": None, "message": "could not reach GitHub to verify; manual check recommended"}
+        return {
+            "local_sha256": local_hash[:12],
+            "sync_needed": None,
+            "message": (
+                "could not reach GitHub to verify; manual check recommended"
+            ),
+        }
 
 
 # --------------------------------------------------------------------------
@@ -495,8 +520,13 @@ def _g0_audit_impl(path: str) -> dict:
         files = [p] if p.is_file() else sorted(p.glob("*.data"))
         rep = []
         for f in files[:4]:
-            lines = [l for l in f.read_text(encoding="utf8", errors="replace").splitlines()
-                     if l.strip() and not l.strip().startswith("#")]
+            lines = [
+                text_line
+                for text_line in f.read_text(
+                    encoding="utf8", errors="replace"
+                ).splitlines()
+                if text_line.strip() and not text_line.strip().startswith("#")
+            ]
             rep.append({"file": f.name, "n_rows": len(lines),
                         "first_row_cols": len(lines[0].split()) if lines else 0})
         return {"kind": kind, "evidence": ev, "tables": rep,
@@ -541,7 +571,10 @@ def _g0_audit_impl(path: str) -> dict:
             "n_cases": n_cases,
             "sample_dirs": ev.get("sample_dirs", []),
             "formats": ev.get("formats", []),
-            "verdict_hint": f"geometry-varying parametric mesh dataset ({n_cases} cases); Route D (neural operator) recommended",
+            "verdict_hint": (
+                f"geometry-varying parametric mesh dataset ({n_cases} cases); "
+                "Route D (neural operator) recommended"
+            ),
             "recommended_route": "D",
         }
     if kind == "tfrecord_mgn_dataset":
@@ -555,7 +588,10 @@ def _g0_audit_impl(path: str) -> dict:
     if kind == "training_package":
         return {
             "kind": kind,
-            "verdict_hint": "existing training package; skill does not re-route; run its own preflight_check.py or train entrypoint",
+            "verdict_hint": (
+                "existing training package; skill does not re-route; run its "
+                "own preflight_check.py or train entrypoint"
+            ),
             "recommended_route": None,
         }
     return {"kind": kind, "evidence": ev,
@@ -617,25 +653,33 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
     if output:
         basis_path = Path(output).expanduser().resolve()
         basis_path.parent.mkdir(parents=True, exist_ok=True)
-        result_path = basis_path.with_suffix(".result.json")
     else:
         tmp_dir = tempfile.mkdtemp(prefix="cae_g1_")
         basis_path = Path(tmp_dir) / "basis.npz"
-        result_path = Path(tmp_dir) / "result.json"
 
-    args = [
-        sys.executable, str(script_path), "--config", str(cfg_path),
-        "--out", str(basis_path),
-    ]
-    if kind not in ("scalar", "ansys_response_surface"):
-        args += ["--svd-max", str(svd_max)]
-    args += ["--json-out", str(result_path)]
-    returncode, txt, g1_stderr = _run(args, timeout=timeout)
-    combined = _combine_output(txt, g1_stderr)
+    result_temp = tempfile.TemporaryDirectory(prefix="cae_g1_result_")
+    returncode = 1
+    txt = ""
+    g1_stderr = ""
+    combined = ""
+    structured = {}
     try:
-        structured = read_result(result_path)
-    except Exception:
-        structured = {}
+        result_path = Path(result_temp.name) / "result.json"
+        args = [
+            sys.executable, str(script_path), "--config", str(cfg_path),
+            "--out", str(basis_path),
+        ]
+        if kind not in ("scalar", "ansys_response_surface"):
+            args += ["--svd-max", str(svd_max)]
+        args += ["--json-out", str(result_path)]
+        returncode, txt, g1_stderr = _run(args, timeout=timeout)
+        combined = _combine_output(txt, g1_stderr)
+        try:
+            structured = read_result(result_path)
+        except Exception:
+            structured = {}
+    finally:
+        result_temp.cleanup()
     if not output and (returncode != 0 or not structured):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -662,7 +706,7 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
             if structured.get("basis_path") and Path(structured["basis_path"]).exists()
             else str(basis_path) if basis_path.exists() else None
         ),
-        "result_path": str(result_path) if result_path.exists() else None,
+        "result_schema_version": structured.get("schema_version"),
         "n_train": structured.get("n_train"),
         "n_test": structured.get("n_test"),
         "input_ranges": structured.get("input_ranges"),
@@ -680,17 +724,6 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
             combined[:1800]
         )
     return result
-
-
-def _first(patterns, text, cast=float):
-    for p in patterns:
-        m = re.search(p, text)
-        if m:
-            try:
-                return cast(m.group(1))
-            except (TypeError, ValueError):
-                return m.group(1)
-    return None
 
 
 # --------------------------------------------------------------------------
@@ -716,10 +749,10 @@ def convert_format(
         if target_format == "auto" else target_format.lower()
     )
     if resolved_format not in supported_formats:
-            return _validation_error(
-                f"unsupported source format: {resolved_format or 'unknown'}",
-                supported_formats=sorted(supported_formats),
-            )
+        return _validation_error(
+            f"unsupported source format: {resolved_format or 'unknown'}",
+            supported_formats=sorted(supported_formats),
+        )
     args = [sys.executable, str(fa), "--file", str(source_path),
             "--format", resolved_format,
             "--max-records", str(max_records)]
@@ -746,11 +779,8 @@ def convert_format(
                 supported_outputs=[".vtu", ".npz"],
             )
     temp_context: tempfile.TemporaryDirectory | None = None
-    if output:
-        result_path = Path(output).expanduser().with_suffix(".result.json")
-    else:
-        temp_context = tempfile.TemporaryDirectory(prefix="cae_format_")
-        result_path = Path(temp_context.name) / "result.json"
+    temp_context = tempfile.TemporaryDirectory(prefix="cae_format_")
+    result_path = Path(temp_context.name) / "result.json"
     args += ["--json-out", str(result_path)]
     try:
         rc, txt, stderr = _run(args, timeout=600)
@@ -760,8 +790,7 @@ def convert_format(
         except Exception:
             structured = {}
     finally:
-        if temp_context is not None:
-            temp_context.cleanup()
+        temp_context.cleanup()
     lines = [line for line in combined.splitlines() if line.strip()]
     report_lines = lines[-30:] if response_format == "report" or rc != 0 else lines[:8]
     result = {
@@ -870,7 +899,10 @@ def _count_training_samples(cfg_path: Path, cfg: dict) -> dict:
                     root = sub
                     doe = sub / "doe.csv"
                     break
-        lines = [l.strip() for l in doe.read_text(encoding="utf-8-sig").splitlines() if l.strip()] if doe.is_file() else []
+        lines = (
+            [line.strip() for line in doe.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+            if doe.is_file() else []
+        )
         total = max(len(lines) - 1, 0) if lines else None
         tr = cfg.get("train_indices")
         va = cfg.get("validation_indices", cfg.get("test_indices"))
@@ -891,7 +923,11 @@ def _count_training_samples(cfg_path: Path, cfg: dict) -> dict:
                             learn = hdr.get("svdLearnSnapshots") or hdr.get("buildLearnSnapshots")
                             if isinstance(learn, list) and learn and total is not None:
                                 n_tr = len({int(i) for i in learn})
-                                return {"n_train": n_tr, "n_test": total - n_tr, "source": f"{rom_file.name} svdLearnSnapshots"}
+                                return {
+                                    "n_train": n_tr,
+                                    "n_test": total - n_tr,
+                                    "source": f"{rom_file.name} svdLearnSnapshots",
+                                }
                         except Exception:
                             pass
         return {"n_train": total, "n_test": None, "source": "ansys static rom (LOO over all snapshots)"}
@@ -1003,7 +1039,11 @@ def _count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
                     doe = sub / "doe.csv"
                     break
         if doe.is_file():
-            lines = [l.strip() for l in doe.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+            lines = [
+                line.strip()
+                for line in doe.read_text(encoding="utf-8-sig").splitlines()
+                if line.strip()
+            ]
             if len(lines) >= 2:
                 row = [t.strip() for t in lines[1].split(";") if t.strip()]
                 num_cols = 0
@@ -1111,7 +1151,13 @@ def _plan_training_impl(g1_config: str, route: str = "",
     route = route.upper()
     auto_route_info = None
     if not route:
-        return {"error": "specify route after G1 verdict; use route='auto' for data-driven recommendation or route='A/B/C/D/E/F' for explicit selection"}
+        return {
+            "error": (
+                "specify route after G1 verdict; use route='auto' for "
+                "data-driven recommendation or route='A/B/C/D/E/F' for "
+                "explicit selection"
+            )
+        }
     if route == "AUTO":
         auto_route_info = _auto_route(g1_config)
         if not auto_route_info.get("route"):
@@ -1272,7 +1318,7 @@ def _plan_training_impl(g1_config: str, route: str = "",
 def plan_training(
     g1_config: str,
     route: Literal["", "A", "B", "C", "D", "E", "F"] = "",
-    goal: Literal["route", "implementation", "both"] = "both",
+    goal: Literal["stress", "displacement", "both"] = "both",
     gpu: str = "",
     max_epochs: int = 300,
     training_entrypoint: str = "",
@@ -1289,6 +1335,8 @@ def plan_training(
     return _compact({
         "route": result.get("route"),
         "auto_route_info": result.get("auto_route_info"),
+        "goal": result.get("goal"),
+        "goal_guidance": result.get("goal_guidance"),
         "architecture": result.get("architecture"),
         "primary_library": result.get("primary_library"),
         "data": result.get("data"),
@@ -1308,7 +1356,8 @@ def compute_ansys_rom(
                       memory: int = 1, model_selection: str = "auto",
                       alpha: float = 1e-6,
                       zero_tolerance: float = 0.002,
-                      lpv_method: str = "both", reference_map: str = "",
+    lpv_method: Literal["state_space", "causal", "both"] = "both",
+    reference_map: str = "",
     export: bool = False,
     output: str = "",
     response_format: Literal["compact", "report"] = "compact",

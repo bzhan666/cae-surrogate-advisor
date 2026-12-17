@@ -4,12 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
-
 from ansys_lti_rom import fit_channel
 from result_contract import write_result
+from scipy.interpolate import PchipInterpolator
 
 
 def load_step(root: Path, input_name: str, parameter: float) -> tuple[np.ndarray, np.ndarray]:
@@ -130,7 +130,9 @@ def leave_one_parameter_uncertainty(
                 for j in range(len(outputs))
             ])
 
-    holdout_errors = {output: [] for output in outputs}
+    holdout_errors: dict[str, list[dict[str, float]]] = {
+        output: [] for output in outputs
+    }
     held_out_points = []
     for held_out in parameters:
         train = [value for value in parameters if value != held_out]
@@ -153,8 +155,10 @@ def leave_one_parameter_uncertainty(
                 "held_out_parameter": float(held_out),
                 "rmse": float(np.sqrt(np.mean(error ** 2))),
                 "max_abs": float(np.max(np.abs(error))),
-                "relL2": float(np.linalg.norm(error) /
-                                max(np.linalg.norm(truth), 1e-300)),
+                "relL2": float(
+                    np.linalg.norm(error)
+                    / max(float(np.linalg.norm(truth)), 1e-300)
+                ),
             })
 
     per_output = {}
@@ -194,8 +198,8 @@ def attach_lpv_uncertainty(result: dict, root: Path, amplitudes: list[float]) ->
 def fit_local_state_space(root: Path, parameters: np.ndarray,
                           inputs: list[str], outputs: list[str]) -> dict:
     """Identify a diagonal continuous state-space realization at each p."""
-    local_models = {}
-    baselines = {}
+    local_models: dict[float, dict[str, Any]] = {}
+    baselines: dict[tuple[str, float], list[float]] = {}
     for parameter in parameters:
         states = []
         n_state = 2 * len(inputs) * len(outputs)
@@ -228,17 +232,20 @@ def fit_local_state_space(root: Path, parameters: np.ndarray,
             "A": a, "B": b, "C": c, "D": d,
             "states": states, "fits": local_fit_rows,
         }
-    output_baselines = []
+    output_baselines: list[np.ndarray] = []
     for parameter in parameters:
         values = np.mean([
             np.asarray(baselines[(input_name, float(parameter))])
             for input_name in inputs
         ], axis=0)
         output_baselines.append(values)
+    interpolator = PchipInterpolator(
+        parameters, np.asarray(output_baselines), axis=0, extrapolate=True
+    )
     return {
         "local_models": local_models,
         "parameters": parameters,
-        "baseline": PchipInterpolator(parameters, np.asarray(output_baselines), axis=0, extrapolate=True),
+        "baseline": interpolator,
         "fit_rows": [row for model in local_models.values() for row in model["fits"]],
     }
 

@@ -37,7 +37,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-
 from result_contract import named_ranges, numeric_ranges, write_result
 
 
@@ -92,14 +91,14 @@ def read_table(path: str | Path) -> tuple[list[str], np.ndarray]:
 def read_doe(path: str | Path) -> tuple[list[str], list[str], np.ndarray]:
     """Read Ansys Static ROM doe.csv -> (snapshot_files, input_names, X)."""
     lines = [
-        l.strip()
-        for l in Path(path).read_text(encoding="utf-8-sig").splitlines()
-        if l.strip()
+        line.strip()
+        for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
+        if line.strip()
     ]
     if len(lines) < 2:
         raise SystemExit(f"{path}: empty DOE table")
     header = [t.strip() for t in lines[0].split(";")]
-    raw = [[t.strip() for t in l.split(";")] for l in lines[1:]]
+    raw = [[t.strip() for t in line.split(";")] for line in lines[1:]]
     keep = [
         i
         for i in range(len(header))
@@ -451,6 +450,8 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"inputs {len(in_names)}  outputs {len(out_names)}"
         )
     else:
+        if tr_idx is None or va_idx is None:
+            raise ValueError("split evaluation requires train and validation indices")
         print(
             f"train rows {len(tr_idx)} / validation rows {len(va_idx)}  "
             f"inputs {len(in_names)}  outputs {len(out_names)}"
@@ -512,7 +513,11 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             "evaluation": eval_mode,
             "verdict": "N/A",
             "n_train": min_train_len,
-            "n_test": len(X) - 1 if tr_idx is None else len(va_idx),
+            "n_test": (
+                len(X) - 1
+                if tr_idx is None or va_idx is None
+                else len(va_idx)
+            ),
             "design_rank": rank0,
             "condition_number": cond0,
             "input_ranges": named_ranges(in_names, ref_x),
@@ -653,7 +658,9 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
         "design_rank": int(rank0),
         "condition_number": float(cond0),
         "n_train": None if tr_idx is None else len(tr_idx),
-        "n_test": None if tr_idx is None else len(va_idx),
+        "n_test": (
+            None if tr_idx is None or va_idx is None else len(va_idx)
+        ),
         "input_ranges": named_ranges(in_names, ref_x),
         "output_ranges": named_ranges(out_names, Y),
         "basis_path": str(out.resolve()),
@@ -695,6 +702,8 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             if eval_mode == "rom_split" and rom_meta
             else "explicit split"
         )
+        if tr_idx is None or va_idx is None:
+            raise ValueError("split evaluation requires train and validation indices")
         print(
             f"train rows {len(tr_idx)} / validation rows {len(va_idx)} ({src_note})  "
             f"inputs {len(in_names)}  payload {Y.shape[1]} "
@@ -773,7 +782,11 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             "evaluation": eval_mode,
             "verdict": "N/A",
             "n_train": min_train_len,
-            "n_test": len(X) - 1 if tr_idx is None else len(va_idx),
+            "n_test": (
+                len(X) - 1
+                if tr_idx is None or va_idx is None
+                else len(va_idx)
+            ),
             "design_rank": rank0,
             "condition_number": cond0,
             "input_ranges": named_ranges(in_names, ref_x),
@@ -793,8 +806,8 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
     )
     for k in range(min(8, len(ev))):
         print(f"  mode {k + 1}: {ev[k]:.6f}  cumulative {cum[k] * 100:.4f}%")
-    m99 = int(min(len(ev), np.searchsorted(cum, 0.99) + 1))
-    m999 = int(min(len(ev), np.searchsorted(cum, 0.999) + 1))
+    m99 = int(min(len(ev), int(np.searchsorted(cum, 0.99)) + 1))
+    m999 = int(min(len(ev), int(np.searchsorted(cum, 0.999)) + 1))
     print(f"  modes for 99% / 99.9% energy: {m99} / {m999}")
 
     # Evaluate affine fit vs train-mean baseline
@@ -829,6 +842,8 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
                 base_rels.append(rb)
         B_export, *_ = np.linalg.lstsq(A0, Y, rcond=None)
     else:
+        if tr_idx is None or va_idx is None:
+            raise ValueError("split evaluation requires train and validation indices")
         print("\nTEST evaluation (affine least-squares basis | train-mean baseline):")
         xt, yt = X[tr_idx], Y[tr_idx]
         B_export, *_ = np.linalg.lstsq(A0, yt, rcond=None)
@@ -930,7 +945,9 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         "design_rank": int(rank0),
         "condition_number": float(cond0),
         "n_train": None if tr_idx is None else len(tr_idx),
-        "n_test": None if tr_idx is None else len(va_idx),
+        "n_test": (
+            None if tr_idx is None or va_idx is None else len(va_idx)
+        ),
         "input_ranges": named_ranges(in_names, ref_x),
         "output_ranges": named_ranges([field_name], Y),
         "basis_path": str(out.resolve()),
