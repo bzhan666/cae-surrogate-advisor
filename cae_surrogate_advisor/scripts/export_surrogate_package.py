@@ -87,7 +87,7 @@ def _validation_rows(payload: dict, kind: str, run_payload: dict) -> list[dict]:
     return rows
 
 
-def _io(payload: dict, kind: str) -> tuple[list[str], list[str]]:
+def _io(payload: dict, kind: str, package_dir: Path | None = None) -> tuple[list[str], list[str]]:
     if kind == "dynamic":
         return payload.get("input_names", []), payload.get("output_names", [])
     if kind == "lti":
@@ -95,6 +95,13 @@ def _io(payload: dict, kind: str) -> tuple[list[str], list[str]]:
     if kind == "lpv":
         model = payload.get("causal_lpv") or payload.get("state_space_lpv") or {}
         return model.get("inputs", []), model.get("outputs", [])
+    if kind == "static" and package_dir is not None:
+        model_json = package_dir / "model" / "selected_model.json"
+        if model_json.exists():
+            model = json.loads(model_json.read_text(encoding="utf-8-sig"))
+            return model.get("input_names", []), model.get(
+                "output_names", model.get("field_names", [])
+            )
     return payload.get("input_names", []), payload.get("output_names", [])
 
 
@@ -123,6 +130,7 @@ def _export_static(payload: dict, model_dir: Path, model_file: Path | None) -> d
         "input_ranges": payload.get("input_ranges"),
         "output_ranges": payload.get("output_ranges"),
         "field_names": field_names,
+        "output_names": field_names,
         "field_sizes": field_sizes,
         "n_points": meta.get("n_points"),
         "affine": meta.get("affine", True),
@@ -285,11 +293,11 @@ def _manifest_domain_guard(payload: dict, model_dir: Path) -> dict:
 
 def _write_metadata(
     package_dir: Path, payload: dict, run_payload: dict, kind: str,
-    result_path: Path, detail: dict,
+    result_path: Path, detail: dict, exports: dict | None = None,
 ) -> None:
     metadata = package_dir / "metadata"
     metadata.mkdir(parents=True, exist_ok=True)
-    inputs, outputs = _io(payload, kind)
+    inputs, outputs = _io(payload, kind, package_dir)
     _json(metadata / "inputs.json", {"names": inputs})
     _json(metadata / "outputs.json", {"names": outputs})
     manifest = {
@@ -312,6 +320,7 @@ def _write_metadata(
             "input_format": "JSON: {inputs:{name:[values]}, time:[values]}",
             "output_format": "JSON and NPZ",
         },
+        "exports": exports or {},
     }
     _json(metadata / "manifest.json", manifest)
     training = {
@@ -397,7 +406,8 @@ def _write_metadata(
 
 def export_package(result: Path, output_dir: Path, kind: str = "auto",
                    model_file: Path | None = None,
-                   package_root: str | Path | None = None) -> dict:
+                   package_root: str | Path | None = None,
+                   export_formats: str = "onnx") -> dict:
     payload, run_payload = _load_result(result)
     resolved_kind = kind if kind != "auto" else _model_kind(payload, run_payload)
     if resolved_kind == "response_surface":
@@ -419,7 +429,27 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
     else:
         raise ValueError(f"unsupported model kind: {resolved_kind}")
     _write_inference(package_dir)
-    _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail)
+    exports: dict[str, dict] = {}
+    requested = [
+        item.strip().lower() for item in export_formats.split(",") if item.strip()
+    ]
+    if "onnx" in requested:
+        try:
+            from .export_formats.onnx_export import export as export_onnx
+        except ImportError:
+            from export_formats.onnx_export import export as export_onnx  # type: ignore[no-redef]
+        exports["onnx"] = export_onnx(
+            package_dir / "model" / "selected_model.json",
+            package_dir / "model" / "selected_model.npz",
+            package_dir / "export" / "onnx",
+        )
+    unsupported = [item for item in requested if item not in {"onnx"}]
+    if unsupported:
+        exports["pending_formats"] = {
+            "status": "unsupported",
+            "reason": f"v0.15 phase 1 does not yet export {', '.join(sorted(unsupported))}",
+        }
+    _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail, exports)
     return {"kind": resolved_kind, "output_dir": str(package_dir), **detail}
 
 
@@ -434,10 +464,12 @@ def main() -> None:
     )
     parser.add_argument("--model-file", type=Path, help="Static basis NPZ when the result JSON has no basis_path")
     parser.add_argument("--package-root", type=Path, help="Source package root; required to embed reusable LPV kernels")
+    parser.add_argument("--export-formats", default="onnx", help="Comma-separated formats; phase 1 supports onnx")
     parser.add_argument("--json-out", type=Path, help="Structured result file for MCP callers")
     args = parser.parse_args()
     result = export_package(
-        args.result, args.output_dir, args.kind, args.model_file, args.package_root
+        args.result, args.output_dir, args.kind, args.model_file, args.package_root,
+        args.export_formats
     )
     if args.json_out:
         write_result(args.json_out, result)

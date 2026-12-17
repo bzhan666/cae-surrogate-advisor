@@ -415,6 +415,27 @@ def main():
         and (work / "export_dynamic/model/selected_model.json").is_file()
         and (work / "export_dynamic/model/selected_model.npz").is_file(),
     )
+    dynamic_manifest = json.loads(
+        (work / "export_dynamic/metadata/manifest.json").read_text(encoding="utf8")
+    )
+    dynamic_onnx = dynamic_manifest.get("exports", {}).get("onnx", {})
+    if importlib.util.find_spec("onnxruntime") is None:
+        check("dynamic ONNX contract",
+              dynamic_onnx.get("status") in {"ok", "unverified"},
+              str(dynamic_onnx.get("status")))
+    else:
+        validation = dynamic_onnx.get("validation", {})
+        check(
+            "dynamic ONNX contract",
+            dynamic_onnx.get("status") == "ok"
+            and validation.get("requests", 0) >= 3
+            and validation.get("threshold_pass") is True
+            and bool(dynamic_onnx.get("sha256")),
+            json.dumps({
+                "status": dynamic_onnx.get("status"),
+                "validation": validation,
+            }),
+        )
     inference_requirements = (
         work / "export_dynamic/inference/requirements.txt"
     ).read_text(encoding="utf8")

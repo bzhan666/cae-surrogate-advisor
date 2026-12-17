@@ -20,6 +20,12 @@ dev = [
   "ruff>=0.8,<1.0",
   "mypy>=1.10,<2.0",
 ]
+export = [
+  "onnx>=1.16,<2.0",
+]
+validate = [
+  "onnxruntime>=1.17,<2.0",
+]
 
 [project.scripts]
 cae-advisor-mcp = "cae_surrogate_advisor.cae_server:main"
