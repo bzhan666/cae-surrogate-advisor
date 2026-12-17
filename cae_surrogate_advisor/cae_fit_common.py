@@ -1,0 +1,289 @@
+"""Shared helpers for the route fitters: parameters, subprocess, export."""
+from __future__ import annotations
+
+import json
+import math
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from . import cae_runtime
+from .cae_runtime import combine_output, scripts_dir
+from .scripts.result_contract import read_result
+
+FITTERS: dict[str, tuple[str, str]] = {
+    "A": ("route_a_lstsq.py", "affine_field_basis"),
+    "B": ("route_b_pod_surrogate.py", "pod_rbf"),
+    "E": ("route_e_smt.py", "scalar_response_surface"),
+    "dmd": ("route_c_dmd.py", "dmd_operator"),
+}
+
+LEGACY_FLAGS = {
+    "train": "--train",
+    "validation": "--validation",
+    "aedt_file": "--aedt-file",
+    "schedule_dataset": "--schedule-dataset",
+    "amplitudes": "--amplitudes",
+    "degree": "--degree",
+    "memory": "--memory",
+    "model_selection": "--model-selection",
+    "alpha": "--alpha",
+    "lpv_method": "--lpv-method",
+    "reference_map": "--reference-map",
+    "zero_tolerance": "--zero-tolerance",
+}
+
+ALLOWED_PARAMS: dict[str, set[str]] = {
+    "A": {"active_tolerance"},
+    "B": {"rank", "ridge", "length_scale"},
+    "E": {"active_tolerance"},
+    "dmd": {"rank", "deployable_rel_l2"},
+    "arx": {
+        "csv", "sep", "time_col", "input_cols", "output_cols",
+        "train_frac", "per_channel", "deployable_rel_l2",
+    },
+    "auto": set(LEGACY_FLAGS),
+    "dynamic": set(LEGACY_FLAGS),
+    "lti": set(LEGACY_FLAGS),
+    "lpv": set(LEGACY_FLAGS),
+}
+
+
+def finite_json(value: Any) -> Any:
+    """Replace non-finite floats so MCP/JSON payloads stay serializable."""
+    if isinstance(value, dict):
+        return {key: finite_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [finite_json(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def read_json_if_exists(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def read_result_if_exists(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        return read_result(path)
+    except Exception:
+        return {}
+
+
+def int_param(params: dict, key: str, default: int) -> int:
+    value = params.get(key, default)
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be an integer")
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"{key} must be an integer") from exc
+
+
+def float_param(params: dict, key: str, default: float) -> float:
+    value = params.get(key, default)
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a number")
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"{key} must be a number") from exc
+
+
+def bool_param(params: dict, key: str, default: bool) -> bool:
+    value = params.get(key, default)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError(f"{key} must be a boolean")
+
+
+def resolve_method(data_dir: Path, params: dict) -> str:
+    method = str(params.get("method", "auto")).strip().lower()
+    if method not in ("auto", "dmd", "arx", "dynamic", "lti", "lpv"):
+        raise ValueError(
+            f"invalid Route C method: {method!r}; "
+            "must be auto/dmd/arx/dynamic/lti/lpv"
+        )
+    if method != "auto":
+        return method
+    if (data_dir / "train").is_dir() or any(
+        (data_dir / name).is_file()
+        for name in ("inputs.json", "samples.npz", "inputs.csv")
+    ):
+        return "dmd"
+    return "auto"
+
+
+def check_params(route: str, method: str, params: dict) -> None:
+    key = route if route in ("A", "B", "E") else method
+    allowed = set(ALLOWED_PARAMS[key])
+    if route == "C":
+        allowed.add("method")
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        scope = f"Route {route}" + (f"/{method}" if route == "C" and method else "")
+        raise ValueError(
+            f"unknown parameter(s) for {scope}: {', '.join(unknown)}; "
+            f"allowed: {', '.join(sorted(allowed))}"
+        )
+
+
+def missing_libraries(route: str, method: str) -> list[str]:
+    if route == "B":
+        required = ["numpy", "EZyRB"]
+    elif route == "E":
+        required = ["numpy", "SMT"]
+    elif method == "dmd":
+        required = ["numpy", "PyDMD"]
+    elif method == "arx":
+        required = ["numpy"]
+    elif method == "dynamic":
+        required = ["numpy", "pandas", "scikit-learn"]
+    elif method in ("lti", "lpv"):
+        required = ["numpy", "scipy"]
+    else:
+        required = ["numpy"]
+    return [name for name in required if not cae_runtime.installed(name)]
+
+
+def fitter_params(raw: str, parsed: dict) -> str:
+    if "method" not in parsed:
+        return raw
+    remaining = {key: value for key, value in parsed.items() if key != "method"}
+    return json.dumps(remaining, allow_nan=False) if remaining else ""
+
+
+def fit_metrics(payload: dict) -> dict:
+    metrics: dict[str, Any] = dict(payload.get("validation") or {})
+    for key in (
+        "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
+    ):
+        if key in payload:
+            metrics[key] = payload[key]
+    return metrics
+
+
+def export_fit_result(
+    model_json: Path, npz_path: Path, package_dir: Path,
+    normalized_formats: str, timeout: int,
+) -> tuple[int, dict, str]:
+    with tempfile.TemporaryDirectory(prefix="cae_fit_export_") as temp_dir:
+        export_json = Path(temp_dir) / "export.json"
+        args = [
+            sys.executable, str(scripts_dir() / "export_surrogate_package.py"),
+            "--fit-model", str(model_json), "--fit-npz", str(npz_path),
+            "--output-dir", str(package_dir),
+            "--export-formats", normalized_formats,
+            "--json-out", str(export_json),
+        ]
+        returncode, stdout, stderr = cae_runtime.cae_runtime_run(args, timeout=timeout)
+        return returncode, read_json_if_exists(export_json), combine_output(stdout, stderr)
+
+
+def exported(exports: dict) -> bool:
+    return any(
+        isinstance(item, dict) and item.get("status") == "ok"
+        for item in (exports or {}).values()
+    )
+
+
+def run_fitter(
+    route: str,
+    method: str,
+    script: str,
+    source: Path,
+    params_text: str,
+    fit_dir: Path,
+    package_dir: Path,
+    normalized_formats: str,
+    timeout: int,
+) -> dict:
+    """Run one route fitter and package its fit result."""
+    fit_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cae_fit_run_") as temp_dir:
+        fit_json = Path(temp_dir) / "fit.json"
+        args = [
+            sys.executable, str(scripts_dir() / "route_fits" / script),
+            "--data-dir", str(source),
+            "--output-dir", str(fit_dir),
+            "--params", params_text,
+            "--json-out", str(fit_json),
+        ]
+        returncode, stdout, stderr = cae_runtime.cae_runtime_run(args, timeout=timeout)
+        payload = read_json_if_exists(fit_json)
+        diagnostic = combine_output(stdout, stderr)
+    if returncode != 0 or payload.get("status") != "ok":
+        return {
+            "route": route,
+            "method": method,
+            "status": "error",
+            "returncode": returncode,
+            "model_type": payload.get("model_type"),
+            "fit_dir": str(fit_dir),
+            "report_tail": diagnostic[-4000:],
+        }
+    model_path = Path(str(payload.get("fit_model") or ""))
+    npz_path = Path(str(payload.get("fit_npz") or ""))
+    if not model_path.is_file() or not npz_path.is_file():
+        return {
+            "route": route,
+            "method": method,
+            "status": "error",
+            "returncode": returncode,
+            "model_type": payload.get("model_type"),
+            "fit_dir": str(fit_dir),
+            "error": "fitter did not produce the fit-result pair",
+            "report_tail": diagnostic[-4000:],
+        }
+    model_payload = read_json_if_exists(model_path)
+    deployable = model_payload.get("selected_deployable")
+    result: dict[str, Any] = {
+        "status": "ok",
+        "model_type": payload.get("model_type") or model_payload.get("model_type"),
+        "fit_dir": str(fit_dir),
+        "package_dir": None,
+        "exported": False,
+        "deployable": deployable,
+        "metrics": fit_metrics(payload),
+        "exports": {},
+        "returncode": 0,
+        "report_tail": diagnostic[-4000:],
+    }
+    if deployable is False:
+        result["export_skipped_reason"] = (
+            "selected model is not deployable (unstable rollout or validation "
+            "error above the route threshold)"
+        )
+        return result
+    export_rc, export_payload, export_tail = export_fit_result(
+        model_path, npz_path, package_dir, normalized_formats, timeout,
+    )
+    exports = export_payload.get("exports") or {}
+    result["exports"] = exports
+    result["exported"] = export_rc == 0 and exported(exports)
+    if package_dir.is_dir():
+        result["package_dir"] = str(package_dir)
+    result["report_tail"] = (diagnostic + "\n" + export_tail)[-4000:]
+    if export_rc != 0:
+        result["status"] = "error"
+        result["returncode"] = export_rc
+    return result
