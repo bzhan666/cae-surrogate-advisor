@@ -1,4 +1,4 @@
-"""End-to-end smoke tests for the scripts and MCP companion (v0.12).
+"""End-to-end smoke tests for the scripts and MCP companion.
 
     python scripts/tests/run_smoke_tests.py [--workdir DIR] [--keep]
 
@@ -40,8 +40,12 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
+MCP = SCRIPTS.parent / "mcp"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
+if str(MCP) not in sys.path:
+    sys.path.insert(0, str(MCP))
+import cae_runtime  # noqa: E402
 import make_fixtures  # noqa: E402
 import surrogate_inference as surrogate_inf  # noqa: E402
 
@@ -121,7 +125,7 @@ def main():
         route_frozen = True
     check("RouteSpec single source + frozen", route_frozen and route_views_ok)
 
-    run_rc, run_stdout, run_stderr = mcp_mod._run([
+    run_rc, run_stdout, run_stderr = cae_runtime.cae_runtime_run([
         sys.executable, "-c",
         "import sys; print('stdout-line'); print('stderr-line', file=sys.stderr); sys.exit(3)",
     ], timeout=30)
@@ -134,9 +138,11 @@ def main():
         and mcp_mod._combine_output("", "\n") == "",
     )
 
-    original_run = mcp_mod._run
+    original_run = cae_runtime.cae_runtime_run
     try:
-        mcp_mod._run = lambda *args, **kwargs: (1, "", "diagnostic boom")
+        cae_runtime.cae_runtime_run = lambda *args, **kwargs: (
+            1, "", "diagnostic boom"
+        )
         failed_g0 = mcp_mod.g0_audit(str(fx["static_rom"]))
         failed_g1 = mcp_mod.g1_linearity(
             cfg["linear"], output=str(work / "failed_g1_basis.npz")
@@ -146,7 +152,7 @@ def main():
             output=str(work / "failed_rom_result.json"),
         )
     finally:
-        mcp_mod._run = original_run
+        cae_runtime.cae_runtime_run = original_run
     check(
         "mcp stderr preserved in g0/g1 diagnostics",
         "diagnostic boom" in failed_g0.get("report_head", "")
@@ -711,7 +717,7 @@ def main():
     check("mcp d3plot dispatch",
           kind == "format_adapter" and evidence["format"] == "d3plot")
     mcp_d3plot = mcp_mod.g0_audit(str(fake_d3plot))
-    if not mcp_mod._installed("lasso-python"):
+    if not cae_runtime.installed("lasso-python"):
         check("mcp d3plot dependency message",
               mcp_d3plot["returncode"] != 0
               and "lasso-python" in mcp_d3plot.get("report_head", ""))

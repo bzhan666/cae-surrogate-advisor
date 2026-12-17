@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.14.0 - 2026-12-17（Architecture refactor）
+
+### Changed
+
+- Split the MCP god module into focused runtime modules while preserving all
+  six tools and their structured contracts:
+  `cae_detection`, `cae_route_specs`, `cae_runtime`, `cae_discovery`,
+  `cae_planning`, `cae_runner`, and the compact server entrypoint
+  `cae_advisor_mcp`.
+- Made `cae_runtime.cae_runtime_run` the single subprocess path shared by
+  G0/G1/format conversion and the Dynamic/LTI/LPV runner.
+- Removed runner-local subprocess aliases that could diverge from runtime
+  behavior in instrumentation or test scenarios.
+- Updated repository and MCP documentation with the server module layout and
+  the stable runtime boundary.
+
+### Fixed
+
+- Regression diagnostic tests now target the shared runtime boundary instead
+  of module-local aliases, proving that G0, G1 and runner failure output all
+  preserve stderr tails.
+
+### Verified
+
+- `python -m compileall -q mcp scripts` passed.
+- `python -m pyflakes mcp scripts` passed.
+- `python -m ruff check mcp scripts` passed.
+- `python -m mypy mcp scripts` passed across 28 source files.
+- Full synthetic regression suite: **69/69 PASS**.
+- Built and inspected `cae_surrogate_advisor-0.14.0-py3-none-any.whl`; an
+  install-target import exposed the six MCP tools, new runtime modules and
+  packaged example configs.
+
 ## v0.13.2 - 2026-12-17（Code-review follow-up）
 
 ### Fixed

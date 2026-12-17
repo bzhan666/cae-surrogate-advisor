@@ -33,6 +33,23 @@ explicitly unverified fallback when that skill is unavailable.
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
 `compute_ansys_rom`
 
+## Architecture
+
+The server layer is intentionally small and layered:
+
+| Module | Responsibility |
+|-------|----------------|
+| `mcp/cae_advisor_mcp.py` | six-tool registration, tool schemas and response shaping |
+| `mcp/cae_detection.py` | bounded, exception-safe dataset and format detection |
+| `mcp/cae_route_specs.py` | frozen RouteSpec single source of truth |
+| `mcp/cae_planning.py` | data-driven route resolution and training plans |
+| `mcp/cae_runner.py` | Dynamic/LTI/LPV execution contract |
+| `mcp/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
+| `mcp/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
+
+Scripts remain independent CLI tools and communicate with the MCP layer through
+strict JSON result files.
+
 ## Install
 
 For a repository checkout:

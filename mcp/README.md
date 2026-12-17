@@ -75,6 +75,10 @@ cae-advisor-mcp
 The server finds `<skill>/scripts/*.py` relative to `mcp/`, so keep both
 directories together.
 
+Internally, tool registration is separated from detection, route planning,
+runtime execution and PhysicsNeMo discovery. Each concern has its own module
+under this directory; `cae_runtime.py` is the single subprocess entry point.
+
 ## Register with Codex
 
 Add the absolute path to the active Codex configuration:
