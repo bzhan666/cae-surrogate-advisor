@@ -72,7 +72,10 @@ def export_lti(result: dict, output_dir: Path) -> dict:
     simulated = np.zeros((steps, n_output))
     times = np.arange(steps) * dt
     u = np.ones(n_input)
-    from surrogate_inference import discretize_zoh
+    try:
+        from .surrogate_inference import discretize_zoh
+    except ImportError:
+        from surrogate_inference import discretize_zoh  # type: ignore[no-redef]
 
     ad, bd = discretize_zoh(a, b, dt)
     for step_index, time_value in enumerate(times):

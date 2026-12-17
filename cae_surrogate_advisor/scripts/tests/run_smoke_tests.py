@@ -1165,6 +1165,28 @@ def main():
         ),
         f"imported={len(script_modules)}",
     )
+    package_exporter = importlib.import_module(
+        "cae_surrogate_advisor.scripts.export_surrogate_package"
+    )
+    package_lti = package_exporter.export_package(
+        Path(lti_run["result_path"]), work / "export_lti_package_mode",
+        export_formats="onnx",
+    )
+    package_dynamic = package_exporter.export_package(
+        Path(dynamic_run["result_path"]), work / "export_dynamic_package_mode",
+        export_formats="onnx",
+    )
+    check(
+        "package-member exporter is callable, not import-only",
+        package_lti.get("kind") == "lti"
+        and (work / "export_lti_package_mode/model/selected_model.npz").is_file()
+        and package_dynamic.get("kind") == "dynamic"
+        and (work / "export_dynamic_package_mode/model/selected_model.npz").is_file(),
+        json.dumps({
+            "lti": package_lti.get("exports", {}).get("onnx", {}).get("status"),
+            "dynamic": package_dynamic.get("exports", {}).get("onnx", {}).get("status"),
+        }),
+    )
 
     plan = mcp_mod.plan_training(cfg["linear"], route="D")
     check("mcp training plan counts",

@@ -169,7 +169,10 @@ def _export_static(payload: dict, model_dir: Path, model_file: Path | None) -> d
 
 
 def _export_dynamic(payload: dict, model_dir: Path) -> dict:
-    from export_rom_model import export_dynamic
+    try:
+        from .export_rom_model import export_dynamic
+    except ImportError:
+        from export_rom_model import export_dynamic  # type: ignore[no-redef]
 
     detail = export_dynamic(payload, model_dir)
     (model_dir / "narx_model.json").replace(model_dir / "selected_model.json")
@@ -178,7 +181,10 @@ def _export_dynamic(payload: dict, model_dir: Path) -> dict:
 
 
 def _export_lti(payload: dict, model_dir: Path) -> dict:
-    from export_rom_model import export_lti
+    try:
+        from .export_rom_model import export_lti
+    except ImportError:
+        from export_rom_model import export_lti  # type: ignore[no-redef]
 
     detail = export_lti(payload, model_dir)
     (model_dir / "lti_model.npz").replace(model_dir / "selected_model.npz")
@@ -209,7 +215,10 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
     model = payload.get("causal_lpv")
     model_type = "causal_lpv_convolution"
     if model is None:
-        from export_rom_model import export_lpv
+        try:
+            from .export_rom_model import export_lpv
+        except ImportError:
+            from export_rom_model import export_lpv  # type: ignore[no-redef]
 
         detail = export_lpv(payload, model_dir)
         (model_dir / "lpv_model.npz").replace(model_dir / "selected_model.npz")
