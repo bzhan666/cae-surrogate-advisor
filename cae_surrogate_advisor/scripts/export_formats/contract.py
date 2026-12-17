@@ -27,15 +27,19 @@ _REQUIRED = {
 }
 
 
+def _validated_array(name: str, value: Any) -> np.ndarray:
+    array = np.asarray(value)
+    if array.dtype.kind not in "biuf":
+        raise FitResultError(f"fit-result array {name!r} must be numeric")
+    if array.dtype.kind == "f" and not np.isfinite(array).all():
+        raise FitResultError(f"fit-result array {name!r} contains non-finite values")
+    return array
+
+
 def _finite_array(npz: np.lib.npyio.NpzFile, name: str) -> np.ndarray:
     if name not in npz.files:
         raise FitResultError(f"fit-result NPZ is missing array {name!r}")
-    value = np.asarray(npz[name])
-    if value.dtype.kind not in "biuf":
-        raise FitResultError(f"fit-result array {name!r} must be numeric")
-    if value.dtype.kind == "f" and not np.isfinite(value).all():
-        raise FitResultError(f"fit-result array {name!r} contains non-finite values")
-    return value
+    return _validated_array(name, npz[name])
 
 
 def load_fit_result(model_json: str | Path, npz_path: str | Path) -> tuple[dict, np.lib.npyio.NpzFile]:
@@ -73,6 +77,13 @@ def write_fit_result(
     model_type = str(model.get("model_type", ""))
     if model_type not in _REQUIRED:
         raise FitResultError(f"unsupported model_type: {model_type!r}")
+    missing = [name for name in _REQUIRED[model_type] if name not in arrays]
+    if missing:
+        raise FitResultError(
+            f"fit-result arrays missing for {model_type}: {missing}"
+        )
+    for name in _REQUIRED[model_type]:
+        _validated_array(name, arrays[name])
     json_path, array_path = Path(model_json), Path(npz_path)
     json_path.parent.mkdir(parents=True, exist_ok=True)
     array_path.parent.mkdir(parents=True, exist_ok=True)

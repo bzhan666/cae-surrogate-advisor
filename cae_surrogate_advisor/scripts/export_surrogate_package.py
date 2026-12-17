@@ -16,6 +16,11 @@ try:
 except ImportError:
     from result_contract import write_result  # type: ignore[no-redef]
 
+try:
+    from .export_formats.contract import FitResultError
+except ImportError:
+    from export_formats.contract import FitResultError  # type: ignore[no-redef]
+
 SCHEMA_VERSION = "1.0"
 
 
@@ -452,6 +457,12 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
             exports[format_name] = getattr(module, function_name)(
                 model_json, model_npz, package_dir / "export" / format_name
             )
+        except FitResultError as exc:
+            exports[format_name] = {
+                "status": "unsupported",
+                "reason": str(exc),
+                "applicability_guard": "not_embedded",
+            }
         except Exception as exc:
             exports[format_name] = {
                 "status": "unverified",

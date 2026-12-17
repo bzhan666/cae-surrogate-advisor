@@ -31,10 +31,18 @@ except ImportError:
         _REFERENCE_ERROR = exc
 
 try:
-    from .common import metrics, output_names, probe_requests, reference_array, sha256
+    from .common import (
+        interpolation_gate,
+        metrics,
+        output_names,
+        probe_requests,
+        reference_array,
+        sha256,
+    )
     from .contract import load_fit_result
 except ImportError:
     from common import (  # type: ignore[no-redef]
+        interpolation_gate,
         metrics,
         output_names,
         probe_requests,
@@ -694,16 +702,23 @@ def _validate_onnx(
             row["pchip_divergence"] = metrics(reference_array(pchip, names), expected)
         rows.append(row)
     worst_rel = max((item["rel_L2"] for item in rows), default=1.0)
+    parameters = (
+        np.asarray(npz["parameters"], dtype=float)
+        if "parameters" in npz.files else None
+    )
+    reason, warning = interpolation_gate(parameters, rows)
     return {
-        "status": "ok",
+        "status": "unverified" if reason else "ok",
         "requests": len(rows),
-        "request_kinds": ["training_domain", "boundary", "outside_domain"],
+        "request_kinds": [row["request_kind"] for row in rows],
         "rows": rows,
         "max_rel_L2": worst_rel,
         "threshold": threshold,
-        "threshold_pass": bool(worst_rel <= threshold),
+        "threshold_pass": bool(worst_rel <= threshold and not reason),
         "interpolation": interpolation,
         "reference_interpolation": "pchip",
+        **({"reason": reason} if reason else {}),
+        **({"warning": warning} if warning else {}),
     }
 
 
@@ -765,6 +780,7 @@ def export(
         "validation": validation,
         "applicability_guard": "not_embedded",
         "model_type": model_type,
+        "batching": "none",
     }
 
 

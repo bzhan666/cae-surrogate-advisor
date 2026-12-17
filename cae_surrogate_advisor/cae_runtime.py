@@ -147,6 +147,38 @@ def compact(data: dict) -> dict:
     return {key: value for key, value in data.items() if value is not None}
 
 
+def validate_export_formats(value: str) -> str:
+    """Normalize a comma-separated export-format list."""
+    items = [item.strip().lower() for item in value.split(",") if item.strip()]
+    if not items:
+        raise ValueError("export_formats must name at least one format")
+    supported = {"onnx", "torch", "fmu"}
+    unknown = sorted(set(items) - supported)
+    if unknown:
+        raise ValueError(
+            f"unsupported export format(s): {', '.join(unknown)}; "
+            f"supported: {', '.join(sorted(supported))}"
+        )
+    return ",".join(dict.fromkeys(items))
+
+
+def compact_exports(exports: dict) -> dict:
+    """Drop per-request validation rows from export summaries."""
+    summary: dict = {}
+    for name, entry in (exports or {}).items():
+        if not isinstance(entry, dict):
+            summary[name] = entry
+            continue
+        item = {key: value for key, value in entry.items() if key != "validation"}
+        validation = entry.get("validation")
+        if isinstance(validation, dict):
+            item["validation"] = {
+                key: value for key, value in validation.items() if key != "rows"
+            }
+        summary[name] = item
+    return summary
+
+
 def combine_output(stdout: str, stderr: str) -> str:
     """Join non-empty stdout and stderr while preserving stream boundaries."""
     parts = [part.rstrip() for part in (stdout, stderr) if part and part.strip()]

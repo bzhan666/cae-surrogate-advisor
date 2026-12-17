@@ -366,13 +366,14 @@ def build_lti_tdvf(root, seed=18):
     return root
 
 
-def build_lpv_thermal(root, seed=19):
+def build_lpv_thermal(root, seed=19, parameters=None):
     """Small LPV package with one scheduling parameter and synthetic truth."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     inputs = ["heat_a", "heat_b"]
     outputs = ["out_temp"]
-    parameters = [1.0, 2.0]
+    if parameters is None:
+        parameters = [1.0, 1.5, 2.0, 2.5, 3.0]
     schedule_t = np.arange(0.0, 2.0 + 0.25, 0.25)
     schedule_p = 1.5 + 0.5 * np.sin(2.0 * np.pi * schedule_t / 2.0)
     true_prediction = 293.0 + 1.6 * (1.0 - np.exp(-schedule_t / 0.7))
@@ -472,6 +473,8 @@ def build_all(workdir):
         "dynamic_rom": build_dynamic_rom(workdir / "dynamic_rom"),
         "lti_tdvf": build_lti_tdvf(workdir / "lti_tdvf"),
         "lpv_thermal": build_lpv_thermal(workdir / "lpv_thermal"),
+        "lpv_coarse": build_lpv_thermal(workdir / "lpv_coarse",
+                                        parameters=[1.0, 2.0]),
         "tfrecord": build_tfrecord(workdir / "tfrecord"),
     }
 

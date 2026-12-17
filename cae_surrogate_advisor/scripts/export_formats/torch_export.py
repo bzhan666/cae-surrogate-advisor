@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+import sys
 from pathlib import Path
 from types import ModuleType
 
@@ -23,10 +24,18 @@ except ImportError:
     from surrogate_inference import predict_unguarded as reference_unguarded  # type: ignore[no-redef]
 
 try:
-    from .common import metrics, output_names, probe_requests, reference_array, sha256
+    from .common import (
+        interpolation_gate,
+        metrics,
+        output_names,
+        probe_requests,
+        reference_array,
+        sha256,
+    )
     from .contract import load_fit_result
 except ImportError:
     from common import (  # type: ignore[no-redef]
+        interpolation_gate,
         metrics,
         output_names,
         probe_requests,
@@ -100,7 +109,12 @@ def _load_predict_module(package_dir: Path) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ValueError("cannot load the exported torch predictor")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
     return module
 
 
@@ -121,16 +135,23 @@ def _validate_torch(package_dir: Path, model: dict, npz: np.lib.npyio.NpzFile) -
             row["pchip_divergence"] = metrics(reference_array(pchip, names), expected)
         rows.append(row)
     worst_rel = max((item["rel_L2"] for item in rows), default=1.0)
+    parameters = (
+        np.asarray(npz["parameters"], dtype=float)
+        if "parameters" in npz.files else None
+    )
+    reason, warning = interpolation_gate(parameters, rows)
     return {
-        "status": "ok",
+        "status": "unverified" if reason else "ok",
         "requests": len(rows),
-        "request_kinds": ["training_domain", "boundary", "outside_domain"],
+        "request_kinds": [row["request_kind"] for row in rows],
         "rows": rows,
         "max_rel_L2": worst_rel,
         "threshold": _THRESHOLD,
-        "threshold_pass": bool(worst_rel <= _THRESHOLD),
+        "threshold_pass": bool(worst_rel <= _THRESHOLD and not reason),
         "interpolation": interpolation,
         "reference_interpolation": "pchip",
+        **({"reason": reason} if reason else {}),
+        **({"warning": warning} if warning else {}),
     }
 
 
@@ -188,6 +209,7 @@ def export(
             validation = _validate_torch(output_dir, model, npz)
         except Exception as exc:
             validation = {"status": "unverified", "reason": f"roundtrip failed: {exc}"}
+    shutil.rmtree(output_dir / "__pycache__", ignore_errors=True)
     verified = (
         validation.get("status") == "ok"
         and validation.get("threshold_pass") is True
@@ -197,6 +219,7 @@ def export(
         "file": str(model_path),
         "sha256": sha256(model_path),
         "dtype": "float64",
+        "batching": "none",
         "validation": validation,
         "applicability_guard": "not_embedded",
         "model_type": model_type,

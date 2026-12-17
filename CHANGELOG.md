@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.15.1 - 2026-12-17（LPV export validation patch）
+
+### Fixed
+
+- LPV export validation compared the linear ONNX/PyTorch graph against a linear
+  reference, so PCHIP interpolation error was invisible: constant-schedule
+  probes make linear and PCHIP identical, and the old fixture had only two
+  scheduling points. A `schedule_sweep` probe now sweeps the exported parameter
+  range, and `pchip_divergence` enters the threshold gate (`rel_L2 <= 1e-3`
+  once at least five parameter points exist). The result is `unverified` with
+  an explicit reason instead of `ok`.
+- Parameter grids with fewer than five points are reported with
+  `warning: parameter_grid_too_coarse_to_validate_interpolation` for ONNX
+  float32, ONNX float64 and PyTorch instead of silently passing.
+- Exported packages no longer contain `__pycache__`: the PyTorch validator
+  disables bytecode writing and removes any cached directory before returning.
+- Compact `export_surrogate` and `compute_ansys_rom` output strips per-request
+  `validation.rows`, keeping status, file, `max_rel_L2`, interpolation and
+  warning fields.
+- Unknown fit-result `model_type` values now produce `status: "unsupported"`
+  instead of `unverified`, because this is a contract capability gap rather
+  than a failed roundtrip.
+- `write_fit_result` validates that every required array is present, numeric
+  and finite, matching `load_fit_result`.
+
+### Changed
+
+- `validate_export_formats` moved from `cae_runner` to `cae_runtime`; the MCP
+  server no longer imports a private helper.
+- ONNX and PyTorch manifests declare `batching: "none"` because the exported
+  graphs have no batch axis.
+- Smoke checks can report `SKIP` with a separate count. PyTorch cases skip when
+  torch is absent instead of counting as silent passes.
+- The LPV fixture now uses a five-point scheduling grid with a nonlinear
+  kernel, so interpolation fidelity is actually exercised.
+
+### Verified
+
+- `python -m compileall`, `pyflakes`, `ruff` and `mypy` pass across the package.
+- Full synthetic regression suite with torch and ONNX runtime installed:
+  **89/89 PASS**. In CI (no torch) the PyTorch cases print `SKIP` and are
+  counted separately.
+- LPV `schedule_sweep` divergence is `1.105e-3 > 1e-3` on the new fixture, and
+  the export is correctly reported as `unverified`.
+
 ## v0.15.0 - 2026-12-17（Validated ONNX and PyTorch exports）
 
 ### Added

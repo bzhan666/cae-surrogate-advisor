@@ -34,6 +34,7 @@ from .cae_runtime import (
     LIBRARY_SPECS,
     route_feasibility,
     scripts_dir,
+    validate_export_formats,
 )
 from .cae_runtime import combine_output as _combine_output
 from .cae_runtime import compact as _compact
@@ -617,10 +618,8 @@ def export_surrogate(
         return cae_runtime.cae_runtime_validation_error(
             "timeout must be at least 1 second"
         )
-    from .cae_runner import _validate_export_formats
-
     try:
-        normalized_formats = _validate_export_formats(export_formats)
+        normalized_formats = validate_export_formats(export_formats)
     except ValueError as exc:
         return cae_runtime.cae_runtime_validation_error(str(exc))
     output_path = Path(output).expanduser().resolve()
@@ -655,6 +654,7 @@ def export_surrogate(
     }
     if response_format == "report":
         return payload
+    payload["exports"] = cae_runtime.compact_exports(payload.get("exports") or {})
     if returncode == 0:
         payload.pop("report_tail", None)
     else:

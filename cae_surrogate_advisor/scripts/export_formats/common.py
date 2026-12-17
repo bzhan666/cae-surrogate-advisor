@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+INTERPOLATION_THRESHOLD = 1.0e-3
+
 
 def array_tensor(name: str, value: np.ndarray, dtype: str) -> dict:
     """Return initializer metadata without importing an export backend."""
@@ -103,7 +105,49 @@ def probe_requests(model: dict, npz: np.lib.npyio.NpzFile) -> list[dict]:
         else:
             request["time"] = list(range(n_steps))
         requests.append(request)
+    if model_type == "causal_lpv_convolution":
+        sweep = _schedule_sweep_request(model, npz, names, ranges)
+        if sweep:
+            requests.append(sweep)
     return requests
+
+
+def _schedule_sweep_request(
+    model: dict, npz: np.lib.npyio.NpzFile,
+    names: list[str], ranges: dict[str, list[float]],
+) -> dict:
+    """Sweep the scheduling parameter so interpolation error is observable.
+
+    Constant-schedule probes make linear and PCHIP interpolation identical, so
+    they cannot tell whether the exported linear graph is a faithful stand-in
+    for the PCHIP reference.  A full sweep over the exported parameter range
+    can.
+    """
+    package_time = np.asarray(npz["time"], dtype=float)
+    dt = float(package_time[1] - package_time[0]) if package_time.size > 1 else 1.0
+    parameters = np.asarray(npz["parameters"], dtype=float).reshape(-1)
+    if parameters.size < 2:
+        return {}
+    horizon = int((model.get("domain_guard") or {}).get("kernel_steps") or 0)
+    if horizon <= 0:
+        kernel_keys = list(model.get("kernel_keys") or [])
+        if kernel_keys:
+            horizon = int(np.asarray(npz[kernel_keys[0]]).shape[0])
+    steps = max(2 * int(parameters.size), 9)
+    if horizon > 0:
+        steps = min(steps, horizon)
+    if steps < 2:
+        return {}
+    schedule = np.linspace(float(parameters.min()), float(parameters.max()), steps)
+    time = (np.arange(steps) * dt).tolist()
+    mid = [(low + high) * 0.5 for low, high in ranges.values()]
+    return {
+        "request_kind": "schedule_sweep",
+        "inputs": {name: [mid[index]] * steps for index, name in enumerate(names)},
+        "time": time,
+        "schedule_time": time,
+        "schedule_value": schedule.tolist(),
+    }
 
 
 def reference_array(response: dict, names: list[str]) -> np.ndarray:
@@ -115,3 +159,33 @@ def reference_array(response: dict, names: list[str]) -> np.ndarray:
             for name in names
         ], axis=1).reshape(-1)
     return np.column_stack([np.asarray(outputs[name], dtype=float) for name in names])
+
+
+def interpolation_gate(
+    parameters: np.ndarray | None, rows: list[dict],
+) -> tuple[str | None, str | None]:
+    """Decide whether a linear export is a faithful stand-in for PCHIP.
+
+    Returns ``(unverified_reason, warning)``.  A coarse parameter grid cannot
+    demonstrate interpolation fidelity at all, so it is reported as a warning
+    rather than silently accepted.
+    """
+    if parameters is None or np.asarray(parameters).size == 0:
+        return None, None
+    parameters = np.asarray(parameters, dtype=float).reshape(-1)
+    divergence = [
+        float(row["pchip_divergence"]["rel_L2"])
+        for row in rows
+        if isinstance(row.get("pchip_divergence"), dict)
+    ]
+    if parameters.size < 5:
+        return None, "parameter_grid_too_coarse_to_validate_interpolation"
+    worst = max(divergence, default=0.0)
+    if worst > INTERPOLATION_THRESHOLD:
+        return (
+            "linear interpolation deviates from the pchip reference by rel_L2 "
+            f"{worst:.3e} > {INTERPOLATION_THRESHOLD:.0e}; refine the scheduling "
+            "grid or serve predictions from inference/predict.py",
+            None,
+        )
+    return None, None

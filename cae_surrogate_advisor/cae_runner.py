@@ -6,10 +6,16 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from . import cae_runtime
-from .cae_runtime import combine_output, compact, scripts_dir
+from .cae_runtime import (
+    combine_output,
+    compact,
+    compact_exports,
+    scripts_dir,
+    validate_export_formats,
+)
 from .scripts.result_contract import read_result
 
 
@@ -24,20 +30,6 @@ def _validate_amplitudes(value: str) -> str:
     if not all(item == item and abs(item) != float("inf") for item in parsed):
         raise ValueError("each amplitude must be a finite number")
     return ",".join(format(item, ".17g") for item in parsed)
-
-
-def _validate_export_formats(value: str) -> str:
-    items = [item.strip().lower() for item in value.split(",") if item.strip()]
-    if not items:
-        raise ValueError("export_formats must name at least one format")
-    supported = {"onnx", "torch", "fmu"}
-    unknown = sorted(set(items) - supported)
-    if unknown:
-        raise ValueError(
-            f"unsupported export format(s): {', '.join(unknown)}; "
-            f"supported: {', '.join(sorted(supported))}"
-        )
-    return ",".join(dict.fromkeys(items))
 
 
 def compute_ansys_rom(
@@ -100,7 +92,7 @@ def compute_ansys_rom(
     except ValueError as exc:
         return cae_runtime.cae_runtime_validation_error(str(exc))
     try:
-        normalized_formats = _validate_export_formats(export_formats)
+        normalized_formats = validate_export_formats(export_formats)
     except ValueError as exc:
         return cae_runtime.cae_runtime_validation_error(str(exc))
 
@@ -174,7 +166,7 @@ def compute_ansys_rom(
     portable_candidate = (
         Path(export_root) / "model" / "selected_model.npz" if export_root else None
     )
-    result = {
+    result: dict[str, Any] = {
         "package_type": package_type,
         "returncode": returncode,
         "output_path": str(output_path) if output_path.exists() else None,
@@ -204,6 +196,7 @@ def compute_ansys_rom(
         result["output_path"] = None
         result["execution_path"] = None
     if response_format == "compact":
+        result["exports"] = compact_exports(result["exports"])
         if returncode == 0:
             result.pop("report_tail", None)
         else:
