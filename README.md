@@ -28,10 +28,32 @@ primary recommendation for geometry-varying / high-rank / strongly nonlinear
 datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
 explicitly unverified fallback when that skill is unavailable.
 
-## MCP tools (6)
+## MCP tools (7)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
-`compute_ansys_rom`
+`compute_ansys_rom`, `export_surrogate`
+
+## Portable exports
+
+Every validated fit becomes a self-contained package whose
+`model/selected_model.{json,npz}` and `inference/predict.py` stay the source of
+truth. `--export-formats onnx,torch` adds derived artifacts under `export/`:
+
+| Format | Status | Validation |
+|---|---|---|
+| `onnx` | static, NARX, LTI, LPV | `onnxruntime` roundtrip, float64 `rel_L2 <= 1e-8` (float32 `<= 1e-4`) |
+| `torch` | static, NARX, LTI, LPV | `torch` roundtrip, float64 `rel_L2 <= 1e-8` |
+| `fmu` | not exported | reported as `unsupported` with the reason |
+
+Each entry in `metadata/manifest.json` records a SHA-256, the validation rows
+and `applicability_guard: "not_embedded"`. Derived graphs never enforce the
+training domain; keep using `inference/predict.py` when OOD clamping matters.
+Optional backends stay out of the core dependencies:
+
+```bash
+pip install ".[export,validate]"   # onnx + onnxruntime
+pip install ".[export,validate,torch]"
+```
 
 ## Architecture
 
@@ -46,6 +68,7 @@ The server layer is intentionally small and layered:
 | `cae_surrogate_advisor/cae_runner.py` | Dynamic/LTI/LPV execution contract |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
+| `scripts/export_formats/` | ONNX and PyTorch exporters derived from the fit-result contract |
 
 Scripts remain independent CLI tools and communicate with the MCP layer through
 strict JSON result files. Package modules use relative imports and resolve their

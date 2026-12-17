@@ -594,9 +594,77 @@ def plan_training(
     })
 
 
+# --------------------------------------------------------------------------
+def export_surrogate(
+    result: str,
+    output: str,
+    kind: Literal["auto", "static", "response_surface", "dynamic", "lti", "lpv"] = "auto",
+    model_file: str = "",
+    package_root: str = "",
+    export_formats: str = "onnx",
+    response_format: Literal["compact", "report"] = "compact",
+    timeout: int = 1800,
+) -> dict:
+    """Export a finished fit result as a portable package with derived formats."""
+    result_path = Path(result).expanduser()
+    if not result_path.exists():
+        return cae_runtime.cae_runtime_validation_error(f"result not found: {result_path}")
+    if not str(output).strip():
+        return cae_runtime.cae_runtime_validation_error(
+            "output must name an explicit package directory"
+        )
+    if timeout < 1:
+        return cae_runtime.cae_runtime_validation_error(
+            "timeout must be at least 1 second"
+        )
+    from .cae_runner import _validate_export_formats
+
+    try:
+        normalized_formats = _validate_export_formats(export_formats)
+    except ValueError as exc:
+        return cae_runtime.cae_runtime_validation_error(str(exc))
+    output_path = Path(output).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="cae_export_") as temp_dir:
+        result_json = Path(temp_dir) / "result.json"
+        args = [
+            sys.executable, str(SCRIPTS / "export_surrogate_package.py"),
+            "--result", str(result_path), "--output-dir", str(output_path),
+            "--kind", kind, "--export-formats", normalized_formats,
+            "--json-out", str(result_json),
+        ]
+        if model_file:
+            args.extend(["--model-file", str(Path(model_file).expanduser())])
+        if package_root:
+            args.extend(["--package-root", str(Path(package_root).expanduser())])
+        returncode, stdout, stderr = cae_runtime.cae_runtime_run(args, timeout=timeout)
+        try:
+            structured = read_result(result_json)
+        except Exception:
+            structured = {}
+    diagnostic = _combine_output(stdout, stderr)
+    payload = {
+        "kind": structured.get("kind", kind),
+        "returncode": returncode,
+        "output_dir": str(output_path),
+        "exports": structured.get("exports") or {},
+        "formats": structured.get("format"),
+        "model_type": structured.get("model_type"),
+        "steps": structured.get("steps"),
+        "report_tail": diagnostic[-4000:] if response_format == "report" else None,
+    }
+    if response_format == "report":
+        return payload
+    if returncode == 0:
+        payload.pop("report_tail", None)
+    else:
+        payload["error_tail"] = payload.pop("report_tail", "")
+    return _compact(payload)
+
+
 TOOLS = [
     env_probe, g0_audit, g1_linearity, convert_format,
-    plan_training, compute_ansys_rom,
+    plan_training, compute_ansys_rom, export_surrogate,
 ]
 
 if mcp is not None:

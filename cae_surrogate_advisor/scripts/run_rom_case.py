@@ -5,6 +5,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -192,6 +193,8 @@ def main() -> None:
     ap.add_argument("--zero-tolerance", type=float, default=0.002)
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--export-dir", type=Path)
+    ap.add_argument("--export-formats", default="onnx",
+                    help="Comma-separated derived formats written into the package")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
 
@@ -245,13 +248,15 @@ def main() -> None:
     comparison = compare_dynamic(result, validation) if package_type == "dynamic" and validation else []
     export = None
     if args.export_dir:
-        export_json = Path(args.export_dir) / "export_result.json"
         export_args = ["--result", str(output_path), "--output-dir", str(args.export_dir),
                        "--kind", package_type, "--package-root", str(package_root)]
-        export_args.extend(["--json-out", str(export_json)])
-        export_execution = run_script(
-            "export_surrogate_package.py", export_args, args.timeout, export_json
-        )
+        export_args.extend(["--export-formats", args.export_formats])
+        with tempfile.TemporaryDirectory(prefix="cae_export_result_") as temp_dir:
+            export_json = Path(temp_dir) / "export_result.json"
+            export_args.extend(["--json-out", str(export_json)])
+            export_execution = run_script(
+                "export_surrogate_package.py", export_args, args.timeout, export_json
+            )
         export = {
             "returncode": export_execution["returncode"],
             "compact": export_execution["compact"],

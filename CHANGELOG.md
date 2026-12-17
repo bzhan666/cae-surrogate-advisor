@@ -1,5 +1,62 @@
 # Changelog
 
+## v0.15.0 - 2026-12-17（Validated ONNX and PyTorch exports）
+
+### Added
+
+- Array-only fit-result contract (`export_formats/contract.py`) so external
+  Route B/C/D/E fits can be exported without importing EZyRB, PyDMD, SMT or
+  PhysicsNeMo.
+- ONNX exporters for `affine_field_basis`, `polynomial_narx`,
+  `continuous_lti_state_space` and `causal_lpv_convolution`. Dynamic types use
+  `Scan`; float32 and float64 roundtrips are checked against `predict.py`.
+- PyTorch exporter that writes `model.pt`, `config.json` and a self-contained
+  `predict.py` copy per package, validated at `rel_L2 <= 1e-8`.
+- `run_rom_case.py --export-formats`, the `export_surrogate` MCP tool and an
+  `exports` block in `metadata/manifest.json` with SHA-256, validation rows and
+  `applicability_guard: "not_embedded"`.
+- Optional extras: `.[export,validate]` for ONNX and `.[export,validate,torch]`
+  for PyTorch. Neither backend is a core dependency.
+
+### Fixed
+
+- Static ONNX export used the wrong default for `field_sizes` and ignored the
+  legacy `field_name` output naming, which broke reshape and output naming.
+- The exported PyTorch LPV predictor ignored request `schedule_time` and
+  `schedule_value` and always replayed the training schedule.
+- The exported PyTorch NARX predictor ignored request `initial_outputs` and
+  `initial_history` and had no divergence guard.
+- Shared probe-request and reference-comparison helpers moved from
+  `onnx_export.py` into `export_formats/common.py` so both exporters use one
+  definition.
+- `compute_ansys_rom(export=False)` resolved the empty export directory to the
+  current working directory, so a stray `metadata/manifest.json` in the caller's
+  cwd could be reported as a derived export. Export discovery is now skipped
+  entirely when no export directory exists.
+- `run_rom_case.py --export-dir` left an `export_result.json` sidecar inside the
+  delivered package. The structured result now lives in a temporary directory,
+  so a package contains only `model/`, `inference/`, `metadata/`, `validation/`,
+  `reports/` and `export/`.
+- The wheel omitted `scripts/export_formats/`, so `pip install .` produced a
+  package whose `export_surrogate` tool could not import any exporter. The
+  subpackage is now declared in `[tool.setuptools] packages` and verified by
+  building the wheel and running an export from the installed copy.
+
+### Changed
+
+- CI installs `.[export,validate]`, so ONNX is actually validated instead of
+  being accepted as `skipped`.
+- FMU stays `unsupported` with an explicit reason: no OpenModelica or C
+  compiler exists in the reference environment.
+
+### Verified
+
+- `python -m compileall`, `pyflakes`, `ruff` and `mypy` pass across the package.
+- Full synthetic regression suite: **84/84 PASS**, including float32/float64
+  static ONNX, dynamic/LTI/LPV ONNX, all four PyTorch roundtrips, the
+  `export_surrogate` onnx+torch MCP path, the no-export guard and the clean
+  package layout.
+
 ## v0.14.3 - 2026-12-17（Registration and script import consistency）
 
 ### Changed

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -36,3 +37,81 @@ def metrics(reference: np.ndarray, candidate: np.ndarray) -> dict:
         "rel_L2": float(np.linalg.norm(delta.ravel(), ord=2) / denominator)
         if denominator else float(np.linalg.norm(delta.ravel(), ord=2)),
     }
+
+
+def output_names(model: dict) -> list[str]:
+    """Match predict.py output naming, including the legacy single-field fallback."""
+    return list(
+        model.get("output_names")
+        or model.get("field_names")
+        or [model.get("field_name", "field")]
+    )
+
+
+def input_ranges(model: dict, names: list[str]) -> dict:
+    ranges = model.get("input_ranges") or {}
+    return {
+        name: [float(x) for x in ranges.get(name, [0.0, 1.0])] for name in names
+    }
+
+
+def probe_requests(model: dict, npz: np.lib.npyio.NpzFile) -> list[dict]:
+    """Build in-domain, boundary and out-of-domain requests for export checks."""
+    model_type = model["model_type"]
+    names = list(model["input_names"])
+    ranges = input_ranges(model, names)
+    if model_type == "affine_field_basis":
+        requests = []
+        for label, values in (
+            ("training_domain", [(low + high) * 0.5 for low, high in ranges.values()]),
+            ("boundary", [low for low, _ in ranges.values()]),
+            ("outside_domain", [high + max(abs(high), 1.0) * 0.1 for _, high in ranges.values()]),
+        ):
+            requests.append({"request_kind": label, "inputs": dict(zip(names, [[v] for v in values]))})
+        return requests
+    n_steps = 5
+    schedules = {
+        "training_domain": [(low + high) * 0.5 for low, high in ranges.values()],
+        "boundary": [low for low, _ in ranges.values()],
+        "outside_domain": [
+            high + max(abs(high), 1.0) * 0.1 for _, high in ranges.values()
+        ],
+    }
+    requests = []
+    for label, values in schedules.items():
+        request: dict[str, Any] = {
+            "request_kind": label,
+            "inputs": {name: [values[index]] * n_steps for index, name in enumerate(names)},
+        }
+        if model_type == "causal_lpv_convolution":
+            package_time = np.asarray(npz["time"], dtype=float)
+            dt = float(package_time[1] - package_time[0]) if package_time.size > 1 else 1.0
+            parameters = np.asarray(npz["parameters"], dtype=float)
+            schedule_value = values[0]
+            if label == "training_domain":
+                schedule_value = float(parameters.mean()) if parameters.size else 0.0
+            elif label == "boundary":
+                schedule_value = float(parameters.min()) if parameters.size else 0.0
+            elif parameters.size:
+                schedule_value = float(parameters.max() + max(abs(parameters.max()), 1.0) * 0.1)
+            request["time"] = (np.arange(n_steps) * dt).tolist()
+            request["schedule_time"] = request["time"]
+            request["schedule_value"] = [schedule_value] * n_steps
+        elif model_type == "continuous_lti_state_space":
+            dt = float(model.get("sample_period", 1.0))
+            request["time"] = (np.arange(n_steps) * dt).tolist()
+        else:
+            request["time"] = list(range(n_steps))
+        requests.append(request)
+    return requests
+
+
+def reference_array(response: dict, names: list[str]) -> np.ndarray:
+    """Flatten a predict-style response into the [step, output] comparison grid."""
+    outputs = response["outputs"]
+    if response["model_type"] == "affine_field_basis":
+        return np.concatenate([
+            np.asarray(outputs[name], dtype=float).reshape(1, -1)
+            for name in names
+        ], axis=1).reshape(-1)
+    return np.column_stack([np.asarray(outputs[name], dtype=float) for name in names])

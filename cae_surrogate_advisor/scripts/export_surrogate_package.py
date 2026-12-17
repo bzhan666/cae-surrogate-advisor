@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 from datetime import datetime, timezone
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -433,24 +434,46 @@ def export_package(result: Path, output_dir: Path, kind: str = "auto",
     requested = [
         item.strip().lower() for item in export_formats.split(",") if item.strip()
     ]
-    if "onnx" in requested:
+    model_json = package_dir / "model" / "selected_model.json"
+    model_npz = package_dir / "model" / "selected_model.npz"
+    exporters = {
+        "onnx": ("onnx_export", "export"),
+        "torch": ("torch_export", "export"),
+    }
+    for format_name in requested:
+        if format_name not in exporters:
+            continue
+        module_name, function_name = exporters[format_name]
         try:
-            from .export_formats.onnx_export import export as export_onnx
-        except ImportError:
-            from export_formats.onnx_export import export as export_onnx  # type: ignore[no-redef]
-        exports["onnx"] = export_onnx(
-            package_dir / "model" / "selected_model.json",
-            package_dir / "model" / "selected_model.npz",
-            package_dir / "export" / "onnx",
-        )
-    unsupported = [item for item in requested if item not in {"onnx"}]
+            if __package__:
+                module = import_module(f".export_formats.{module_name}", __package__)
+            else:
+                module = import_module(f"export_formats.{module_name}")
+            exports[format_name] = getattr(module, function_name)(
+                model_json, model_npz, package_dir / "export" / format_name
+            )
+        except Exception as exc:
+            exports[format_name] = {
+                "status": "unverified",
+                "reason": f"{format_name} export failed: {exc}",
+                "applicability_guard": "not_embedded",
+            }
+    unsupported = [item for item in requested if item not in exporters]
     if unsupported:
         exports["pending_formats"] = {
             "status": "unsupported",
-            "reason": f"v0.15 phase 1 does not yet export {', '.join(sorted(unsupported))}",
+            "reason": (
+                "this build does not export "
+                f"{', '.join(sorted(unsupported))}; use the native package or ONNX"
+            ),
         }
     _write_metadata(package_dir, payload, run_payload, resolved_kind, result, detail, exports)
-    return {"kind": resolved_kind, "output_dir": str(package_dir), **detail}
+    return {
+        "kind": resolved_kind,
+        "output_dir": str(package_dir),
+        "exports": exports,
+        **detail,
+    }
 
 
 def main() -> None:
@@ -464,7 +487,10 @@ def main() -> None:
     )
     parser.add_argument("--model-file", type=Path, help="Static basis NPZ when the result JSON has no basis_path")
     parser.add_argument("--package-root", type=Path, help="Source package root; required to embed reusable LPV kernels")
-    parser.add_argument("--export-formats", default="onnx", help="Comma-separated formats; phase 1 supports onnx")
+    parser.add_argument(
+        "--export-formats", default="onnx",
+        help="Comma-separated derived formats: onnx (default) and/or torch",
+    )
     parser.add_argument("--json-out", type=Path, help="Structured result file for MCP callers")
     args = parser.parse_args()
     result = export_package(

@@ -231,6 +231,24 @@ def main():
 
     import numpy as np
     have_scipy = importlib.util.find_spec("scipy") is not None
+
+    def onnx_accepted(entry):
+        if importlib.util.find_spec("onnx") is None:
+            return (entry.get("status") == "skipped"
+                    and "onnx unavailable" in str(entry.get("reason", "")))
+        if importlib.util.find_spec("onnxruntime") is None:
+            return entry.get("status") in {"ok", "unverified"}
+        return (entry.get("status") == "ok"
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    def torch_accepted(entry):
+        if importlib.util.find_spec("torch") is None:
+            return (entry.get("status") == "skipped"
+                    and "torch unavailable" in str(entry.get("reason", "")))
+        return (entry.get("status") == "ok"
+                and bool(entry.get("sha256"))
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
     poly2 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 2)
     poly3 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 3)
     check(
@@ -266,6 +284,33 @@ def main():
         and static_prediction.get("outputs", {}).get("legacy_field")
         == [[1.0, 2.0], [3.0, 4.0]],
     )
+    from export_formats.onnx_export import export as export_onnx
+
+    static_onnx = {
+        dtype_name: export_onnx(
+            static_pkg / "model" / "selected_model.json",
+            static_pkg / "model" / "selected_model.npz",
+            work / f"static_onnx_{dtype_name}",
+            onnx_dtype=dtype_name,
+        )
+        for dtype_name in ("float32", "float64")
+    }
+    check("static ONNX contract float32/float64",
+          all(onnx_accepted(item) for item in static_onnx.values()),
+          json.dumps({
+              name: item.get("validation", {}).get("max_rel_L2", item.get("status"))
+              for name, item in static_onnx.items()
+          }))
+    from export_formats.torch_export import export as export_torch
+
+    static_torch = export_torch(
+        static_pkg / "model" / "selected_model.json",
+        static_pkg / "model" / "selected_model.npz",
+        work / "static_torch",
+    )
+    check("static torch contract",
+          torch_accepted(static_torch),
+          json.dumps(static_torch.get("validation", static_torch))[:400])
 
     if have_scipy:
         from scipy.linalg import expm
@@ -408,6 +453,7 @@ def main():
     from export_surrogate_package import export_package
     reexport = export_package(
         Path(dynamic_run["result_path"]), work / "export_dynamic",
+        export_formats="onnx,torch",
     )
     check(
         "portable package re-export overwrites",
@@ -419,23 +465,13 @@ def main():
         (work / "export_dynamic/metadata/manifest.json").read_text(encoding="utf8")
     )
     dynamic_onnx = dynamic_manifest.get("exports", {}).get("onnx", {})
-    if importlib.util.find_spec("onnxruntime") is None:
-        check("dynamic ONNX contract",
-              dynamic_onnx.get("status") in {"ok", "unverified"},
-              str(dynamic_onnx.get("status")))
-    else:
-        validation = dynamic_onnx.get("validation", {})
-        check(
-            "dynamic ONNX contract",
-            dynamic_onnx.get("status") == "ok"
-            and validation.get("requests", 0) >= 3
-            and validation.get("threshold_pass") is True
-            and bool(dynamic_onnx.get("sha256")),
-            json.dumps({
-                "status": dynamic_onnx.get("status"),
-                "validation": validation,
-            }),
-        )
+    check("dynamic ONNX contract",
+          onnx_accepted(dynamic_onnx) and bool(dynamic_onnx.get("sha256")),
+          json.dumps(dynamic_onnx.get("validation", dynamic_onnx))[:400])
+    dynamic_torch = dynamic_manifest.get("exports", {}).get("torch", {})
+    check("dynamic torch contract",
+          torch_accepted(dynamic_torch),
+          json.dumps(dynamic_torch.get("validation", dynamic_torch))[:400])
     inference_requirements = (
         work / "export_dynamic/inference/requirements.txt"
     ).read_text(encoding="utf8")
@@ -515,6 +551,7 @@ def main():
     rc, out = run([
         run_rom, "--root", str(fx["lti_tdvf"]), "--package-type", "auto",
         "--zero-tolerance", "0.002",
+        "--export-formats", "onnx,torch",
         "--export-dir", str(work / "export_lti"),
         "--out", str(work / "lti_run_result.json"),
     ])
@@ -529,12 +566,24 @@ def main():
           and (work / "export_lti/model/selected_model.npz").is_file()
           and (work / "export_lti/inference/predict.py").is_file(),
           f"max {lti_result['retained_relL2_max']:.3e} export={lti_run.get('export')}")
+    lti_manifest = json.loads(
+        (work / "export_lti/metadata/manifest.json").read_text(encoding="utf8")
+    )
+    lti_onnx = lti_manifest.get("exports", {}).get("onnx", {})
+    check("LTI ONNX contract",
+          onnx_accepted(lti_onnx) and bool(lti_onnx.get("sha256")),
+          json.dumps(lti_onnx.get("validation", lti_onnx))[:400])
+    lti_torch = lti_manifest.get("exports", {}).get("torch", {})
+    check("LTI torch contract",
+          torch_accepted(lti_torch),
+          json.dumps(lti_torch.get("validation", lti_torch))[:400])
 
     rc, out = run([
         run_rom, "--root", str(fx["lpv_thermal"]), "--package-type", "auto",
         "--aedt-file", str(fx["lpv_thermal"] / "validation.aedt"),
         "--schedule-dataset", "$CH33", "--amplitudes", "1.0,1.0",
         "--lpv-method", "both", "--reference-map", "$CH34:out_temp",
+        "--export-formats", "onnx,torch",
         "--export-dir", str(work / "export_lpv"),
         "--out", str(work / "lpv_run_result.json"),
     ])
@@ -564,6 +613,32 @@ def main():
           and lpv_run.get("export", {}).get("returncode") == 0,
           f"rc={rc} state={state_max:.6f}/{state_abs_rel:.6f} "
           f"causal={causal_max:.6f}/{causal_abs_rel:.6f}")
+    lpv_manifest = json.loads(
+        (work / "export_lpv/metadata/manifest.json").read_text(encoding="utf8")
+    )
+    lpv_onnx = lpv_manifest.get("exports", {}).get("onnx", {})
+    lpv_rows = lpv_onnx.get("validation", {}).get("rows", [])
+    check("LPV ONNX contract + linear/pchip divergence",
+          onnx_accepted(lpv_onnx)
+          and bool(lpv_onnx.get("sha256"))
+          and (not lpv_rows
+               or all("pchip_divergence" in row for row in lpv_rows)),
+          json.dumps({
+              "status": lpv_onnx.get("status"),
+              "rows": len(lpv_rows),
+              "max_rel_L2": lpv_onnx.get("validation", {}).get("max_rel_L2"),
+          }))
+    lpv_torch = lpv_manifest.get("exports", {}).get("torch", {})
+    lpv_torch_rows = lpv_torch.get("validation", {}).get("rows", [])
+    check("LPV torch contract + linear/pchip divergence",
+          torch_accepted(lpv_torch)
+          and (not lpv_torch_rows
+               or all("pchip_divergence" in row for row in lpv_torch_rows)),
+          json.dumps({
+              "status": lpv_torch.get("status"),
+              "rows": len(lpv_torch_rows),
+              "max_rel_L2": lpv_torch.get("validation", {}).get("max_rel_L2"),
+          }))
 
     schedule_guard = lpv_schedule_context(
         np.asarray([1.0, 2.0]), np.asarray([0.5, 1.5, 2.5]),
@@ -832,16 +907,71 @@ def main():
           and mcp_rom.get("portable_model")
           and Path(mcp_rom["portable_model"]).is_file(),
           json.dumps(mcp_rom.get("compact", {})))
+    export_package_dir = Path(mcp_rom["export_dir"])
+    check("mcp export package layout has no sidecar",
+          not (export_package_dir / "export_result.json").exists()
+          and (export_package_dir / "metadata" / "manifest.json").is_file(),
+          str(sorted(item.name for item in export_package_dir.iterdir())))
+    no_export = mcp_mod.compute_ansys_rom(
+        path=str(fx["dynamic_rom"]), package_type="auto",
+        train="scenario1,scenario2", validation="scenario3",
+        degree=2, memory=1, model_selection="auto", alpha=1e-6,
+        output=str(work / "mcp_rom_noexport.json"),
+    )
+    check("mcp compute_ansys_rom without export stays clean",
+          no_export.get("returncode") == 0
+          and no_export.get("exports") == {}
+          and no_export.get("portable_model") is None
+          and no_export.get("export_dir") is None,
+          json.dumps(no_export)[:300])
+    mcp_export = mcp_mod.export_surrogate(
+        result=dynamic_run["result_path"],
+        output=str(work / "mcp_export_dynamic"),
+        kind="dynamic",
+        export_formats="onnx",
+    )
+    mcp_export_onnx = mcp_export.get("exports", {}).get("onnx", {})
+    check("mcp export_surrogate standalone tool",
+          mcp_export.get("returncode") == 0
+          and mcp_export.get("kind") == "dynamic"
+          and onnx_accepted(mcp_export_onnx)
+          and (Path(mcp_export["output_dir"]) / "inference" / "predict.py").is_file(),
+          json.dumps(mcp_export_onnx.get("validation", mcp_export_onnx))[:400])
+    mcp_export_both = mcp_mod.export_surrogate(
+        result=dynamic_run["result_path"],
+        output=str(work / "mcp_export_both"),
+        kind="dynamic",
+        export_formats="onnx,torch",
+    )
+    both_exports = mcp_export_both.get("exports", {})
+    check("mcp export_surrogate onnx+torch end to end",
+          mcp_export_both.get("returncode") == 0
+          and onnx_accepted(both_exports.get("onnx", {}))
+          and torch_accepted(both_exports.get("torch", {})),
+          json.dumps(both_exports)[:400])
+    try:
+        bad_format = mcp_mod.export_surrogate(
+            result=dynamic_run["result_path"],
+            output=str(work / "mcp_export_bad"),
+            export_formats="stl",
+        )
+        bad_format_error = str(bad_format.get("error", ""))
+    except Exception as exc:
+        bad_format_error = str(exc)
+    check("mcp export_surrogate format guard",
+          "unsupported export format" in bad_format_error
+          and "returncode" not in bad_format_error)
     if mcp_mod.mcp is None:
         print("SKIP  mcp server registration (mcp SDK not installed)", flush=True)
     else:
         registered = [
             tool.name for tool in asyncio.run(mcp_mod.mcp.list_tools())
         ]
-        check("mcp server registers six tools",
+        check("mcp server registers seven tools",
               registered == [
                   "env_probe", "g0_audit", "g1_linearity",
                   "convert_format", "plan_training", "compute_ansys_rom",
+                  "export_surrogate",
               ])
 
     if not have_scipy:

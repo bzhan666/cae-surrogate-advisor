@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.14.3
+  version: 0.15.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -84,6 +84,9 @@ access only when `check_discover=True`.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
 - Portable deliverable: `export_surrogate_package.py` (model, inference,
   metadata, validation and reports). LTI additionally retains a Modelica block.
+  `--export-formats onnx,torch` adds validated derived graphs under `export/`.
+- Standalone derived export: the `export_surrogate` MCP tool accepts any
+  array-only fit-result contract without going through `compute_ansys_rom`.
 
 ## Route selection and model discovery
 

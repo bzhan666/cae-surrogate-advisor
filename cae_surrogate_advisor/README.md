@@ -49,7 +49,16 @@ those files and does not scrape verdict text or parse JSON from stdout.
 - `cae_surrogate_advisor/scripts/export_surrogate_package.py` converts validated results to a portable
   `model/`, `inference/`, `metadata/`, `validation/`, and `reports/` package.
   LTI also exports a state-space Modelica block; LPV prefers stable causal
-  convolution for portable inference.
+  convolution for portable inference. `--export-formats onnx,torch` adds derived
+  graphs under `export/`; each one is validated against `inference/predict.py`
+  before it may report `status: "ok"`.
+
+Optional export backends:
+
+```bash
+pip install ".[export,validate]"   # onnx + onnxruntime
+pip install ".[export,validate,torch]"
+```
 
 Optional format readers:
 

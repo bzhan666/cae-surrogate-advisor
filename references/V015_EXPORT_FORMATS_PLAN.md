@@ -55,6 +55,24 @@ It only accepts finished, array-based fit results and derives standard exports.
 - Missing validation tools produce `unverified`; missing optional compilers
   produce `skipped`; unsupported model types produce `unsupported` with reason.
 
+## Delivered in v0.15.0
+
+All four phase-1 blockers are closed and the release ships:
+
+- `export_formats/contract.py`: the array-only fit-result loader and writer.
+- `export_formats/onnx_export.py`: static, NARX, LTI and LPV graphs, validated
+  in float32 and float64 with `Scan` for every dynamic type.
+- `export_formats/torch_export.py` plus `torch_model.py`: a self-contained
+  `predict.py` copy, `model.pt` and `config.json` per package.
+- `run_rom_case.py --export-formats`, the `export_surrogate` MCP tool and a
+  manifest `exports` block with SHA-256 and per-request validation rows.
+
+PyTorch replaces FMU in this release. No OpenModelica installation or C
+compiler is available in the reference environment, so FMU stays reported as
+`unsupported` with an explicit reason instead of an unverified artifact.
+Both derived formats assume zero initial state for NARX and require the request
+time step to match the exported `sample_period` for LTI and LPV.
+
 ## Preserved phase-1 WIP
 
 The first incomplete implementation is preserved locally on:

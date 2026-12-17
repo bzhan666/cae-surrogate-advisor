@@ -1,6 +1,6 @@
 [project]
 name = "cae-surrogate-advisor"
-version = "0.14.3"
+version = "0.15.0"
 description = "Open-source CAE/ROM surrogate routing, validation and portable model packaging"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,9 @@ export = [
 validate = [
   "onnxruntime>=1.17,<2.0",
 ]
+torch = [
+  "torch>=2.0,<3.0",
+]
 
 [project.scripts]
 cae-advisor-mcp = "cae_surrogate_advisor.cae_server:main"
@@ -35,7 +38,11 @@ requires = ["setuptools>=68,<81"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["cae_surrogate_advisor", "cae_surrogate_advisor.scripts"]
+packages = [
+  "cae_surrogate_advisor",
+  "cae_surrogate_advisor.scripts",
+  "cae_surrogate_advisor.scripts.export_formats",
+]
 
 [tool.setuptools.package-data]
 "cae_surrogate_advisor.scripts" = ["examples/*.json"]

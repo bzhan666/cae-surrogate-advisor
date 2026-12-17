@@ -26,6 +26,20 @@ def _validate_amplitudes(value: str) -> str:
     return ",".join(format(item, ".17g") for item in parsed)
 
 
+def _validate_export_formats(value: str) -> str:
+    items = [item.strip().lower() for item in value.split(",") if item.strip()]
+    if not items:
+        raise ValueError("export_formats must name at least one format")
+    supported = {"onnx", "torch", "fmu"}
+    unknown = sorted(set(items) - supported)
+    if unknown:
+        raise ValueError(
+            f"unsupported export format(s): {', '.join(unknown)}; "
+            f"supported: {', '.join(sorted(supported))}"
+        )
+    return ",".join(dict.fromkeys(items))
+
+
 def compute_ansys_rom(
     path: str,
     package_type: Literal["auto", "dynamic", "lti", "lpv"] = "auto",
@@ -42,6 +56,7 @@ def compute_ansys_rom(
     lpv_method: Literal["state_space", "causal", "both"] = "both",
     reference_map: str = "",
     export: bool = False,
+    export_formats: str = "onnx",
     output: str = "",
     response_format: Literal["compact", "report"] = "compact",
     timeout: int = 1800,
@@ -84,6 +99,10 @@ def compute_ansys_rom(
         normalized_amplitudes = _validate_amplitudes(amplitudes)
     except ValueError as exc:
         return cae_runtime.cae_runtime_validation_error(str(exc))
+    try:
+        normalized_formats = _validate_export_formats(export_formats)
+    except ValueError as exc:
+        return cae_runtime.cae_runtime_validation_error(str(exc))
 
     ephemeral_run = not output
     if not output:
@@ -119,6 +138,7 @@ def compute_ansys_rom(
     if export:
         export_dir = str(output_path.parent / f"surrogate_package_{package_type}")
         args.extend(["--export-dir", export_dir])
+        args.extend(["--export-formats", normalized_formats])
 
     runner = scripts_dir() / "run_rom_case.py"
     returncode, stdout, stderr = cae_runtime.cae_runtime_run(
@@ -140,10 +160,19 @@ def compute_ansys_rom(
         row for row in comparison if row.get("status") != "compared"
     ]
     export_payload = run_payload.get("export") or {}
+    export_root = export_payload.get("path") or export_dir or None
+    exports_summary: dict = {}
+    if export_root:
+        manifest_path = Path(export_root) / "metadata" / "manifest.json"
+    else:
+        manifest_path = None
+    if manifest_path is not None and manifest_path.is_file():
+        try:
+            exports_summary = read_result(manifest_path).get("exports") or {}
+        except Exception:
+            exports_summary = {}
     portable_candidate = (
-        Path(export_payload.get("path") or export_dir)
-        / "model"
-        / "selected_model.npz"
+        Path(export_root) / "model" / "selected_model.npz" if export_root else None
     )
     result = {
         "package_type": package_type,
@@ -153,7 +182,9 @@ def compute_ansys_rom(
         "compact": compact_result,
         "export_dir": export_dir or None,
         "portable_model": (
-            str(portable_candidate) if portable_candidate.is_file() else None
+            str(portable_candidate)
+            if portable_candidate is not None and portable_candidate.is_file()
+            else None
         ),
         "official_comparison_count": len(comparison_rows),
         "official_comparison_missing": len(comparison_missing),
@@ -165,6 +196,7 @@ def compute_ansys_rom(
             else "no_vendor_baseline"
         ),
         "exported": bool(export_payload.get("returncode") == 0),
+        "exports": exports_summary,
         "report_tail": None if returncode == 0 else diagnostic[-3000:],
     }
     if ephemeral_run and returncode == 0 and run_payload_path.exists():

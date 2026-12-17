@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from itertools import combinations_with_replacement
 from pathlib import Path
 
@@ -286,15 +287,28 @@ def _ordered_kernel_keys(input_name: str, parameters: np.ndarray, all_keys: list
     return ordered
 
 
-def _pchip_parameter(parameters: np.ndarray, matrix: np.ndarray, query: np.ndarray) -> np.ndarray:
-    from scipy.interpolate import PchipInterpolator
-
+def _pchip_parameter(
+    parameters: np.ndarray, matrix: np.ndarray, query: np.ndarray,
+    interpolation: str = "pchip",
+) -> np.ndarray:
     if parameters.size == 1:
         return np.repeat(matrix[:1, :], len(query), axis=0)
+    if interpolation == "linear":
+        return np.column_stack([
+            np.interp(query, parameters, matrix[:, column])
+            for column in range(matrix.shape[1])
+        ])
+    if interpolation != "pchip":
+        raise ValueError("interpolation must be 'pchip' or 'linear'")
+    from scipy.interpolate import PchipInterpolator
+
     return PchipInterpolator(parameters, matrix, axis=0, extrapolate=False)(query)
 
 
-def _predict_lpv(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple[np.ndarray, dict]:
+def _predict_lpv(
+    model: dict, npz: np.lib.npyio.NpzFile, request: dict,
+    interpolation: str = "pchip",
+) -> tuple[np.ndarray, dict]:
     if not model.get("kernel_keys"):
         raise ValueError("this package has rollout evidence only; export again with source data to include kernels")
     input_names = model["input_names"]
@@ -436,7 +450,7 @@ def _predict_lpv(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
                 matrix = stacks[input_name][:, lag, :]
             else:
                 matrix = resampled[input_name][:, lag, :]
-            response_at_lag = _pchip_parameter(parameters, matrix, p_slice)
+            response_at_lag = _pchip_parameter(parameters, matrix, p_slice, interpolation)
             prediction[lag:] += (
                 dt_request * u[:history_count, input_index]
             )[:, None] * response_at_lag
@@ -451,16 +465,49 @@ def predict(package_dir: str | Path, request: dict) -> dict:
     root = Path(package_dir)
     model = json.loads((root / "model" / "selected_model.json").read_text(encoding="utf-8-sig"))
     npz = np.load(root / "model" / "selected_model.npz", allow_pickle=False)
-    handlers = {
+    handlers: dict[str, Callable[..., tuple[np.ndarray, dict]]] = {
         "affine_field_basis": _predict_static,
         "polynomial_narx": _predict_dynamic,
         "continuous_lti_state_space": _predict_lti,
         "causal_lpv_convolution": _predict_lpv,
     }
-    handler = handlers.get(model.get("model_type"))
+    handler = handlers.get(str(model.get("model_type")))
     if handler is None:
         raise ValueError(f"unsupported portable model type: {model.get('model_type')}")
     values, structured = handler(model, npz, request)
+    return {
+        "model_type": model.get("model_type"),
+        "shape": list(values.shape),
+        "finite": bool(np.isfinite(values).all()),
+        **structured,
+    }
+
+
+def predict_unguarded(
+    model: dict, npz: np.lib.npyio.NpzFile, request: dict,
+    interpolation: str = "pchip",
+) -> dict:
+    """Evaluate exported model math without applicability clamping.
+
+    Derived-format validation (ONNX, FMU, PyTorch) compares against this path.
+    OOD policy stays in ``predict`` and package metadata; it is never part of
+    the exported numerical graph.
+    """
+    handlers: dict[str, Callable[..., tuple[np.ndarray, dict]]] = {
+        "affine_field_basis": _predict_static,
+        "polynomial_narx": _predict_dynamic,
+        "continuous_lti_state_space": _predict_lti,
+        "causal_lpv_convolution": _predict_lpv,
+    }
+    handler = handlers.get(str(model.get("model_type")))
+    if handler is None:
+        raise ValueError(f"unsupported portable model type: {model.get('model_type')}")
+    unguarded = dict(model)
+    unguarded.pop("input_ranges", None)
+    if model.get("model_type") == "causal_lpv_convolution":
+        values, structured = handler(unguarded, npz, request, interpolation)
+    else:
+        values, structured = handler(unguarded, npz, request)
     return {
         "model_type": model.get("model_type"),
         "shape": list(values.shape),
