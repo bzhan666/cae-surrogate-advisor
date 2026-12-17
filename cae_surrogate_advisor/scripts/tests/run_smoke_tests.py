@@ -503,6 +503,124 @@ def main():
           and np.asarray(arx_result.get("b_input_gain", [])).shape == (1, 2),
           f"mean {arx_result.get('test_relL2_mean')}")
 
+    have_ezyrb = importlib.util.find_spec("ezyrb") is not None
+    have_pydmd = importlib.util.find_spec("pydmd") is not None
+    have_smt = importlib.util.find_spec("smt") is not None
+
+    def fit_onnx_ok(result):
+        entry = (result.get("exports") or {}).get("onnx") or {}
+        return (entry.get("status") == "ok"
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    original_installed = cae_runtime.installed
+
+    def fake_installed(package: str) -> bool:
+        return False if package == "EZyRB" else original_installed(package)
+
+    try:
+        cae_runtime.installed = fake_installed
+        try:
+            missing_fit = mcp_mod.fit_surrogate(
+                route="B", data_dir=str(fx["route_b_lowrank"]),
+            )
+            missing_fit_error = str(missing_fit.get("error", ""))
+        except Exception as exc:
+            missing_fit_error = str(exc)
+    finally:
+        cae_runtime.installed = original_installed
+    check("fit_surrogate missing EZyRB is structured",
+          "missing required libraries" in missing_fit_error
+          and "pip install ezyrb" in missing_fit_error
+          and "returncode" not in missing_fit_error,
+          missing_fit_error[:180])
+
+    fit_a = mcp_mod.fit_surrogate(
+        route="A", data_dir=str(fx["route_a_affine"]),
+        output=str(work / "fit_a"),
+    )
+    check("fit_surrogate route A affine + ONNX",
+          fit_a.get("status") == "ok"
+          and fit_a.get("metrics", {}).get("max", 1.0) <= 1e-12
+          and fit_onnx_ok(fit_a),
+          json.dumps(fit_a.get("exports") or {})[:180])
+
+    if have_ezyrb:
+        fit_b = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["route_b_lowrank"]),
+            params="rank=3", output=str(work / "fit_b"),
+        )
+        check("fit_surrogate route B low-rank + ONNX",
+              fit_b.get("status") == "ok"
+              and fit_b.get("metrics", {}).get("max", 1.0) <= 1e-3
+              and fit_b.get("metrics", {}).get(
+                  "library_vs_contract_rel_l2", 1.0) <= 1e-8
+              and fit_onnx_ok(fit_b),
+              json.dumps(fit_b.get("exports") or {})[:180])
+    else:
+        check("fit_surrogate route B low-rank + ONNX", None, "EZyRB not installed")
+
+    fit_arx = mcp_mod.fit_surrogate(
+        route="C", data_dir=str(fx["route_c_arx"]),
+        params="method=arx;input_cols=1,2;output_cols=3",
+        output=str(work / "fit_arx"),
+    )
+    check("fit_surrogate route C ARX + ONNX",
+          fit_arx.get("status") == "ok"
+          and fit_arx.get("method") == "arx"
+          and fit_arx.get("deployable") is True
+          and fit_arx.get("metrics", {}).get("arx_test_relL2_mean", 1.0) < 1e-9
+          and fit_onnx_ok(fit_arx),
+          json.dumps(fit_arx.get("exports") or {})[:180])
+
+    if have_pydmd:
+        fit_dmd = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["route_c_lti"]), params="method=dmd",
+            output=str(work / "fit_dmd"),
+        )
+        eig_model: dict = {}
+        if fit_dmd.get("status") == "ok":
+            eig_model = json.loads(
+                (Path(str(fit_dmd["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        truth_eig = np.linalg.eigvals(np.array([[0.8, 0.1], [-0.05, 0.9]]))
+        got_eig = np.asarray(
+            [complex(row[0], row[1]) for row in eig_model.get("eigenvalues", [])]
+        )
+
+        def eig_key(value):
+            return (round(value.real, 9), round(value.imag, 9))
+
+        eig_error = (
+            float(np.abs(
+                np.asarray(sorted(truth_eig, key=eig_key))
+                - np.asarray(sorted(got_eig, key=eig_key))
+            ).max())
+            if got_eig.size == truth_eig.size else 1.0
+        )
+        check("fit_surrogate route C DMD eigenvalues + ONNX",
+              fit_dmd.get("status") == "ok"
+              and eig_error <= 1e-8
+              and fit_dmd.get("deployable") is True
+              and fit_onnx_ok(fit_dmd),
+              f"eig_err {eig_error:.2e}")
+    else:
+        check("fit_surrogate route C DMD eigenvalues + ONNX", None,
+              "PyDMD not installed")
+
+    if have_smt:
+        fit_e = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(fx["route_e_quadratic"]),
+            output=str(work / "fit_e"),
+        )
+        check("fit_surrogate route E quadratic + ONNX",
+              fit_e.get("status") == "ok"
+              and fit_e.get("metrics", {}).get("max", 1.0) <= 1e-6
+              and fit_onnx_ok(fit_e),
+              json.dumps(fit_e.get("exports") or {})[:180])
+    else:
+        check("fit_surrogate route E quadratic + ONNX", None, "SMT not installed")
+
     mcp_scalar = mcp_mod.g1_linearity(
         s_lin, timeout=120, output=str(work / "mcp_scalar_basis.npz")
     )

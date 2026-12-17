@@ -451,6 +451,129 @@ def build_tfrecord(root, n=2, seed=11):
     return root
 
 
+def _write_snapshot_dataset(root, mu_train, y_train, mu_val, y_val,
+                            input_names, output_names, ports=None):
+    """Write the shared train/validation dataset convention."""
+    root = Path(root)
+    train = root / "train"
+    validation = root / "validation"
+    train.mkdir(parents=True, exist_ok=True)
+    validation.mkdir(parents=True, exist_ok=True)
+    np.savetxt(train / "inputs.csv", mu_train, delimiter=",")
+    np.savetxt(train / "outputs.csv", y_train, delimiter=",")
+    np.savetxt(validation / "inputs.csv", mu_val, delimiter=",")
+    np.savetxt(validation / "outputs.csv", y_val, delimiter=",")
+    (root / "inputs.json").write_text(
+        json.dumps({"names": list(input_names)}), encoding="utf8")
+    (root / "outputs.json").write_text(
+        json.dumps({"names": list(output_names)}), encoding="utf8")
+    if ports is not None:
+        (root / "ports.json").write_text(json.dumps(ports), encoding="utf8")
+    return root
+
+
+def build_route_a_affine(root, n_train=14, n_val=6, seed=21):
+    """Known affine field with one inactive input for the Route A lstsq fit."""
+    rng = np.random.default_rng(seed)
+    mu_train = rng.uniform(-1.0, 1.0, size=(n_train, 3))
+    mu_val = rng.uniform(-1.0, 1.0, size=(n_val, 3))
+
+    def field(mu):
+        return np.column_stack([
+            1.0 + 0.5 * mu[:, 0] - 0.25 * mu[:, 1],
+            -2.0 + 1.5 * mu[:, 1],
+            0.75 * mu[:, 0] + 0.3 * mu[:, 1],
+            4.0 - 0.1 * mu[:, 0],
+            -0.5 * mu[:, 1],
+        ])
+
+    return _write_snapshot_dataset(
+        root, mu_train, field(mu_train), mu_val, field(mu_val),
+        ["x1", "x2", "x3"], [f"f{i}" for i in range(5)],
+    )
+
+
+def build_route_b_lowrank(root, n_train=30, n_val=10, n_dof=40, seed=22):
+    """Rank-3 field whose parameter map is a Gaussian-kernel combination.
+
+    The generating length scale is 1.0 in standardized parameter space, so
+    the Route B RBF can represent the mapping exactly and leave-one-out
+    selection should recover that scale.
+    """
+    rng = np.random.default_rng(seed)
+    mu_train = rng.uniform(0.0, 1.0, size=(n_train, 2))
+    mu_val = rng.uniform(0.05, 0.95, size=(n_val, 2))
+    mean = mu_train.mean(axis=0)
+    scale = np.where(mu_train.std(axis=0) > 1e-12, mu_train.std(axis=0), 1.0)
+    z_train = (mu_train - mean) / scale
+    z_val = (mu_val - mean) / scale
+
+    def kernel(left, right):
+        d2 = (
+            np.sum(left * left, axis=1)[:, None]
+            + np.sum(right * right, axis=1)[None, :]
+            - 2.0 * left @ right.T
+        )
+        return np.exp(-np.maximum(d2, 0.0) / 2.0)
+
+    coefficients = rng.normal(0.0, 1.0, size=(n_train, 3))
+    projection = rng.normal(0.0, 1.0, size=(n_dof, 3))
+    y_train = (kernel(z_train, z_train) @ coefficients) @ projection.T
+    y_val = (kernel(z_val, z_train) @ coefficients) @ projection.T
+    return _write_snapshot_dataset(
+        root, mu_train, y_train, mu_val, y_val,
+        ["x1", "x2"], [f"y{i}" for i in range(n_dof)],
+        ports={"fields": ["temperature"], "field_sizes": [n_dof], "n_points": 1},
+    )
+
+
+def build_route_c_lti(root, n=60, seed=23):
+    """Two-state LTI trajectory with full-state output for DMDc recovery."""
+    rng = np.random.default_rng(seed)
+    a = np.array([[0.8, 0.1], [-0.05, 0.9]])
+    b = np.array([[0.2], [0.1]])
+    u = rng.uniform(-1.0, 1.0, size=(n, 1))
+    x = np.zeros((n, 2))
+    x[0] = [1.0, -0.5]
+    for step in range(1, n):
+        x[step] = a @ x[step - 1] + b @ u[step - 1]
+    time = np.arange(n, dtype=float) * 0.01
+    n_train = int(n * 0.7)
+    root = Path(root)
+    train = root / "train"
+    validation = root / "validation"
+    train.mkdir(parents=True, exist_ok=True)
+    validation.mkdir(parents=True, exist_ok=True)
+    for target, sl in ((train, slice(0, n_train)), (validation, slice(n_train, n))):
+        np.savetxt(target / "time.csv", time[sl], delimiter=",")
+        np.savetxt(target / "inputs.csv", u[sl], delimiter=",")
+        np.savetxt(target / "outputs.csv", x[sl], delimiter=",")
+    (root / "inputs.json").write_text(
+        json.dumps({"names": ["u1"]}), encoding="utf8")
+    (root / "outputs.json").write_text(
+        json.dumps({"names": ["y1", "y2"]}), encoding="utf8")
+    return root
+
+
+def build_route_e_quadratic(root, n_train=24, n_val=8, seed=24):
+    """Known quadratic polynomial for the SMT QP response surface."""
+    rng = np.random.default_rng(seed)
+    x_train = rng.uniform(-1.0, 1.0, size=(n_train, 2))
+    x_val = rng.uniform(-1.0, 1.0, size=(n_val, 2))
+
+    def surface(x):
+        return (
+            1.0 + 2.0 * x[:, 0] - 0.5 * x[:, 1]
+            + 0.3 * x[:, 0] ** 2 + 0.7 * x[:, 1] ** 2
+            - 0.2 * x[:, 0] * x[:, 1]
+        )[:, None]
+
+    return _write_snapshot_dataset(
+        root, x_train, surface(x_train), x_val, surface(x_val),
+        ["x1", "x2"], ["y"],
+    )
+
+
 def build_all(workdir):
     workdir = Path(workdir)
     return {
@@ -468,6 +591,10 @@ def build_all(workdir):
                                     zero_row=True, seed=10),
         "scalar_csv": build_scalar_csv(workdir / "scalar_csv"),
         "route_c_arx": build_route_c_arx(workdir / "route_c_arx"),
+        "route_a_affine": build_route_a_affine(workdir / "route_a_affine"),
+        "route_b_lowrank": build_route_b_lowrank(workdir / "route_b_lowrank"),
+        "route_c_lti": build_route_c_lti(workdir / "route_c_lti"),
+        "route_e_quadratic": build_route_e_quadratic(workdir / "route_e_quadratic"),
         "static_rom": build_static_rom(workdir / "static_rom"),
         "response_surface": build_response_surface(workdir / "response_surface"),
         "dynamic_rom": build_dynamic_rom(workdir / "dynamic_rom"),
