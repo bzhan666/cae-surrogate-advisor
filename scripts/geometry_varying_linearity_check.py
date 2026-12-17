@@ -60,9 +60,11 @@ from scipy.spatial import cKDTree
 pv: Any
 
 try:
-    import pyvista as pv
+    import pyvista as _pv
 except ImportError:
     pv = None
+else:
+    pv = _pv
 
 
 def get_nested(d, dotted):

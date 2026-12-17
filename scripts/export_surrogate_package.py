@@ -209,7 +209,7 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
                 key = f"kernel__{input_name}__{parameter:.16g}"
                 arrays[key] = impulse_response(local_time, local_response)
                 kernel_keys.append(key)
-    np.savez_compressed(model_dir / "selected_model.npz", **arrays)
+    np.savez_compressed(model_dir / "selected_model.npz", **arrays)  # type: ignore[arg-type]
     kernel_steps = max((len(arrays[key]) for key in kernel_keys), default=0)
     model_json = {
         "model_type": model_type,

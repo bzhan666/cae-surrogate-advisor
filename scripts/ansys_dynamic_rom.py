@@ -111,7 +111,7 @@ def polynomial_narx(data: dict, train: list[str], validation: list[str],
     scale = np.where(raw.std(axis=0) == 0, 1.0, raw.std(axis=0))
     poly = PolynomialFeatures(degree=degree, include_bias=False)
     model = Ridge(alpha=alpha).fit(poly.fit_transform((raw - mean) / scale), target)
-    scenarios = {}
+    scenarios: dict[str, Any] = {}
     for name in validation:
         scenario = data[name]
         prediction = np.zeros_like(scenario["y"])
@@ -119,12 +119,12 @@ def polynomial_narx(data: dict, train: list[str], validation: list[str],
         prediction[:warmup] = scenario["y"][:warmup]
         diverged = False
         for k in range(warmup, len(prediction) - 1):
-            history = np.concatenate([
+            history_row = np.concatenate([
                 np.r_[prediction[k - lag], scenario["u"][k - lag]]
                 for lag in range(memory)
             ]).reshape(1, -1)
             prediction[k + 1] = model.predict(
-                poly.transform((history - mean) / scale)
+                poly.transform((history_row - mean) / scale)
             )[0]
             if not np.isfinite(prediction[k + 1]).all() or np.max(np.abs(prediction[k + 1])) > 1e8:
                 prediction[k + 1:] = np.nan

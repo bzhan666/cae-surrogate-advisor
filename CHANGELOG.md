@@ -18,6 +18,8 @@
   default amplitudes with the runner CLI.
 - Returned a structured audit error when protected directories raise
   `PermissionError` during detection.
+- Added NumPy 2.5 stub compatibility for dynamic array ZIP exports and optional
+  PyVista imports.
 
 ### Verified
 

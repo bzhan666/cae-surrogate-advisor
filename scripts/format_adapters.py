@@ -166,7 +166,7 @@ def audit_tfrecord(path, max_records=1, to_npz=None):
                   f"type {spec_k.get('type')} range {_range(arr)}")
             first[k] = arr
     if to_npz:
-        np.savez_compressed(to_npz, **first)
+        np.savez_compressed(to_npz, **first)  # type: ignore[arg-type]
         print(f"  written -> {to_npz} ({len(first)} arrays)")
     return {
         "format": "tfrecord",
@@ -202,7 +202,7 @@ def audit_d3plot(path, to_npz=None):
         print(f"  {name}: shape {a.shape} range {_range(a)}")
         out[name] = a
     if to_npz:
-        np.savez_compressed(to_npz, **out)
+        np.savez_compressed(to_npz, **out)  # type: ignore[arg-type]
         print(f"  written -> {to_npz} ({len(out)} arrays)")
     return {
         "format": "d3plot",

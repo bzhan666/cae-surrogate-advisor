@@ -162,7 +162,7 @@ def export_lpv(result: dict, output_dir: Path) -> dict:
         arrays["local_D"] = np.stack([np.asarray(local[key]["D"]) for key in parameters])
         arrays["local_parameters"] = np.asarray([float(key) for key in parameters])
         arrays["states"] = np.asarray(local[parameters[0]]["states"])
-    np.savez_compressed(output_dir / "lpv_model.npz", **arrays)
+    np.savez_compressed(output_dir / "lpv_model.npz", **arrays)  # type: ignore[arg-type]
     package = {
         "model_type": model_type,
         "parameter_interpolation": "PCHIP",
