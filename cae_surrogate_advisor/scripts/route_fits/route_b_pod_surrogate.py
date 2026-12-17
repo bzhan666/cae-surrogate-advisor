@@ -1,8 +1,10 @@
 """Route B fitter: POD basis + Gaussian RBF coefficient regression.
 
 POD comes from EZyRB; the RBF solve is explicit so the exported contract and
-the reference library can be compared numerically.  EZyRB is imported inside
-``fit`` so the MCP process never loads it.
+the reference library can be compared numerically.  Like EZyRB, the POD is
+computed on the raw snapshots without mean removal, so constant offsets live
+in the basis instead of being lost by a constant-free RBF kernel.  EZyRB is
+imported inside ``fit`` so the MCP process never loads it.
 """
 from __future__ import annotations
 
@@ -90,16 +92,16 @@ def _select_length_scale(
     return best[1], "loo", best[2]
 
 
-def _pod_basis(centered: np.ndarray, rank) -> tuple[np.ndarray, str]:
+def _pod_basis(snapshots: np.ndarray, rank) -> tuple[np.ndarray, str]:
     import ezyrb  # Route B only; the MCP process never imports it
 
     pod = ezyrb.POD(rank=rank)
     try:
-        pod.fit(centered.T)
+        pod.fit(snapshots.T)
     except Exception as exc:
         raise DatasetError(f"EZyRB POD failed: {exc}") from exc
     basis = np.asarray(getattr(pod, "modes"), dtype=float)
-    if basis.ndim != 2 or basis.shape[0] != centered.shape[1]:
+    if basis.ndim != 2 or basis.shape[0] != snapshots.shape[1]:
         raise DatasetError("EZyRB POD returned an unexpected basis shape")
     selection = "explicit" if isinstance(rank, (int, np.integer)) else "energy"
     return basis, selection
@@ -127,10 +129,9 @@ def fit(dataset: Dataset, params: dict) -> dict:
     scale = np.where(std > 1e-12, std, 1.0)
     mean = mu.mean(axis=0)
     centers = (mu - mean) / scale
-    pod_mean = y.mean(axis=0)
-    centered = y - pod_mean
-    basis, rank_selection = _pod_basis(centered, rank)
-    reduced = basis.T @ centered.T  # [r, n]
+    pod_mean = np.zeros(y.shape[1])
+    basis, rank_selection = _pod_basis(y, rank)
+    reduced = basis.T @ y.T  # [r, n]
     target = reduced.T  # [n, r]
 
     length_scale, scale_selection, condition = _select_length_scale(
