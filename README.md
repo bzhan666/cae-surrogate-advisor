@@ -39,26 +39,26 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `mcp/cae_server.py` | six-tool registration, tool schemas and response shaping |
-| `mcp/cae_detection.py` | bounded, exception-safe dataset and format detection |
-| `mcp/cae_route_specs.py` | frozen RouteSpec single source of truth |
-| `mcp/cae_planning.py` | data-driven route resolution and training plans |
-| `mcp/cae_runner.py` | Dynamic/LTI/LPV execution contract |
-| `mcp/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
-| `mcp/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
+| `cae_surrogate_advisor/cae_server.py` | six-tool registration, tool schemas and response shaping |
+| `cae_surrogate_advisor/cae_detection.py` | bounded, exception-safe dataset and format detection |
+| `cae_surrogate_advisor/cae_route_specs.py` | frozen RouteSpec single source of truth |
+| `cae_surrogate_advisor/cae_planning.py` | data-driven route resolution and training plans |
+| `cae_surrogate_advisor/cae_runner.py` | Dynamic/LTI/LPV execution contract |
+| `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
+| `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 
 Scripts remain independent CLI tools and communicate with the MCP layer through
 strict JSON result files. Package modules use relative imports and resolve their
-scripts through one runtime helper; direct execution of `mcp/cae_advisor_mcp.py`
-is supported by a launcher that loads the package without polluting `sys.path`.
+scripts through one runtime helper. The package directory no longer shadows the
+official `mcp` SDK package.
 
 ## Install
 
 For a repository checkout:
 
 ```bash
-pip install -r mcp/requirements.txt
-python mcp/cae_advisor_mcp.py
+pip install -r cae_surrogate_advisor/requirements.txt
+python -m cae_surrogate_advisor.cae_server
 ```
 
 For a package install:
@@ -73,7 +73,7 @@ The package install includes the executable scripts used by the MCP server.
 ## Test
 
 ```bash
-python scripts/tests/run_smoke_tests.py
+python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py
 ```
 
 CI runs compile, pyflakes, ruff and MCP type checks on Python 3.10-3.13 for

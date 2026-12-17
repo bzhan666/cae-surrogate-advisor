@@ -1,6 +1,6 @@
 """End-to-end smoke tests for the scripts and MCP companion.
 
-    python scripts/tests/run_smoke_tests.py [--workdir DIR] [--keep]
+    python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py [--workdir DIR] [--keep]
 
 Builds synthetic datasets with make_fixtures.py, runs the shipped scripts as
 subprocesses and checks the current end-to-end contract:
@@ -40,24 +40,13 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
-REPOSITORY_ROOT = SCRIPTS.parent
-MCP = REPOSITORY_ROOT / "mcp"
+REPOSITORY_ROOT = SCRIPTS.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 import make_fixtures  # noqa: E402
 import surrogate_inference as surrogate_inf  # noqa: E402
-
-if importlib.util.find_spec("cae_surrogate_advisor") is None:
-    package_spec = importlib.util.spec_from_file_location(
-        "cae_surrogate_advisor",
-        MCP / "__init__.py",
-        submodule_search_locations=[str(MCP)],
-    )
-    if package_spec is None or package_spec.loader is None:
-        raise RuntimeError("could not load cae_surrogate_advisor package")
-    package = importlib.util.module_from_spec(package_spec)
-    sys.modules[package_spec.name] = package
-    package_spec.loader.exec_module(package)
 
 import cae_surrogate_advisor.cae_server as mcp_mod  # noqa: E402
 from cae_surrogate_advisor import cae_runtime  # noqa: E402
@@ -127,7 +116,7 @@ def main():
         ))
     route_frozen = False
     try:
-        next(iter(mcp_mod.ROUTE_SPECS.values())).primary = "changed"
+        setattr(next(iter(mcp_mod.ROUTE_SPECS.values())), "primary", "changed")
     except FrozenInstanceError:
         route_frozen = True
     check("RouteSpec single source + frozen", route_frozen and route_views_ok)

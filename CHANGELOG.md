@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.14.2 - 2026-12-17（Package identity fix）
+
+### Fixed
+
+- Renamed the implementation directory from `mcp/` to `cae_surrogate_advisor/`
+  so a repository checkout can never shadow the official `mcp` SDK package.
+- Moved executable scripts into the `cae_surrogate_advisor.scripts` package and
+  removed the source-tree `package-dir` mapping.
+- Removed the compatibility launcher and replaced repository launches with
+  `python -m cae_surrogate_advisor.cae_server`.
+- Removed the duplicate JSON reader from runtime; package and scripts now share
+  `cae_surrogate_advisor.scripts.result_contract`.
+- Passed the package version to the MCP server constructor so initialize
+  responses include `serverInfo.version`.
+- Added `.mypy_cache/` and `.ruff_cache/` to `.gitignore`.
+
+### Verified
+
+- A repository-root `import mcp` resolves to the installed SDK and exposes
+  `mcp.server`.
+- `cae_surrogate_advisor.cae_runner` imports before `cae_server` without any
+  server-side import side effect.
+- `python -m compileall`, `pyflakes`, `ruff` and `mypy` pass across the package.
+- Full synthetic regression suite: **70/70 PASS**.
+- Wheel install exposes six tools, reports version `0.14.2` and packages all
+  executable scripts and example configs.
 ## v0.14.1 - 2026-12-17（Package boundary fixes）
 
 ### Fixed

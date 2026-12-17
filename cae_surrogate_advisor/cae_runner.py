@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Literal
 
 from . import cae_runtime
-from .cae_runtime import combine_output, compact, read_result, scripts_dir
+from .cae_runtime import combine_output, compact, scripts_dir
+from .scripts.result_contract import read_result
 
 
 def _validate_amplitudes(value: str) -> str:

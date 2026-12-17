@@ -33,18 +33,20 @@ those files and does not scrape verdict text or parse JSON from stdout.
 
 - OpenFOAM case directories
 - VTU, VTP and VTK mesh files
-- CGNS, TFRecord and LS-DYNA d3plot through `scripts/format_adapters.py`
-- Ansys Twin Builder packages through `scripts/ansys_g0_audit.py` and `scripts/ansys_g1.py` (`package_type: "ansys_static_rom"` / `"ansys_response_surface"`)
+- CGNS, TFRecord and LS-DYNA d3plot through `cae_surrogate_advisor/scripts/format_adapters.py`
+- Ansys Twin Builder packages through `cae_surrogate_advisor/scripts/ansys_g0_audit.py`
+  and `cae_surrogate_advisor/scripts/ansys_g1.py`
+  (`package_type: "ansys_static_rom"` / `"ansys_response_surface"`)
 - Simcenter scalar `.data` tables and CSV/TSV time series
 - Fixed-mesh and geometry-varying sample packages
 
 ## Local execution entries
 
-- `scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
+- `cae_surrogate_advisor/scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
   Dynamic splits from official `learnCases`, performs training-only Dynamic
   model-zoo selection, fits a compact open-source model, writes `.run.json` +
   result JSON, and compares vendor metrics when present.
-- `scripts/export_surrogate_package.py` converts validated results to a portable
+- `cae_surrogate_advisor/scripts/export_surrogate_package.py` converts validated results to a portable
   `model/`, `inference/`, `metadata/`, `validation/`, and `reports/` package.
   LTI also exports a state-space Modelica block; LPV prefers stable causal
   convolution for portable inference.
@@ -61,8 +63,8 @@ pip install lasso-python     # d3plot
 Use the interpreter that will host the MCP server:
 
 ```bash
-pip install -r mcp/requirements.txt
-python mcp/cae_advisor_mcp.py
+    pip install -r cae_surrogate_advisor/requirements.txt
+    python -m cae_surrogate_advisor.cae_server
 ```
 
 The repository is also installable and provides a console command:
@@ -72,13 +74,12 @@ pip install .
 cae-advisor-mcp
 ```
 
-The server finds `<skill>/scripts/*.py` relative to `mcp/`, so keep both
-directories together.
+The server finds executable scripts inside its own
+`cae_surrogate_advisor/scripts/` package.
 
-The importable implementation is `cae_surrogate_advisor.cae_server`; the legacy
-`cae_advisor_mcp.py` path remains as a direct-run launcher. Internally, tool
-registration is separated from detection, route planning, runtime execution and
-PhysicsNeMo discovery. Package modules use relative imports, and
+The importable implementation is `cae_surrogate_advisor.cae_server`. Internally,
+tool registration is separated from detection, route planning, runtime execution
+and PhysicsNeMo discovery. Package modules use relative imports, and
 `cae_runtime.py` is the single subprocess and scripts-location entry point.
 
 ## Register with Codex
@@ -88,7 +89,7 @@ Add the absolute path to the active Codex configuration:
 ```toml
 [mcp_servers.cae-surrogate-advisor]
 command = "python"
-args = ["C:/absolute/path/to/cae-surrogate-advisor/mcp/cae_advisor_mcp.py"]
+args = ["-m", "cae_surrogate_advisor.cae_server"]
 ```
 
 Point `command` at an interpreter that has `mcp` and the optional analysis
@@ -99,7 +100,7 @@ dependencies installed. Restart Codex after changing the configuration.
 Claude Code:
 
 ```bash
-claude mcp add cae-surrogate-advisor -- python /abs/path/to/mcp/cae_advisor_mcp.py
+claude mcp add cae-surrogate-advisor -- python -m cae_surrogate_advisor.cae_server
 ```
 
 OpenCode:
@@ -109,7 +110,7 @@ OpenCode:
   "mcp": {
     "cae-surrogate-advisor": {
       "type": "local",
-      "command": ["python", "/abs/path/to/mcp/cae_advisor_mcp.py"],
+      "command": ["python", "-m", "cae_surrogate_advisor.cae_server"],
       "enabled": true
     }
   }

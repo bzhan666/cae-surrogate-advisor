@@ -32,13 +32,13 @@ from .cae_route_specs import (
 from .cae_runner import compute_ansys_rom
 from .cae_runtime import (
     LIBRARY_SPECS,
-    read_result,
     route_feasibility,
     scripts_dir,
 )
 from .cae_runtime import combine_output as _combine_output
 from .cae_runtime import compact as _compact
 from .cae_runtime import library_status as _library_status
+from .scripts.result_contract import read_result
 
 SCRIPTS = scripts_dir()
 
@@ -63,7 +63,7 @@ except ImportError:
     except ImportError:
         _ServerClass = None
 
-mcp = _ServerClass("cae-surrogate-advisor") if _ServerClass else None
+mcp = _ServerClass("cae-surrogate-advisor", version=__version__) if _ServerClass else None
 
 
 # --------------------------------------------------------------------------

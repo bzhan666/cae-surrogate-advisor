@@ -5,7 +5,6 @@ import importlib.util
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
 
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
@@ -115,10 +114,8 @@ def library_status() -> dict:
 
 
 def scripts_dir() -> Path:
-    """Locate bundled script resources in repository and installed layouts."""
-    package_dir = Path(__file__).resolve().parent
-    candidates = [package_dir.parent / "scripts", package_dir / "scripts"]
-    return next((path for path in candidates if path.is_dir()), candidates[0])
+    """Locate the bundled executable-script package."""
+    return Path(__file__).resolve().parent / "scripts"
 
 
 def cae_runtime_run(args: list[str], timeout: int = 3600) -> tuple[int, str, str]:
@@ -154,15 +151,6 @@ def combine_output(stdout: str, stderr: str) -> str:
     """Join non-empty stdout and stderr while preserving stream boundaries."""
     parts = [part.rstrip() for part in (stdout, stderr) if part and part.strip()]
     return "\n".join(parts)
-
-
-def read_result(path: str | Path) -> dict[str, Any]:
-    """Read and minimally validate one shared JSON result file."""
-    result_path = Path(path).expanduser().resolve()
-    value = json.loads(result_path.read_text(encoding="utf-8-sig"))
-    if not isinstance(value, dict) or "schema_version" not in value:
-        raise ValueError(f"invalid result contract file: {result_path}")
-    return value
 
 
 def cae_runtime_validation_error(message: str, **details) -> dict:

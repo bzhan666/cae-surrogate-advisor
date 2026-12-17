@@ -28,23 +28,23 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r mcp/requirements.txt
+          python -m pip install -r cae_surrogate_advisor/requirements.txt
           python -m pip install "pyflakes>=3.2,<4.0" "ruff>=0.8,<1.0" "mypy>=1.10,<2.0"
 
       - name: Compile checks
-        run: python -m compileall -q mcp scripts
+        run: python -m compileall -q cae_surrogate_advisor
 
       - name: Undefined-name and import lint
-        run: python -m pyflakes mcp scripts
+        run: python -m pyflakes cae_surrogate_advisor
 
       - name: Ruff
-        run: python -m ruff check mcp scripts
+        run: python -m ruff check cae_surrogate_advisor
 
       - name: Package and scripts type check
-        run: python -m mypy mcp scripts
+        run: python -m mypy cae_surrogate_advisor
 
       - name: Smoke suite
-        run: python scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke"
+        run: python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke"
 
   optional-adapters:
     name: ubuntu-latest / Python 3.11 / adapters
@@ -59,8 +59,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r mcp/requirements.txt
+          python -m pip install -r cae_surrogate_advisor/requirements.txt
           python -m pip install "tensorflow-cpu>=2.16,<3.0"
 
       - name: Full adapter smoke suite
-        run: python scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke_adapters"
+        run: python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke_adapters"

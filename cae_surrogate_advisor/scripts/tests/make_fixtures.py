@@ -1,6 +1,6 @@
 """Synthetic fixtures for the G1 smoke tests - no real CAE data required.
 
-    python scripts/tests/make_fixtures.py <outdir>
+    python cae_surrogate_advisor/scripts/tests/make_fixtures.py <outdir>
 
 Builds five tiny datasets (fixed mesh) plus one geometry-varying dataset:
 
