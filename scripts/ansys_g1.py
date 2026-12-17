@@ -38,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 
+from result_contract import named_ranges, numeric_ranges, write_result
+
 
 def natural_key(path: str):
     return [
@@ -469,6 +471,13 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             "\nVERDICT: N/A - no input varies across the training set; "
             "a parametric response surface is undefined."
         )
+        write_result(args.json_out, {
+            "kind": "ansys_response_surface",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     A0, _ = poly_design_matrix(ref_x, mu0, sd0, active0, degree=1, affine=affine)
@@ -483,6 +492,13 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
         print("  WARNING: inputs are collinear - some directions are not identifiable")
     if args.audit:
         print("audit-only mode: G0 report above; no fit performed.")
+        write_result(args.json_out, {
+            "kind": "ansys_response_surface",
+            "evaluation": eval_mode,
+            "verdict": "AUDIT_ONLY",
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     min_train_len = len(X) - 1 if tr_idx is None else len(tr_idx)
@@ -491,6 +507,17 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"\nVERDICT: N/A - {min_train_len} train rows cannot identify "
             f"{A0.shape[1]} coefficients (need > {A0.shape[1]})."
         )
+        write_result(args.json_out, {
+            "kind": "ansys_response_surface",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "n_train": min_train_len,
+            "n_test": len(X) - 1 if tr_idx is None else len(va_idx),
+            "design_rank": rank0,
+            "condition_number": cond0,
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     deg1 = evaluate_response_surface_degree(
@@ -506,6 +533,13 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             "\nVERDICT: N/A - all validation outputs are zero; "
             "relative error is undefined."
         )
+        write_result(args.json_out, {
+            "kind": "ansys_response_surface",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     print(
@@ -606,6 +640,26 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
         mu_std=deg1["mu_std"],
         meta=np.array(json.dumps(meta)),
     )
+    write_result(args.json_out, {
+        "kind": "ansys_response_surface",
+        "input_names": in_names,
+        "output_names": out_names,
+        "evaluation": eval_mode,
+        "verdict": "EXACT" if fmax < args.thresh else "NOT_LINEAR",
+        "max_test_relL2": float(fmax),
+        "mean_test_relL2": float(fmean),
+        "baseline_mean": float(bmean),
+        "baseline_max": float(bmax),
+        "design_rank": int(rank0),
+        "condition_number": float(cond0),
+        "n_train": None if tr_idx is None else len(tr_idx),
+        "n_test": None if tr_idx is None else len(va_idx),
+        "input_ranges": named_ranges(in_names, ref_x),
+        "output_ranges": named_ranges(out_names, Y),
+        "basis_path": str(out.resolve()),
+        "selected_degree": int(best_deg[0]),
+        "selected_max_relL2": float(best_deg[1]),
+    })
     print(f"basis -> {out}")
     print(f"total {time.time() - t0:.1f}s")
 
@@ -678,6 +732,13 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             "\nVERDICT: N/A - no input varies across the train snapshots; "
             "superposition cannot be tested."
         )
+        write_result(args.json_out, {
+            "kind": "ansys_static_rom",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     A0, _ = poly_design_matrix(ref_x, mu0, sd0, active0, degree=1, affine=affine)
@@ -692,6 +753,13 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         print("  WARNING: inputs are collinear - some directions are not identifiable")
     if args.audit:
         print("audit-only mode: G0 report above; no fit performed.")
+        write_result(args.json_out, {
+            "kind": "ansys_static_rom",
+            "evaluation": eval_mode,
+            "verdict": "AUDIT_ONLY",
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     min_train_len = len(X) - 1 if tr_idx is None else len(tr_idx)
@@ -700,6 +768,17 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"\nVERDICT: N/A - {min_train_len} train snapshots cannot identify "
             f"{A0.shape[1]} coefficients (need > {A0.shape[1]})."
         )
+        write_result(args.json_out, {
+            "kind": "ansys_static_rom",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "n_train": min_train_len,
+            "n_test": len(X) - 1 if tr_idx is None else len(va_idx),
+            "design_rank": rank0,
+            "condition_number": cond0,
+            "input_ranges": named_ranges(in_names, ref_x),
+            "basis_path": None,
+        })
         return
 
     # SVD spectrum on centered train snapshots
@@ -782,6 +861,13 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         )
     if not fit_rels:
         print("\nVERDICT: N/A - all validation snapshots have zero norm.")
+        write_result(args.json_out, {
+            "kind": "ansys_static_rom",
+            "evaluation": eval_mode,
+            "verdict": "N/A",
+            "input_ranges": numeric_ranges(ref_x),
+            "basis_path": None,
+        })
         return
 
     fmean = float(np.mean(fit_rels))
@@ -831,6 +917,24 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         mu_std=sd0,
         meta=np.array(json.dumps(meta)),
     )
+    write_result(args.json_out, {
+        "kind": "ansys_static_rom",
+        "input_names": in_names,
+        "output_names": [field_name],
+        "evaluation": eval_mode,
+        "verdict": "EXACT" if fmax < args.thresh else "NOT_LINEAR",
+        "max_test_relL2": float(fmax),
+        "mean_test_relL2": float(fmean),
+        "baseline_mean": float(bmean),
+        "baseline_max": float(bmax),
+        "design_rank": int(rank0),
+        "condition_number": float(cond0),
+        "n_train": None if tr_idx is None else len(tr_idx),
+        "n_test": None if tr_idx is None else len(va_idx),
+        "input_ranges": named_ranges(in_names, ref_x),
+        "output_ranges": named_ranges([field_name], Y),
+        "basis_path": str(out.resolve()),
+    })
     print(f"basis -> {out}")
     print(f"total {time.time() - t0:.1f}s")
 
@@ -845,6 +949,7 @@ def main() -> None:
     ap.add_argument("--svd-max", type=int, default=200)
     ap.add_argument("--thresh", type=float, default=1e-3)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
 
     cfg_path = Path(args.config).expanduser().resolve()

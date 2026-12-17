@@ -60,6 +60,8 @@ try:
 except ImportError:
     pv = None
 
+from result_contract import numeric_ranges, write_result
+
 
 def get_nested(d, dotted):
     cur = d
@@ -136,6 +138,8 @@ def main():
                          "flagged as contaminated by resampling error")
     ap.add_argument("--out", default=None,
                     help="basis file (default: <config dir>/affine_basis.npz)")
+    ap.add_argument("--json-out", default=None,
+                    help="structured result file for MCP callers")
     args = ap.parse_args()
     cfg = json.loads(Path(args.config).read_text(encoding="utf8"))
     root = Path(cfg["data_root"])
@@ -204,6 +208,11 @@ def main():
     if d == 0:
         print("\nVERDICT: N/A - the input vector is empty; a parametric "
               "surrogate is undefined for this dataset.")
+        write_result(args.json_out, {
+            "kind": "geometry_varying", "verdict": "N/A",
+            "evaluation": "split", "input_ranges": {},
+            "basis_path": None,
+        })
         return
     mu_mean = mu_train.mean(axis=0)
     mu_std = mu_train.std(axis=0)
@@ -217,6 +226,12 @@ def main():
         print("\nVERDICT: N/A - no input varies across the train split; "
               "superposition cannot be tested. Collect >= 2 distinct "
               "conditions first (see CASE_STUDIES_EXTENDED S7).")
+        write_result(args.json_out, {
+            "kind": "geometry_varying", "verdict": "N/A",
+            "evaluation": "split", "n_train": len(train_sids),
+            "n_test": len(test_sids), "input_ranges": numeric_ranges(mu_train),
+            "basis_path": None,
+        })
         return
 
     Z = (mu_train[:, active] - mu_mean[active]) / mu_std[active]
@@ -230,6 +245,15 @@ def main():
         print("  WARNING: inputs are collinear - some directions are not "
               "identifiable; the fit is minimum-norm and cannot be trusted "
               "along those directions.")
+    if args.audit:
+        write_result(args.json_out, {
+            "kind": "geometry_varying", "verdict": "AUDIT_ONLY",
+            "evaluation": "split", "n_train": len(train_sids),
+            "n_test": len(test_sids), "design_rank": rank,
+            "condition_number": cond,
+            "input_ranges": numeric_ranges(mu_train),
+            "basis_path": None,
+        })
 
     # ---- G0 audit over ALL cases ----
     if args.audit:
@@ -253,6 +277,14 @@ def main():
         print(f"\nVERDICT: N/A - {n_train} train cases cannot identify {n_col} "
               f"coefficients (need > {n_col}). Add cases before trusting any "
               f"verdict; the fit would only interpolate the training set.")
+        write_result(args.json_out, {
+            "kind": "geometry_varying", "verdict": "N/A",
+            "evaluation": "split", "n_train": n_train,
+            "n_test": len(test_sids), "design_rank": rank,
+            "condition_number": cond,
+            "input_ranges": numeric_ranges(mu_train),
+            "basis_path": None,
+        })
         return
 
     # ---- first case: reference set + dimensions + audit facts ----
@@ -378,6 +410,24 @@ def main():
     np.savez_compressed(out, B=B.astype(np.float32), mu_mean=mu_mean,
                         mu_std=mu_std, ref_norm=ref_norm.astype(np.float32),
                         meta=np.array(json.dumps(meta)))
+    write_result(args.json_out, {
+        "kind": "geometry_varying",
+        "evaluation": "split",
+        "verdict": "EXACT" if fit_max < args.thresh else "NOT_LINEAR",
+        "max_test_relL2": fit_max,
+        "mean_test_relL2": fit_mean,
+        "baseline_mean": base_mean,
+        "baseline_max": base_max,
+        "design_rank": rank,
+        "condition_number": cond,
+        "n_train": n_train,
+        "n_test": len(test_sids),
+        "input_ranges": numeric_ranges(mu_train),
+        "match_distance_median": med_d,
+        "match_distance_max": max_d,
+        "contaminated_by_matching_error": bool(contaminated),
+        "basis_path": str(out.resolve()),
+    })
     print(f"basis -> {out}", flush=True)
     print(f"total {time.time()-t0:.0f}s", flush=True)
 

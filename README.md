@@ -25,8 +25,8 @@ calibration, drift monitoring, and a full digital twin runtime.
 
 Route selection is data-driven, not priority-ordered. Route D is a valid
 primary recommendation for geometry-varying / high-rank / strongly nonlinear
-datasets; model discovery delegates to the `physicsnemo-discover` skill for
-live repo verification.
+datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
+explicitly unverified fallback when that skill is unavailable.
 
 ## MCP tools (6)
 
@@ -35,16 +35,31 @@ live repo verification.
 
 ## Install
 
+For a repository checkout:
+
 ```bash
 pip install -r mcp/requirements.txt
 python mcp/cae_advisor_mcp.py
 ```
+
+For a package install:
+
+```bash
+pip install .
+cae-advisor-mcp
+```
+
+The package install includes the executable scripts used by the MCP server.
 
 ## Test
 
 ```bash
 python scripts/tests/run_smoke_tests.py
 ```
+
+CI runs compile, pyflakes, ruff and MCP type checks on Python 3.10-3.13 for
+Linux and Windows. A separate Ubuntu adapter job installs TensorFlow so
+TFRecord coverage is not skipped.
 
 ## License
 

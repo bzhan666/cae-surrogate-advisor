@@ -49,6 +49,8 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 
+from result_contract import numeric_ranges, write_result
+
 DEFAULT_VOIGT = ["xx", "yy", "zz", "xy", "yz", "xz"]
 
 
@@ -100,6 +102,8 @@ def main():
                     help="max per-field test relL2 below which the map is 'exact'")
     ap.add_argument("--out", default=None,
                     help="basis file (default: <config dir>/affine_basis.npz)")
+    ap.add_argument("--json-out", default=None,
+                    help="structured result file for MCP callers")
     args = ap.parse_args()
     cfg = json.loads(Path(args.config).read_text(encoding="utf8"))
     root = Path(cfg["data_root"])
@@ -156,6 +160,11 @@ def main():
     if d == 0:
         print("\nVERDICT: N/A - the input vector is empty; a parametric "
               "surrogate is undefined for this dataset.")
+        write_result(args.json_out, {
+            "kind": "fixed_mesh", "verdict": "N/A",
+            "evaluation": "split", "input_ranges": {},
+            "basis_path": None,
+        })
         return
     mu_mean = mu_train.mean(axis=0)
     mu_std = mu_train.std(axis=0)
@@ -169,6 +178,12 @@ def main():
         print("\nVERDICT: N/A - no input varies across the train split; "
               "superposition cannot be tested. Collect >= 2 distinct "
               "conditions first (see CASE_STUDIES_EXTENDED S7).")
+        write_result(args.json_out, {
+            "kind": "fixed_mesh", "verdict": "N/A",
+            "evaluation": "split", "n_train": len(train_sids),
+            "n_test": len(test_sids), "input_ranges": numeric_ranges(mu_train),
+            "basis_path": None,
+        })
         return
 
     # ---- design matrix on TRAIN only (standardized inputs) ----
@@ -183,6 +198,15 @@ def main():
         print("  WARNING: inputs are collinear - some directions are not "
               "identifiable; the fit is minimum-norm and cannot be trusted "
               "along those directions.")
+    if args.audit:
+        write_result(args.json_out, {
+            "kind": "fixed_mesh", "verdict": "AUDIT_ONLY",
+            "evaluation": "split", "n_train": len(train_sids),
+            "n_test": len(test_sids), "design_rank": rank,
+            "condition_number": cond,
+            "input_ranges": numeric_ranges(mu_train),
+            "basis_path": None,
+        })
 
     # ---- mesh / field layout (first train case fixes the reference) ----
     def read_case(sid, ref=None):
@@ -346,6 +370,21 @@ def main():
             "derived": derived, "mask_array": mask_name, "thresh": args.thresh}
     np.savez_compressed(out, B=B.astype(np.float32), mu_mean=mu_mean,
                         mu_std=mu_std, meta=np.array(json.dumps(meta)))
+    write_result(args.json_out, {
+        "kind": "fixed_mesh",
+        "evaluation": "split",
+        "verdict": "EXACT" if fit_max < args.thresh else "NOT_LINEAR",
+        "max_test_relL2": fit_max,
+        "mean_test_relL2": fit_mean,
+        "baseline_mean": base_mean,
+        "baseline_max": base_max,
+        "design_rank": rank,
+        "condition_number": cond,
+        "n_train": len(train_sids),
+        "n_test": len(test_sids),
+        "input_ranges": numeric_ranges(mu_train),
+        "basis_path": str(out.resolve()),
+    })
     print(f"basis -> {out}", flush=True)
     print(f"total {time.time()-t0:.0f}s", flush=True)
 

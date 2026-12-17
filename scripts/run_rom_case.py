@@ -7,8 +7,49 @@ import subprocess
 import sys
 from pathlib import Path
 
+from result_contract import read_result, write_result
+
 
 SCRIPTS = Path(__file__).resolve().parent
+
+
+def compact_script_result(script: str, result: dict) -> dict | None:
+    if script == "ansys_dynamic_rom.py":
+        selection = result.get("model_selection") or {}
+        selected = result.get("selected_model") or {}
+        metrics = selected.get("scenarios") or {}
+        static_metrics = (result.get("static_affine") or {}).get("scenarios") or {}
+        return {
+            "static_affine_max_relL2": max(
+                (item["relL2_max"] for item in static_metrics.values()),
+                default=None,
+            ),
+            "selected_model": selection.get("selected"),
+            "selected_max_relL2": max(
+                (item["relL2_max"] for item in metrics.values()), default=None
+            ),
+            "selected_deployable": all(
+                item.get("deployable") for item in metrics.values()
+            ),
+        }
+    if script == "ansys_lti_rom.py":
+        return {
+            key: result.get(key) for key in (
+                "retained_channels", "retained_relL2_max", "retained_relL2_mean"
+            )
+        }
+    if script == "ansys_lpv_rom.py":
+        primary = result.get("state_space_lpv") or result.get("causal_lpv") or {}
+        compact = {
+            "inputs": primary.get("inputs"),
+            "outputs": primary.get("outputs"),
+            "parameters": primary.get("parameters"),
+            "steps": len(primary.get("validation_time") or []),
+        }
+        if result.get("reference_comparison"):
+            compact["reference_comparison"] = result["reference_comparison"]
+        return compact
+    return result
 
 
 def discover_dynamic(root: Path) -> Path | None:
@@ -65,17 +106,22 @@ def infer_dynamic_split(root: Path, all_scenarios: list[str]) -> tuple[list[str]
     raise SystemExit("cannot infer Dynamic ROM split; pass --train and --validation")
 
 
-def run_script(script: str, args: list[str], timeout: int) -> dict:
+def run_script(
+    script: str, args: list[str], timeout: int,
+    result_path: Path | None = None,
+) -> dict:
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / script), *args],
         capture_output=True, text=True, timeout=timeout,
         encoding="utf8", errors="replace",
     )
     text = proc.stdout + proc.stderr
-    try:
-        compact = json.loads(proc.stdout)
-    except Exception:
-        compact = None
+    compact = None
+    if result_path is not None:
+        try:
+            compact = compact_script_result(script, read_result(result_path))
+        except Exception:
+            compact = None
     return {"returncode": proc.returncode, "compact": compact, "report_tail": text[-3000:]}
 
 
@@ -192,14 +238,18 @@ def main() -> None:
     output_path = args.out.resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     script_args.extend(["--out", str(output_path)])
-    execution = run_script(script, script_args, args.timeout)
+    execution = run_script(script, script_args, args.timeout, output_path)
     result = json.loads(output_path.read_text(encoding="utf8")) if output_path.exists() else {}
     comparison = compare_dynamic(result, validation) if package_type == "dynamic" and validation else []
     export = None
     if args.export_dir:
+        export_json = Path(args.export_dir) / "export_result.json"
         export_args = ["--result", str(output_path), "--output-dir", str(args.export_dir),
                        "--kind", package_type, "--package-root", str(package_root)]
-        export_execution = run_script("export_surrogate_package.py", export_args, args.timeout)
+        export_args.extend(["--json-out", str(export_json)])
+        export_execution = run_script(
+            "export_surrogate_package.py", export_args, args.timeout, export_json
+        )
         export = {
             "returncode": export_execution["returncode"],
             "compact": export_execution["compact"],
@@ -216,11 +266,15 @@ def main() -> None:
         "validation": validation if package_type == "dynamic" else None,
         "execution": execution,
         "official_comparison": comparison,
+        "official_comparison_status": (
+            "compared" if any(row.get("status") == "compared" for row in comparison)
+            else "missing" if package_type == "dynamic" and validation else
+            "no_vendor_baseline"
+        ),
         "export": export,
         "result_path": str(output_path),
     }
-    args.out.with_suffix(".run.json").write_text(
-        json.dumps(payload, indent=2, allow_nan=False), encoding="utf8")
+    write_result(args.out.with_suffix(".run.json"), payload)
     portable_model = None
     if export and export.get("returncode") == 0:
         candidate = Path(export["path"]) / "model" / "selected_model.npz"

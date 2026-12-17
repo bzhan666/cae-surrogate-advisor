@@ -9,6 +9,8 @@ from pathlib import Path
 
 import numpy as np
 
+from result_contract import write_result
+
 
 SCHEMA_VERSION = "1.0"
 
@@ -115,6 +117,8 @@ def _export_static(payload: dict, model_dir: Path, model_file: Path | None) -> d
     model = {
         "model_type": "affine_field_basis",
         "input_names": payload.get("input_names", []),
+        "input_ranges": payload.get("input_ranges"),
+        "output_ranges": payload.get("output_ranges"),
         "field_names": field_names,
         "field_sizes": field_sizes,
         "n_points": meta.get("n_points"),
@@ -153,9 +157,11 @@ def _export_lti(payload: dict, model_dir: Path) -> dict:
             "Integrate dx/dt=A*x+B*u exactly per sample using the exported sample "
             "period (ZOH), and return y=C*x+D*u."
         ),
-        "domain_guard": {
-            "policy": "validate_inputs",
-            "note": "Inference is mathematically linear beyond training inputs but validity is only established inside the fitted input/time domain.",
+        "domain_guard": payload.get("domain_guard") or {
+            "policy": "time_domain_only",
+            "source_excitation": "unit_step",
+            "input_ranges": None,
+            "note": "No amplitude input ranges were sampled.",
         },
     }
     _json(model_dir / "selected_model.json", model)
@@ -418,10 +424,14 @@ def main() -> None:
     parser.add_argument("--kind", choices=("auto", "static", "response_surface", "dynamic", "lti", "lpv"), default="auto")
     parser.add_argument("--model-file", type=Path, help="Static basis NPZ when the result JSON has no basis_path")
     parser.add_argument("--package-root", type=Path, help="Source package root; required to embed reusable LPV kernels")
+    parser.add_argument("--json-out", type=Path, help="Structured result file for MCP callers")
     args = parser.parse_args()
-    print(json.dumps(export_package(
+    result = export_package(
         args.result, args.output_dir, args.kind, args.model_file, args.package_root
-    ), allow_nan=False))
+    )
+    if args.json_out:
+        write_result(args.json_out, result)
+    print(json.dumps(result, allow_nan=False))
 
 
 if __name__ == "__main__":

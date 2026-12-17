@@ -37,10 +37,11 @@ def _predict_static(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tu
     raw = np.column_stack([np.asarray(arrays[name]).reshape(-1) for name in names])
     if raw.shape[0] != 1:
         raise ValueError("static field inference expects one input point")
+    evaluated, applicability = _input_domain_guard(model, names, raw, request)
     active = np.asarray(model["active_inputs"], dtype=bool)
     mean = np.asarray(npz["mu_mean"], dtype=float)
     scale = np.asarray(npz["mu_std"], dtype=float)
-    features = (raw[0, active] - mean[active]) / scale[active]
+    features = (evaluated[0, active] - mean[active]) / scale[active]
     if model.get("affine", True):
         features = np.concatenate([[1.0], features])
     field_flat = features @ np.asarray(npz["B"], dtype=float)
@@ -53,7 +54,7 @@ def _predict_static(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tu
         name: field[:, offsets[index]:offsets[index + 1]].tolist()
         for index, name in enumerate(field_names)
     }
-    return field.reshape(1, -1), {"outputs": outputs}
+    return field.reshape(1, -1), {"outputs": outputs, "applicability": applicability}
 
 
 def _poly_features(raw: np.ndarray, degree: int) -> np.ndarray:
@@ -90,6 +91,45 @@ def _uniform_dt(time: np.ndarray, label: str) -> float:
     return dt
 
 
+def _input_domain_guard(
+    model: dict, names: list[str], values: np.ndarray, request: dict,
+) -> tuple[np.ndarray, dict]:
+    ranges = model.get("input_ranges") or {}
+    lower = np.asarray([ranges.get(name, [None, None])[0] for name in names], dtype=float)
+    upper = np.asarray([ranges.get(name, [None, None])[1] for name in names], dtype=float)
+    known = np.isfinite(lower) & np.isfinite(upper)
+    if not known.any():
+        return values, {
+            "status": "unknown",
+            "policy": "not_enforced",
+            "note": "training input ranges were not exported",
+        }
+    outside = np.any(
+        (values[:, known] < lower[known]) | (values[:, known] > upper[known]),
+        axis=1,
+    )
+    applicability = {
+        "status": "in_domain" if not np.any(outside) else "out_of_domain",
+        "policy": "clamp_and_flag",
+        "input_ranges": {
+            name: ranges[name] for index, name in enumerate(names)
+            if known[index] and name in ranges
+        },
+        "outside_steps": int(np.sum(outside)),
+        "outside_fraction": float(np.mean(outside)) if len(outside) else 0.0,
+    }
+    policy = str(request.get("ood_policy", "clamp")).lower()
+    if policy not in ("clamp", "error"):
+        raise ValueError("ood_policy must be 'clamp' or 'error'")
+    if policy == "error" and np.any(outside):
+        raise ValueError("out-of-domain input request; use ood_policy='clamp' to clamp and flag")
+    evaluated = values.copy()
+    if policy == "clamp":
+        for index in np.flatnonzero(known):
+            evaluated[:, index] = np.clip(values[:, index], lower[index], upper[index])
+    return evaluated, applicability
+
+
 def discretize_zoh(a: np.ndarray, b: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
     """Exact zero-order-hold discretization of dx/dt = A*x + B*u."""
     from scipy.linalg import expm
@@ -122,6 +162,7 @@ def _predict_dynamic(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> t
     n_steps = len(u)
     if time is not None and len(time) != n_steps:
         raise ValueError("time and input lengths differ")
+    u, applicability = _input_domain_guard(model, input_names, u, request)
     memory = int(model.get("memory", 1))
     y = np.asarray(request.get("initial_outputs", np.zeros((memory, len(output_names)))), dtype=float)
     if y.ndim != 2 or y.shape[1] != len(output_names):
@@ -142,7 +183,13 @@ def _predict_dynamic(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> t
         prediction.append(value)
         history = np.vstack([history, np.concatenate([value, u[index]])])
     result = np.asarray(prediction)
-    return result, {"output_names": output_names, "outputs": {name: result[:, i].tolist() for i, name in enumerate(output_names)}}
+    return result, {
+        "output_names": output_names,
+        "outputs": {
+            name: result[:, i].tolist() for i, name in enumerate(output_names)
+        },
+        "applicability": applicability,
+    }
 
 
 def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple[np.ndarray, dict]:
@@ -157,6 +204,28 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
     if time.ndim != 1 or len(time) != len(u):
         raise ValueError("time and input lengths differ")
     dt_value = _uniform_dt(time, "time") if len(time) > 1 else 1.0
+    guard = model.get("domain_guard") or {}
+    fitted_time = guard.get("time_range") or []
+    if len(fitted_time) == 2:
+        low, high = map(float, fitted_time)
+        time_outside = (time < low) | (time > high)
+    else:
+        low = high = None
+        time_outside = np.zeros(len(time), dtype=bool)
+    applicability = {
+        "status": "in_domain" if not np.any(time_outside) else "out_of_domain",
+        "policy": "time_domain_flag",
+        "source_excitation": guard.get("source_excitation", "unknown"),
+        "time_range": fitted_time if len(fitted_time) == 2 else None,
+        "request_time_range": [float(time[0]), float(time[-1])] if len(time) else None,
+        "outside_steps": int(np.sum(time_outside)),
+        "input_ranges_enforced": False,
+    }
+    ood_policy = str(request.get("ood_policy", "clamp")).lower()
+    if ood_policy not in ("clamp", "error"):
+        raise ValueError("ood_policy must be 'clamp' or 'error'")
+    if ood_policy == "error" and np.any(time_outside):
+        raise ValueError("request time leaves the identified unit-step response horizon")
     a = np.asarray(npz["A"], dtype=float)
     b = np.asarray(npz["B"], dtype=float)
     c = np.asarray(npz["C"], dtype=float)
@@ -170,7 +239,14 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
         output.append(c @ state + d @ input_value)
         state = ad @ state + bd @ input_value
     result = np.asarray(output)
-    return result, {"output_names": model["output_names"], "outputs": {name: result[:, i].tolist() for i, name in enumerate(model["output_names"])}}
+    return result, {
+        "output_names": model["output_names"],
+        "outputs": {
+            name: result[:, i].tolist()
+            for i, name in enumerate(model["output_names"])
+        },
+        "applicability": applicability,
+    }
 
 
 def _ordered_kernel_keys(input_name: str, parameters: np.ndarray, all_keys: list[str]) -> list[str]:

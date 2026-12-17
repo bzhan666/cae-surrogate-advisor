@@ -346,12 +346,12 @@ def main():
     mcp_ansys = mcp_mod.g0_audit(str(fx["static_rom"]))
     check("mcp g0 ansys subprocess",
           mcp_ansys.get("returncode") == 0
-          and "Static ROM package" in mcp_ansys.get("report_head", ""))
+          and "report_head" not in mcp_ansys)
     mcp_dynamic = mcp_mod.g0_audit(str(fx["dynamic_rom"]))
     check("mcp g0 ansys dynamic scenarios",
           mcp_dynamic.get("kind") == "ansys_twin_builder"
           and mcp_dynamic.get("returncode") == 0
-          and "Dynamic ROM package" in mcp_dynamic.get("report_head", ""))
+          and "report_head" not in mcp_dynamic)
 
     rc, out = run([ansys, "--dir", str(fx["static_rom"])])
     m = re.search(r"affine LOO relL2: max ([0-9.eE+-]+)", out)
@@ -415,6 +415,36 @@ def main():
         and "scipy" in inference_requirements
         and "scikit-learn" not in inference_requirements,
     )
+
+    portable_dynamic_meta = json.loads(
+        (work / "export_dynamic/model/selected_model.json").read_text(encoding="utf8")
+    )
+    ood_input_name = portable_dynamic_meta["input_names"][0]
+    ood_range = portable_dynamic_meta["input_ranges"][ood_input_name]
+    ood_value = float(ood_range[1]) + max(abs(float(ood_range[1])), 1.0)
+    ood_request = {
+        "inputs": {
+            name: (
+                [ood_value, ood_value, ood_value]
+                if name == ood_input_name else
+                [0.0, 0.0, 0.0]
+            )
+            for name in portable_dynamic_meta["input_names"]
+        },
+        "time": [0.0, 0.1, 0.2],
+        "ood_policy": "error",
+    }
+    ood_request_path = work / "dynamic_ood_request.json"
+    ood_request_path.write_text(json.dumps(ood_request), encoding="utf8")
+    ood_rc, ood_out = run([
+        str(work / "export_dynamic/inference/predict.py"),
+        "--package", str(work / "export_dynamic"),
+        "--request", str(ood_request_path),
+    ])
+    check("portable dynamic OOD guard",
+          ood_rc != 0 and "out-of-domain input request" in ood_out
+          and portable_dynamic_meta.get("input_ranges"),
+          f"rc={ood_rc} out={ood_out[-200:]}")
 
     from run_rom_case import compare_dynamic as compare_dynamic_rows
     comparison_rows = compare_dynamic_rows({
@@ -598,6 +628,20 @@ def main():
           and (mcp_rs_g1.get("max_test_relL2") or 0.0) > 0.1,
           f"max {mcp_rs_g1.get('max_test_relL2')}")
 
+    mcp_default_g1 = mcp_mod.g1_linearity(cfg["linear"], timeout=120)
+    default_result_path = Path(mcp_default_g1.get("result_path", ""))
+    default_contract = (
+        json.loads(default_result_path.read_text(encoding="utf8"))
+        if default_result_path.is_file() else {}
+    )
+    check("mcp g1 default output + structured contract",
+          mcp_default_g1.get("verdict") == "EXACT"
+          and default_result_path.is_file()
+          and default_contract.get("schema_version") == "1.0"
+          and default_contract.get("input_ranges")
+          and "report_head" not in mcp_default_g1,
+          f"result={default_result_path.name if default_result_path.name else 'missing'}")
+
     import pyvista as pv
     fa_path = SCRIPTS / "format_adapters.py"
     fa_spec = importlib.util.spec_from_file_location("format_adapters_smoke", fa_path)
@@ -628,7 +672,7 @@ def main():
         mcp_tfrecord = mcp_mod.g0_audit(str(fx["tfrecord"] / "train.tfrecord"))
         check("mcp tfrecord g0 chain",
               mcp_tfrecord["returncode"] == 0
-              and "velocity:" in mcp_tfrecord.get("report_head", ""))
+              and "report_head" not in mcp_tfrecord)
         converted = work / "mcp_tfrecord.npz"
         mcp_convert = mcp_mod.convert_format(
             str(fx["tfrecord"] / "train.tfrecord"),
@@ -678,12 +722,24 @@ def main():
           all("install_commands" in route for route in routes.values())
           and all("primary_packages" in route for route in routes.values())
           and "PhysicsNeMo" in routes["D"]["primary_packages"])
-    export_guard = mcp_mod.compute_ansys_rom(
-        path=str(fx["dynamic_rom"]), export=True,
-    )
+    try:
+        export_guard = mcp_mod.compute_ansys_rom(
+            path=str(fx["dynamic_rom"]), export=True,
+        )
+        export_error = str(export_guard.get("error", ""))
+    except Exception as exc:
+        export_error = str(exc)
     check("mcp export requires explicit output",
-          "explicit output" in export_guard.get("error", "")
-          and "returncode" not in export_guard)
+          "explicit output" in export_error)
+
+    try:
+        missing_g1 = mcp_mod.g1_linearity(str(work / "missing-g1-config.json"))
+        missing_g1_error = str(missing_g1.get("error", ""))
+    except Exception as exc:
+        missing_g1_error = str(exc)
+    check("mcp input validation uses tool error",
+          "config not found" in missing_g1_error
+          and "returncode" not in missing_g1_error)
     mcp_rom = mcp_mod.compute_ansys_rom(
         path=str(fx["dynamic_rom"]), package_type="auto",
         train="scenario1,scenario2", validation="scenario3",
@@ -692,7 +748,9 @@ def main():
     )
     check("mcp compute_ansys_rom auto + portable export",
           mcp_rom.get("returncode") == 0
-          and mcp_rom.get("compact", {}).get("compact", {}).get("selected_deployable") is True
+          and mcp_rom.get("compact", {}).get("selected_deployable") is True
+          and mcp_rom.get("execution_path")
+          and mcp_rom.get("official_comparison_status") == "missing"
           and mcp_rom.get("portable_model")
           and Path(mcp_rom["portable_model"]).is_file(),
           json.dumps(mcp_rom.get("compact", {})))

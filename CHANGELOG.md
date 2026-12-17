@@ -1,5 +1,62 @@
 # Changelog
 
+## v0.13.0 - 2026-12-17（Structured tool contracts and honest applicability guards）
+
+### Fixed
+
+- G1, Ansys ROM, portable export and format adapter subprocesses now write a
+  versioned `--json-out` result file. MCP reads those files instead of parsing
+  `VERDICT` text or tool JSON from stdout. Human-readable terminal output is
+  unchanged for direct CLI users.
+- Portable Static and Dynamic models carry train-only `input_ranges`; inference
+  reports `applicability`, clamps out-of-domain inputs by default, and rejects
+  them with `ood_policy="error"`.
+- LTI metadata no longer claims input-range enforcement that was not sampled.
+  It records the unit-step source excitation and fitted time horizon; portable
+  LTI inference flags or rejects requests outside that horizon.
+- Invalid MCP arguments now use the SDK `ToolError` channel (`isError=true`)
+  instead of returning ordinary `{"error": ...}` dictionaries. Parameter
+  schemas use `Literal` enums for response formats, formats, routes and ROM
+  package types.
+- Successful compact calls no longer include large raw `report_head` evidence
+  from G0, G1 or format conversion; diagnostics remain available on failure and
+  in `response_format="report"`.
+- `_detect` bounds recursive TFRecord discovery and prunes VCS/cache trees.
+- `official_comparison_status` distinguishes `compared`, `missing`, and
+  `no_vendor_baseline` instead of always counting an absent vendor as missing.
+
+### Added
+
+- A shared strict JSON result contract (`scripts/result_contract.py`) with
+  schema validation and finite-number serialization.
+- A real console entry point (`cae-advisor-mcp`) and setuptools package
+  discovery, verified with an isolated `pip install .` build.
+- CI coverage for Python 3.10-3.13, ruff, MCP mypy, read-only workflow
+  permissions, SHA-pinned actions, and a TensorFlow adapter job so TFRecord
+  checks are not silently skipped in the core matrix.
+- Regression coverage for the default G1 output path, structured result
+  contracts, Dynamic OOD rejection, MCP `ToolError` input validation and
+  explicit vendor-comparison status.
+
+### Changed
+
+- `route_specs.py` was renamed to the less collision-prone
+  `cae_route_specs.py`.
+- README documents package installation, the console command, structured MCP
+  contracts and CI behavior.
+
+### Verified
+
+- `python -m compileall -q mcp scripts` passed.
+- `python -m pyflakes mcp scripts` passed with no findings.
+- `python -m ruff check mcp scripts` passed.
+- `python -m mypy mcp` passed with no issues.
+- Full synthetic regression suite: **66/66 PASS**, including structured G1
+  contracts, Dynamic OOD rejection, MCP `ToolError`, portable Dynamic/LTI/LPV
+  inference, TFRecord adapter coverage and Windows re-export overwrite.
+- Isolated wheel build/install passed; the installed `0.13.0` package exposed
+  `cae-advisor-mcp`, resolved bundled scripts and loaded result contract 1.0.
+
 ## v0.12.0 - 2026-12-16（Review follow-up: contract, diagnostics, numerics, CI）
 
 ### Fixed

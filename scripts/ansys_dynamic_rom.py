@@ -11,6 +11,15 @@ from sklearn.linear_model import Ridge
 from sklearn.preprocessing import PolynomialFeatures
 
 from official_rom_header import parse_rom_header
+from result_contract import write_result
+
+
+def named_ranges(names: list[str], values: np.ndarray) -> dict[str, list[float]]:
+    matrix = np.asarray(values, dtype=float)
+    return {
+        name: [float(matrix[:, index].min()), float(matrix[:, index].max())]
+        for index, name in enumerate(names)
+    }
 
 
 def load_scenario(root: Path, name: str) -> dict:
@@ -255,6 +264,12 @@ def main() -> None:
         "validation": validation,
         "input_names": data[train[0]]["u_names"],
         "output_names": names,
+        "input_ranges": named_ranges(data[train[0]]["u_names"], np.vstack([
+            data[name]["u"] for name in train
+        ])),
+        "output_ranges": named_ranges(names, np.vstack([
+            data[name]["y"] for name in train
+        ])),
         "static_affine": static,
         "selected_model": dynamic,
         "selected_deployable": all(v.get("deployable") for v in dynamic["scenarios"].values()),
@@ -263,7 +278,7 @@ def main() -> None:
         "official_roms": official_header(args.root),
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=2, allow_nan=False), encoding="utf8")
+    write_result(args.out, result)
     print(json.dumps({
         "static_affine_max_relL2": max(v["relL2_max"] for v in static["scenarios"].values()),
         "selected_model": selection["selected"],

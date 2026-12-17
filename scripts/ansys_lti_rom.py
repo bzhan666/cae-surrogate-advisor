@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import least_squares
 
+from result_contract import write_result
+
 
 def numeric_table(path: Path) -> np.ndarray:
     rows = []
@@ -162,6 +164,20 @@ def fit_package(package: Path, zero_tolerance: float) -> dict:
         "retained_channels": len(retained),
         "retained_relL2_max": max((row["relL2"] for row in retained), default=None),
         "retained_relL2_mean": float(np.mean([row["relL2"] for row in retained])) if retained else None,
+        "domain_guard": {
+            "policy": "time_domain_only",
+            "source_excitation": "unit_step",
+            "time_range": [
+                min(row["time"][0] for row in rows),
+                max(row["time"][-1] for row in rows),
+            ],
+            "input_ranges": None,
+            "note": (
+                "The fit is identified from unit-step responses; no amplitude "
+                "input ranges were sampled. Validate amplitude separately and "
+                "treat the reported time range as the fitted horizon."
+            ),
+        },
     }
 
 
@@ -173,7 +189,7 @@ def main() -> None:
     args = ap.parse_args()
     result = fit_package(args.package, args.zero_tolerance)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, allow_nan=False), encoding="utf8")
+    write_result(args.out, result)
     print(json.dumps({key: result[key] for key in
                       ("retained_channels", "retained_relL2_max", "retained_relL2_mean")}))
 

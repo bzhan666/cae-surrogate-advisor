@@ -9,6 +9,7 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 from ansys_lti_rom import fit_channel
+from result_contract import write_result
 
 
 def load_step(root: Path, input_name: str, parameter: float) -> tuple[np.ndarray, np.ndarray]:
@@ -377,7 +378,7 @@ def main() -> None:
             comparison[method] = method_metrics
         result["reference_comparison"] = comparison
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, allow_nan=False), encoding="utf8")
+    write_result(args.out, result)
     primary = result.get("state_space_lpv") or result.get("causal_lpv") or {}
     compact = {
         "method": args.method,

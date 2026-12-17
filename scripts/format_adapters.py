@@ -23,6 +23,8 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 
+from result_contract import write_result
+
 
 def _range(a):
     a = np.asarray(a)
@@ -115,6 +117,22 @@ def audit_cgns(path, to_vtu=None):
 
     if to_vtu:
         _save_leaf_export(leaves, to_vtu)
+    return {
+        "format": "cgns",
+        "leaf_count": len(leaves),
+        "total_points": int(total_pts),
+        "total_cells": int(total_cells),
+        "leaves": [
+            {
+                "n_points": int(g.n_points),
+                "n_cells": int(g.n_cells),
+                "point_arrays": sorted(g.point_data.keys()),
+                "cell_arrays": sorted(g.cell_data.keys()),
+            }
+            for g in leaves
+        ],
+        "exports": [str(to_vtu)] if to_vtu else [],
+    }
 
 
 def audit_tfrecord(path, max_records=1, to_npz=None):
@@ -132,9 +150,11 @@ def audit_tfrecord(path, max_records=1, to_npz=None):
     spec = {k: tf.io.FixedLenFeature([], tf.string) for k in fields}
     ds = tf.data.TFRecordDataset(str(path))
     first = {}
+    records_read = 0
     for i, rec in enumerate(ds.take(max_records)):
         ex = tf.io.parse_single_example(rec, spec)
         print(f"  record {i + 1}")
+        records_read += 1
         for k in fields:
             raw = ex[k].numpy()
             if k not in meta.get("features", {}):
@@ -149,6 +169,15 @@ def audit_tfrecord(path, max_records=1, to_npz=None):
     if to_npz:
         np.savez_compressed(to_npz, **first)
         print(f"  written -> {to_npz} ({len(first)} arrays)")
+    return {
+        "format": "tfrecord",
+        "records_read": records_read,
+        "fields": {
+            name: {"shape": list(arr.shape), "dtype": str(arr.dtype)}
+            for name, arr in first.items()
+        },
+        "exports": [str(to_npz)] if to_npz else [],
+    }
 
 
 def audit_d3plot(path, to_npz=None):
@@ -176,6 +205,15 @@ def audit_d3plot(path, to_npz=None):
     if to_npz:
         np.savez_compressed(to_npz, **out)
         print(f"  written -> {to_npz} ({len(out)} arrays)")
+    return {
+        "format": "d3plot",
+        "array_count": len(out),
+        "arrays": {
+            name: {"shape": list(value.shape), "dtype": str(value.dtype)}
+            for name, value in out.items()
+        },
+        "exports": [str(to_npz)] if to_npz else [],
+    }
 
 
 def detect(path):
@@ -202,16 +240,19 @@ def main():
         help="VTU target; multi-leaf meshes write a sibling <stem>_leaves directory",
     )
     ap.add_argument("--to-npz", default=None)
+    ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     fmt = args.format if args.format != "auto" else detect(args.file)
     if fmt is None:
         raise SystemExit(f"cannot detect format for {args.file}; use --format")
     if fmt == "cgns":
-        audit_cgns(args.file, args.to_vtu)
+        result = audit_cgns(args.file, args.to_vtu)
     elif fmt == "tfrecord":
-        audit_tfrecord(args.file, args.max_records, args.to_npz)
+        result = audit_tfrecord(args.file, args.max_records, args.to_npz)
     else:
-        audit_d3plot(args.file, args.to_npz)
+        result = audit_d3plot(args.file, args.to_npz)
+    if args.json_out:
+        write_result(args.json_out, result)
 
 
 if __name__ == "__main__":

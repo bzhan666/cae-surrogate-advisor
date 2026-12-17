@@ -119,6 +119,8 @@ def export_dynamic(result: dict, output_dir: Path) -> dict:
         "model_type": "polynomial_narx",
         "output_names": result["output_names"],
         "input_names": result["input_names"],
+        "input_ranges": result.get("input_ranges"),
+        "output_ranges": result.get("output_ranges"),
         **narx["parameters"],
         "deployable": narx.get("deployable", False),
         "selection": narx.get("selection"),

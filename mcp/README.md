@@ -16,6 +16,9 @@ structured evidence.
 The MCP server never starts training, GPU jobs or commercial solvers. Its scope
 ends at a trained surrogate model package.
 It supports both MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
+Invalid input uses the MCP `ToolError` channel, while an analysis subprocess
+that completed nonzero returns structured evidence with `returncode` and an
+error tail.
 
 ## Token policy
 
@@ -23,6 +26,8 @@ Every tool defaults to compact structured output. Use
 `response_format="report"` only for failure diagnosis or when the user asks for
 raw evidence. `g1_linearity` also caps raw diagnostics to a short head/tail;
 `g0_audit` omits the raw report in compact mode.
+Subprocess tools write strict JSON result files with `--json-out`; MCP reads
+those files and does not scrape verdict text or parse JSON from stdout.
 
 ## Supported audit paths
 
@@ -58,6 +63,13 @@ Use the interpreter that will host the MCP server:
 ```bash
 pip install -r mcp/requirements.txt
 python mcp/cae_advisor_mcp.py
+```
+
+The repository is also installable and provides a console command:
+
+```bash
+pip install .
+cae-advisor-mcp
 ```
 
 The server finds `<skill>/scripts/*.py` relative to `mcp/`, so keep both

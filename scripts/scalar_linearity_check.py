@@ -47,6 +47,8 @@ from pathlib import Path
 
 import numpy as np
 
+from result_contract import named_ranges, numeric_ranges, write_result
+
 
 def _split_row(line, delim=","):
     if ";" in line:
@@ -167,6 +169,7 @@ def main():
                     help="G0 report only; no fit")
     ap.add_argument("--thresh", type=float, default=1e-3)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     t0 = time.time()
     cfg, names, tr, va, ii, oo = load_config(args.config)
@@ -202,6 +205,11 @@ def main():
     if not active.any():
         print("\nVERDICT: N/A - no input varies across the train table; "
               "a parametric response surface is undefined.")
+        write_result(args.json_out, {
+            "kind": "scalar", "verdict": "N/A", "evaluation": "split",
+            "n_train": len(xt), "n_test": len(xv),
+            "input_ranges": named_ranges(in_names, xt), "basis_path": None,
+        })
         return
     Z = (xt[:, active] - mu[active]) / sd[active]
     A = np.column_stack([np.ones(len(xt)), Z]) if affine else Z
@@ -211,6 +219,13 @@ def main():
     if rank < A.shape[1]:
         print("  WARNING: inputs are collinear - some directions are not identifiable")
     if args.audit:
+        write_result(args.json_out, {
+            "kind": "scalar", "verdict": "AUDIT_ONLY",
+            "evaluation": "split", "n_train": len(xt), "n_test": len(xv),
+            "design_rank": rank, "condition_number": float(np.linalg.cond(A)),
+            "input_ranges": named_ranges(in_names, xt), "basis_path": None,
+        })
+    if args.audit:
         lo, hi = xt.min(axis=0), xt.max(axis=0)
         inside = np.all((xv >= lo - 1e-12) & (xv <= hi + 1e-12), axis=1)
         print(f"validation rows inside train input box: {inside.sum()}/{len(xv)}")
@@ -219,6 +234,12 @@ def main():
     if len(xt) <= A.shape[1]:
         print(f"\nVERDICT: N/A - {len(xt)} train rows cannot identify "
               f"{A.shape[1]} coefficients (need > {A.shape[1]}).")
+        write_result(args.json_out, {
+            "kind": "scalar", "verdict": "N/A", "evaluation": "split",
+            "n_train": len(xt), "n_test": len(xv), "design_rank": rank,
+            "condition_number": float(np.linalg.cond(A)),
+            "input_ranges": named_ranges(in_names, xt), "basis_path": None,
+        })
         return
 
     B, *_ = np.linalg.lstsq(A, yt, rcond=None)
@@ -233,6 +254,12 @@ def main():
     if not nz.any():
         print("\nVERDICT: N/A - all validation outputs are zero; "
               "relative error is undefined.")
+        write_result(args.json_out, {
+            "kind": "scalar", "verdict": "N/A", "evaluation": "split",
+            "n_train": len(xt), "n_test": len(xv), "design_rank": rank,
+            "condition_number": float(np.linalg.cond(A)),
+            "input_ranges": numeric_ranges(xt), "basis_path": None,
+        })
         return
     print("\nTEST evaluation (affine fit | train-mean baseline):")
     fit, bl = [], []
@@ -267,6 +294,22 @@ def main():
             "affine": affine, "active": active.tolist(), "n_inputs": len(ii)}
     np.savez_compressed(out, B=B.astype(np.float32), mu_mean=mu,
                         mu_std=sd, meta=np.array(json.dumps(meta)))
+    write_result(args.json_out, {
+        "kind": "scalar",
+        "evaluation": "split",
+        "verdict": "EXACT" if fmax < args.thresh else "NOT_LINEAR",
+        "max_test_relL2": fmax,
+        "mean_test_relL2": fmean,
+        "baseline_mean": bmean,
+        "baseline_max": bmax,
+        "design_rank": rank,
+        "condition_number": float(np.linalg.cond(A)),
+        "n_train": len(xt),
+        "n_test": len(xv),
+        "input_ranges": named_ranges(in_names, xt),
+        "output_ranges": named_ranges(out_names, yt),
+        "basis_path": str(out.resolve()),
+    })
     print(f"basis -> {out}")
     print(f"total {time.time()-t0:.1f}s")
 
