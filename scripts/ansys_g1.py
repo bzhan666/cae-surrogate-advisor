@@ -257,6 +257,7 @@ def evaluate_response_surface_degree(
     """Evaluate polynomial response surface with per-fold standardization & per-output relL2."""
     n_samples, n_outputs = Y.shape
     is_loo = train_idx is None or val_idx is None
+    eval_indices: np.ndarray
 
     if is_loo:
         preds = np.zeros_like(Y, dtype=np.float64)
