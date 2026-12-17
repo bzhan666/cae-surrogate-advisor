@@ -1,5 +1,62 @@
 # Changelog
 
+## v0.17.0 - 2026-12-17（package-member exporters, fitting split, canonical validation）
+
+### Breaking changes
+
+- The MCP tool `compute_ansys_rom` is removed (it had been a deprecated alias
+  of `fit_surrogate` since v0.16.0). Dynamic/LTI/LPV fits go through
+  `fit_surrogate(route="C", data_dir=..., params="method=dynamic|lti|lpv|auto;...")`.
+  `cae_runner.py` is deleted; the Dynamic/LTI/LPV dispatch now lives in
+  `cae_legacy.py`. The server registers seven tools.
+- Recorded late: the v0.16.0 commit `c8deb97` renamed the `cae_detection`
+  kind `ansys_twin_builder` to `twin_builder_package` and the scripts
+  `ansys_g0_audit.py` to `g0_audit.py` and `ansys_g1.py` to `g1_linearity.py`
+  without a changelog entry. Downstream code matching those strings must be
+  updated.
+- Route fit results now expose one canonical `validation` block:
+  `model["validation"] = {max_rel_l2, mean_rel_l2, max_abs, relative_l2}` and
+  `metrics.validation.*` in the MCP result. The top-level keys
+  `validation_max_relative_l2`, `validation_mean_relative_l2`,
+  `validation_max_absolute_error` and `validation_metrics` were removed; DMD
+  `scenarios.held_out` and ARX scenario rows use `max_rel_l2` / `mean_rel_l2`.
+  The exporter still reads the legacy keys when packaging older fit results.
+
+### Fixed
+
+- `export_surrogate_package.py` and `export_rom_model.py` used bare top-level
+  imports, so importing them as package members succeeded but calling
+  `export_package(...)` raised `ModuleNotFoundError`. Both now use dual-mode
+  imports, and the smoke test calls the exporter as a package member instead
+  of only importing it.
+- Route B RBF interpolation used a fixed `1e-12` ridge. It now defaults to
+  `ridge="auto"` (`1e-10` when the kernel condition number exceeds `1e10`,
+  otherwise `1e-12`) and records `ridge` / `ridge_selection` in the model.
+
+### Changed
+
+- DMD `rank` defaults to the energy threshold `0.999`. An integer `>= 1` or
+  `-1` (all modes) must be passed explicitly; the model records
+  `rank_selection` (`energy` / `explicit` / `all_modes`).
+- `cae_fitting.py` (907 lines) is now the `fit_surrogate` entry only. Shared
+  parameter, subprocess and export helpers moved to `cae_fit_common.py`, the
+  ARX fit to `cae_arx.py`, and the Dynamic/LTI/LPV dispatch to
+  `cae_legacy.py`.
+- Ephemeral `fit_surrogate` output (no `output`) is flagged
+  `ephemeral: true, cleanup: "caller"` on success; failed runs are still
+  removed. Route D/F deferral text no longer hardcodes a version number.
+- README, SKILL.md and the package README document the seven tools, the new
+  modules and the output ownership contract.
+
+### Verified
+
+- Full synthetic regression: **105/105 PASS** (exporter called as a package
+  member, canonical validation keys, DMD energy rank, adaptive RBF ridge,
+  ephemeral cleanup contract on success and failure, explicit output
+  containment).
+- `compileall`, `pyflakes`, `ruff` and `mypy` (45 source files) pass; the
+  wheel installs and imports all seven tools.
+
 ## v0.16.0 - 2026-12-17（Route A/B/C/E execution layer）
 
 ### Added
