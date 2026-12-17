@@ -17,6 +17,7 @@ class RouteSpec:
     install: str
     docker_needed: bool = False
     docker_image: str | None = None
+    reference_tutorials: tuple[str, ...] = ()
 
 
 ROUTE_SPECS: dict[str, RouteSpec] = {
@@ -53,6 +54,10 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         ),
         architecture="POD + RBF/Kriging/MLP coefficient regression",
         install="pip install ezyrb",
+        reference_tutorials=(
+            "https://github.com/mathLab/EZyRB/blob/master/tutorials/tutorial-1.ipynb",
+            "https://github.com/mathLab/EZyRB/blob/master/tutorials/tutorial-2.ipynb",
+        ),
     ),
     "C": RouteSpec(
         min_packages=("numpy", "PyDMD"),
@@ -72,6 +77,11 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         ),
         architecture="DMD / Koopman modal decomposition + time continuation",
         install="pip install pydmd",
+        reference_tutorials=(
+            "https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial1",
+            "https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial7",
+            "https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial10",
+        ),
     ),
     "D": RouteSpec(
         min_packages=("numpy", "torch", "PhysicsNeMo"),
@@ -111,6 +121,9 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         ),
         architecture="scalar response surface (kriging / XGBoost)",
         install="pip install smt",
+        reference_tutorials=(
+            "https://github.com/SMTorg/smt/blob/master/tutorial/PODI/SMT_PODI_tutorial.ipynb",
+        ),
     ),
     "F": RouteSpec(
         min_packages=("numpy", "pyMOR"),
@@ -130,11 +143,14 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         ),
         architecture="projection ROM (POD-Galerkin + hyper-reduction)",
         install="pip install pymor",
+        reference_tutorials=(
+            "https://docs.pymor.org/latest/getting_started.html",
+        ),
     ),
 }
 
 
-def _derived_views() -> tuple[dict, dict, dict, dict, dict, dict, dict]:
+def _derived_views() -> tuple[dict, dict, dict, dict, dict, dict, dict, dict]:
     requirements = {
         route: {
             "min": list(spec.min_packages),
@@ -174,9 +190,13 @@ def _derived_views() -> tuple[dict, dict, dict, dict, dict, dict, dict]:
         if spec.docker_image:
             detail["docker_image"] = spec.docker_image
         details[route] = detail
+    tutorials = {
+        route: list(spec.reference_tutorials)
+        for route, spec in ROUTE_SPECS.items()
+    }
     return (
         requirements, libraries, primary_packages, alternative_packages,
-        recipes, architectures, details,
+        recipes, architectures, details, tutorials,
     )
 
 
@@ -188,4 +208,5 @@ def _derived_views() -> tuple[dict, dict, dict, dict, dict, dict, dict]:
     ROUTE_IMPLEMENTATION_RECIPES,
     ROUTE_ARCHITECTURE,
     ROUTE_LIBRARIES_DETAIL,
+    ROUTE_REFERENCE_TUTORIALS,
 ) = _derived_views()

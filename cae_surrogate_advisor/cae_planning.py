@@ -17,6 +17,7 @@ from .cae_route_specs import (
     ROUTE_IMPLEMENTATION_RECIPES,
     ROUTE_LIBRARIES_DETAIL,
     ROUTE_PRIMARY_PACKAGES,
+    ROUTE_REFERENCE_TUTORIALS,
 )
 from .cae_runtime import LIBRARY_SPECS, installed, route_feasibility, scripts_dir
 
@@ -556,8 +557,22 @@ def plan_training_impl(
         if training_entrypoint
         else None
     )
-    commands = {}
-    if entrypoint_path and entrypoint_path.exists():
+    commands: dict[str, Any] = {}
+    if route in ("A", "B", "C", "E"):
+        commands["mcp"] = {
+            "tool": "fit_surrogate",
+            "arguments": {
+                "route": route,
+                "data_dir": str(resolve_data_root(cfg_path, cfg)),
+                "export_formats": "onnx",
+            },
+            "note": (
+                "dataset layout: train/inputs.csv + outputs.csv (+time.csv) "
+                "or samples.npz, optional validation/; "
+                "loaders/twin_builder_exports.py converts producer exports"
+            ),
+        }
+    elif route == "D" and entrypoint_path and entrypoint_path.exists():
         case_dir = cfg_path.parent
         docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
             "docker_image",
@@ -579,6 +594,13 @@ def plan_training_impl(
             ],
         }
 
+    if route in ("A", "B", "C", "E"):
+        executable = True
+    elif route == "D":
+        executable = bool(commands)
+    else:
+        executable = False
+
     gaps = []
     if availability["install_commands"]:
         gaps.append(
@@ -596,10 +618,15 @@ def plan_training_impl(
         gaps.append("training sample count could not be established")
     if n_params is None:
         gaps.append("input-parameter dimension could not be established")
-    if route != "A" and not commands:
+    if route == "D" and not commands:
         gaps.append(
             "training entrypoint was not provided or does not exist; "
             "no executable command was generated"
+        )
+    if route == "F":
+        gaps.append(
+            "route F is plan-only: projection ROM needs the pyMOR solver "
+            "environment; no MCP fitter is provided"
         )
     return {
         "route": route,
@@ -641,6 +668,8 @@ def plan_training_impl(
             }
         ),
         "commands": commands,
+        "executable": executable,
+        "reference_tutorials": ROUTE_REFERENCE_TUTORIALS[route],
         "docker_needed": bool(
             ROUTE_LIBRARIES_DETAIL[route]["docker_needed"] and not gpu
         ),

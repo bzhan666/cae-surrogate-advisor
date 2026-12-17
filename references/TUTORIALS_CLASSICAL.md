@@ -14,8 +14,8 @@ KNN / RadiusNeighbors; workflow = fit() -> predict() -> test_error().
 
 | Tutorial | Teaches |
 |---|---|
-| tutorial-1 | Simple ROM for heat conduction (POD + RBF) - best first read |
-| tutorial-2 | Sweep Reduction x Approximation combos on Navier-Stokes 2D - do your method selection exactly like this |
+| [tutorial-1](https://github.com/mathLab/EZyRB/blob/master/tutorials/tutorial-1.ipynb) | Simple ROM for heat conduction (POD + RBF) - best first read |
+| [tutorial-2](https://github.com/mathLab/EZyRB/blob/master/tutorials/tutorial-2.ipynb) | Sweep Reduction x Approximation combos on Navier-Stokes 2D - do your method selection exactly like this |
 | tutorial-3 | Neural-Network Shifted POD (nnPOD) |
 | tutorial-4 | multiROM: aggregate several ROM predictions |
 | tutorial-5 | ANN vs RBF ROM comparison on a thermal dataset |
@@ -24,7 +24,7 @@ KNN / RadiusNeighbors; workflow = fit() -> predict() -> test_error().
 
 | Tutorial | Relevance to CAE field surrogates |
 |---|---|
-| `PODI/SMT_PODI_tutorial.ipynb` | **PODI = POD + Interpolation with global/local basis - SMT's built-in field ROM**, directly the Route B workflow |
+| [`tutorial/PODI/SMT_PODI_tutorial.ipynb`](https://github.com/SMTorg/smt/blob/master/tutorial/PODI/SMT_PODI_tutorial.ipynb) | **PODI = POD + Interpolation with global/local basis - SMT's built-in field ROM**, directly the Route B workflow |
 | PCE notebooks | Polynomial chaos + Sobol indices (UQ on parameters) |
 | `MultiFi/SMT_MFK_tutorial.ipynb` and variants | **Multi-fidelity GP** (coarse mesh vs fine mesh!), nested/non-nested DOE, adaptive sampling |
 | `SBO/` EGO notebooks | Bayesian optimization - budget-efficient FE sampling |
@@ -35,7 +35,7 @@ KNN / RadiusNeighbors; workflow = fit() -> predict() -> test_error().
 
 | Resource | Relevance |
 |---|---|
-| docs.pymor.org "Getting started" + demo gallery | POD, greedy reduced basis, instationary problems; also **neural-network ROM reductors** |
+| [docs.pymor.org "Getting started"](https://docs.pymor.org/latest/getting_started.html) + demo gallery | POD, greedy reduced basis, instationary problems; also **neural-network ROM reductors** |
 | arXiv paper "Data-Driven Model Order Reduction with pyMOR" | Formal overview of the algorithm menu |
 | GitHub `docs/` is the Sphinx SOURCE tree - read rendered docs at docs.pymor.org instead | |
 
@@ -46,13 +46,13 @@ sampling planning, or FEM-toolkit bindings (FEniCS/deal.II wrappers).
 
 | Tutorial | Relevance to CAE dynamics |
 |---|---|
-| tutorial-1/2 | Basic + advanced DMD on real data - first read |
+| [tutorial-1](https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial1) / [tutorial-2](https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial2) | Basic + advanced DMD on real data - first read |
 | tutorial-3 (MrDMD) | Multi-resolution DMD for **transient phenomena** (crash-like signals) |
 | tutorial-5 (FbDMD) | Forward-backward DMD for CFD model analysis |
 | tutorial-6 (HODMD) | Higher-order DMD on scalar time series |
-| tutorial-7 (DMDc) | DMD **with control** - fits actuated systems (cylinder flows) |
+| [tutorial-7](https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial7) (DMDc) | DMD **with control** - fits actuated systems (cylinder flows) |
 | tutorial-9 (SpDMD) | Sparsity-promoting mode selection |
-| tutorial-10 (**ParametricDMD**) | **Parametric DMD - the surrogate version of DMD** |
+| [tutorial-10](https://github.com/PyDMD/PyDMD/tree/master/tutorials/tutorial10) (**ParametricDMD**) | **Parametric DMD - the surrogate version of DMD** |
 | tutorial-15 (PiDMD) | **Physics-informed DMD** (manifold enforcement) |
 | tutorial-17 (EDMD) / 18 (LANDO) | Koopman nonlinear extension / nonlinear system modeling |
 | tutorial-20 (mrCOSTS) | Multi-scale decomposition of real noisy data |

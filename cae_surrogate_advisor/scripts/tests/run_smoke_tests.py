@@ -126,6 +126,7 @@ def main():
             mcp_mod.ROUTE_IMPLEMENTATION_RECIPES[route] == list(spec.implementation_recipe),
             mcp_mod.ROUTE_ARCHITECTURE[route] == spec.architecture,
             mcp_mod.ROUTE_LIBRARIES_DETAIL[route] == detail,
+            mcp_mod.ROUTE_REFERENCE_TUTORIALS[route] == list(spec.reference_tutorials),
         ))
     route_frozen = False
     try:
@@ -1179,6 +1180,19 @@ def main():
     check("mcp plan goal schema matches G3 model routing",
           plan_stress.get("goal") == "stress"
           and "MGN local message passing" in plan_stress.get("goal_guidance", ""))
+    plan_b = mcp_mod.plan_training(cfg["linear"], route="B")
+    check("mcp plan B is executable without entrypoint",
+          plan_b.get("executable") is True
+          and plan_b["commands"].get("mcp", {}).get("tool") == "fit_surrogate"
+          and plan_b["commands"]["mcp"]["arguments"].get("route") == "B"
+          and plan_b["commands"]["mcp"]["arguments"].get("data_dir")
+          and plan_b.get("reference_tutorials"))
+    plan_f = mcp_mod.plan_training(cfg["linear"], route="F")
+    check("mcp plan F is plan-only",
+          plan_f.get("executable") is False
+          and plan_f["commands"] == {}
+          and plan_f.get("reference_tutorials")
+          and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
     entrypoint = work / "train & echo unsafe.py"
     entrypoint.write_text("# test-only training entrypoint\n", encoding="utf8")
     plan_with_entry = mcp_mod.plan_training(
