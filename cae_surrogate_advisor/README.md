@@ -12,7 +12,7 @@ structured evidence.
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
 | `plan_training(...)` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call | none |
 | `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E and export a portable package | writes the fit and package directories; ephemeral when `output=""` |
-| `compute_ansys_rom(...)` | Deprecated alias of `fit_surrogate` for Dynamic/LTI/LPV | writes JSON and optional portable model package |
+| `export_surrogate(result, output, ...)` | Package an existing fit-result pair; optional ONNX/PyTorch graphs | writes the requested package directory |
 
 The MCP server never starts training, GPU jobs or commercial solvers. Its scope
 ends at a trained surrogate model package.
@@ -50,7 +50,14 @@ those files and does not scrape verdict text or parse JSON from stdout.
   EZyRB, PyDMD, SMT or pyMOR), then `export_surrogate_package.py` runs
   immediately. Datasets follow one layout: `train/inputs.csv + outputs.csv
   (+time.csv)` or `samples.npz`, optional `validation/`, plus `inputs.json`,
-  `outputs.json` and `ports.json`.
+  `outputs.json` and `ports.json`. Output ownership: with `output` given,
+  every artefact (`route_<method>/`, `surrogate_package_<method>/`) stays
+  under that directory; without `output`, the server uses a `cae_fit_*` temp
+  directory, marks the result `ephemeral: true` with `cleanup: "caller"` and
+  keeps a successful fit for the caller to pick up, removing only failed
+  runs itself (`cleanup: "server"` on failure). Route C Dynamic/LTI/LPV go
+  through `run_rom_case.py`;
+  `compute_ansys_rom` was the former alias and has been removed.
 - `cae_surrogate_advisor/scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
   Dynamic splits from official `learnCases`, performs training-only Dynamic
   model-zoo selection, fits a compact open-source model, writes `.run.json` +

@@ -38,7 +38,7 @@ tools instead of recreating commands:
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
 | `plan_training` | route-specific open-source implementation plan |
 | `fit_surrogate` | fit routes A/B/C/E from a dataset directory and export |
-| `compute_ansys_rom` | deprecated alias of `fit_surrogate` |
+| `export_surrogate` | package an existing fit result; optional ONNX/PyTorch graphs |
 
 All MCP tools default to **compact output** for token efficiency. Pass
 `response_format="report"` only when a failure needs diagnosis or the user
@@ -86,16 +86,17 @@ without one, `commands` is `{}`. Route F is plan-only with
   uncertainty before deployment.
 - Vendor headers: `loaders/official_rom_header.py`.
 - Embedded AEDT datasets: `loaders/twin_builder_exports.py`.
-- Unified MCP dispatch: `fit_surrogate` (the `compute_ansys_rom` name stays
-  as a deprecated alias for one release). Routes A/B/C/E run a per-route
+- Unified MCP dispatch: `fit_surrogate`. Routes A/B/C/E run a per-route
   subprocess fitter and export immediately; Route D training is deferred and
-  Route F has no fitter.
+  Route F has no fitter. Without `output`, a successful fit is kept in a
+  temp directory and flagged `cleanup: "caller"`; the caller decides whether
+  to keep or remove it.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
 - Portable deliverable: `export_surrogate_package.py` (model, inference,
   metadata, validation and reports). LTI additionally retains a Modelica block.
   `--export-formats onnx,torch` adds validated derived graphs under `export/`.
 - Standalone derived export: the `export_surrogate` MCP tool accepts any
-  array-only fit-result contract without going through `compute_ansys_rom`.
+  array-only fit-result contract without going through `fit_surrogate`.
 
 ## Route selection and model discovery
 

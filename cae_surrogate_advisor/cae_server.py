@@ -31,7 +31,6 @@ from .cae_route_specs import (
     ROUTE_SPECS,
     RouteSpec,
 )
-from .cae_runner import compute_ansys_rom
 from .cae_runtime import (
     LIBRARY_SPECS,
     route_feasibility,
@@ -668,7 +667,7 @@ def export_surrogate(
 
 TOOLS = [
     env_probe, g0_audit, g1_linearity, convert_format,
-    plan_training, fit_surrogate, compute_ansys_rom, export_surrogate,
+    plan_training, fit_surrogate, export_surrogate,
 ]
 
 if mcp is not None:

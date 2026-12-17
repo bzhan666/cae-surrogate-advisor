@@ -28,16 +28,20 @@ primary recommendation for geometry-varying / high-rank / strongly nonlinear
 datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
 explicitly unverified fallback when that skill is unavailable.
 
-## MCP tools (8)
+## MCP tools (7)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
-`fit_surrogate`, `compute_ansys_rom` (deprecated alias), `export_surrogate`
+`fit_surrogate`, `export_surrogate`
 
 ## Fitting
 
 `fit_surrogate(route=..., data_dir=...)` runs the matching route fitter in a
 subprocess, so the MCP process never imports EZyRB, PyDMD, SMT or pyMOR, and
-exports the result immediately. Datasets follow one layout:
+exports the result immediately. Without `output` the fit is written to a
+temporary directory and flagged `ephemeral: true, cleanup: "caller"`: a
+successful fit is a deliverable and is not deleted by the server; a failed
+one is removed automatically and reported with `cleanup: "server"`. Datasets
+follow one layout:
 `train/inputs.csv + outputs.csv (+time.csv)` or `samples.npz`, an optional
 `validation/` directory, and `inputs.json`, `outputs.json`, `ports.json`.
 `scripts/loaders/twin_builder_exports.py` converts producer exports to this
@@ -71,12 +75,14 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `cae_surrogate_advisor/cae_server.py` | eight-tool registration, tool schemas and response shaping |
+| `cae_surrogate_advisor/cae_server.py` | seven-tool registration, tool schemas and response shaping |
 | `cae_surrogate_advisor/cae_detection.py` | bounded, exception-safe dataset and format detection |
 | `cae_surrogate_advisor/cae_route_specs.py` | frozen RouteSpec single source of truth |
 | `cae_surrogate_advisor/cae_planning.py` | data-driven route resolution and training plans |
-| `cae_surrogate_advisor/cae_fitting.py` | route A/B/C/E fitter dispatch and portable export |
-| `cae_surrogate_advisor/cae_runner.py` | Dynamic/LTI/LPV execution contract |
+| `cae_surrogate_advisor/cae_fitting.py` | `fit_surrogate` entry: validation, library probe, output ownership |
+| `cae_surrogate_advisor/cae_fit_common.py` | shared fitter parameters, subprocess runner, export and metrics contract |
+| `cae_surrogate_advisor/cae_arx.py` | Route C ARX in-process fit and rollout validation |
+| `cae_surrogate_advisor/cae_legacy.py` | Dynamic/LTI/LPV dispatch through `run_rom_case.py` |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 | `scripts/route_fits/` | per-route subprocess fitters (numpy/EZyRB/PyDMD/SMT) |
@@ -105,6 +111,9 @@ cae-advisor-mcp
 ```
 
 The package install includes the executable scripts used by the MCP server.
+Setuptools never prunes `build/`: after a release that renamed or removed
+modules, delete a stale `build/` directory before building a wheel from the
+same checkout, or the old modules are packaged next to the new ones.
 
 ## Test
 
@@ -112,9 +121,9 @@ The package install includes the executable scripts used by the MCP server.
 python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py
 ```
 
-CI runs compile, pyflakes, ruff and MCP type checks on Python 3.10-3.13 for
-Linux and Windows. A separate Ubuntu adapter job installs TensorFlow so
-TFRecord coverage is not skipped.
+CI runs compile, pyflakes, ruff and mypy over the whole package on Python
+3.10-3.13 for Linux and Windows. A separate Ubuntu adapter job installs
+TensorFlow so TFRecord coverage is not skipped.
 
 ## License
 

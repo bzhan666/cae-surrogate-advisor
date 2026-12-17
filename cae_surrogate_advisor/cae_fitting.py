@@ -9,7 +9,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from . import cae_runtime
 from .cae_arx import fit_arx
@@ -129,13 +129,17 @@ def fit_surrogate(
     except (ValueError, OSError) as exc:
         if ephemeral:
             shutil.rmtree(out_root, ignore_errors=True)
-        return {
+        failure: dict[str, Any] = {
             "route": route,
             "method": method,
             "status": "error",
             "error": str(exc),
             "fit_dir": None if ephemeral else str(fit_dir),
         }
+        if ephemeral:
+            failure["ephemeral"] = True
+            failure["cleanup"] = "server"
+        return failure
     result["route"] = route
     if route == "C":
         result["method"] = method
@@ -147,6 +151,7 @@ def fit_surrogate(
         shutil.rmtree(out_root, ignore_errors=True)
         result["fit_dir"] = None
         result["package_dir"] = None
+        result["cleanup"] = "server"
     if result.get("status") != "ok":
         tail = str(result.pop("report_tail", "") or "")
         if tail:

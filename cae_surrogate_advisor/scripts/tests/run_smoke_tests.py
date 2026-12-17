@@ -157,9 +157,9 @@ def main():
         failed_g1 = mcp_mod.g1_linearity(
             cfg["linear"], output=str(work / "failed_g1_basis.npz")
         )
-        failed_rom = mcp_mod.compute_ansys_rom(
-            path=str(fx["dynamic_rom"]),
-            output=str(work / "failed_rom_result.json"),
+        failed_rom = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["dynamic_rom"]),
+            params="method=dynamic", output=str(work / "failed_rom"),
         )
     finally:
         cae_runtime.cae_runtime_run = original_run
@@ -170,7 +170,7 @@ def main():
         and "diagnostic boom" in failed_g1.get("report_head", ""),
     )
     check(
-        "mcp compute failure compact keeps error_tail",
+        "mcp fit failure compact keeps error_tail",
         failed_rom.get("returncode") == 1
         and "diagnostic boom" in failed_rom.get("error_tail", "")
         and "report_tail" not in failed_rom,
@@ -1282,14 +1282,36 @@ def main():
           and all("primary_packages" in route for route in routes.values())
           and "PhysicsNeMo" in routes["D"]["primary_packages"])
     try:
-        export_guard = mcp_mod.compute_ansys_rom(
-            path=str(fx["dynamic_rom"]), export=True,
+        ephemeral_fail = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["dynamic_rom"]),
+            params="method=dynamic",
         )
-        export_error = str(export_guard.get("error", ""))
+        ephemeral_rom = mcp_mod.fit_surrogate(
+            route="A", data_dir=str(fx["route_a_affine"]),
+        )
     except Exception as exc:
-        export_error = str(exc)
-    check("mcp export requires explicit output",
-          "explicit output" in export_error)
+        ephemeral_fail = {"error": str(exc)}
+        ephemeral_rom = {"error": str(exc)}
+    check("mcp fit_surrogate ephemeral failure is cleaned by the server",
+          ephemeral_fail.get("status") == "error"
+          and ephemeral_fail.get("ephemeral") is True
+          and ephemeral_fail.get("cleanup") == "server"
+          and ephemeral_fail.get("fit_dir") is None
+          and "cannot infer Dynamic ROM split" in ephemeral_fail.get("error_tail", ""),
+          json.dumps(ephemeral_fail)[:300])
+    ephemeral_root = Path(str(ephemeral_rom.get("fit_dir") or "")).parent
+    check("mcp fit_surrogate ephemeral export is flagged for caller cleanup",
+          ephemeral_rom.get("status") == "ok"
+          and ephemeral_rom.get("ephemeral") is True
+          and ephemeral_rom.get("cleanup") == "caller"
+          and ephemeral_root.name.startswith("cae_fit_")
+          and ephemeral_root.is_dir()
+          and Path(str(ephemeral_rom.get("package_dir"))).is_dir(),
+          json.dumps(ephemeral_rom.get("metrics", {}))[:300])
+    if ephemeral_root.name.startswith("cae_fit_"):
+        shutil.rmtree(ephemeral_root, ignore_errors=True)
+        check("mcp ephemeral cleanup contract lets the caller remove the fit",
+              not ephemeral_root.exists())
 
     try:
         missing_g1 = mcp_mod.g1_linearity(str(work / "missing-g1-config.json"))
@@ -1300,48 +1322,45 @@ def main():
           "config not found" in missing_g1_error
           and "returncode" not in missing_g1_error)
     try:
-        bad_rom = mcp_mod.compute_ansys_rom(
-            str(fx["dynamic_rom"]), degree=0, output=str(work / "bad_rom.json"),
+        bad_rom = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["dynamic_rom"]),
+            params="method=dynamic;degree=0", output=str(work / "bad_rom"),
         )
         bad_rom_error = str(bad_rom.get("error", ""))
     except Exception as exc:
         bad_rom_error = str(exc)
     check(
-        "mcp compute numeric parameter guard",
+        "mcp fit_surrogate numeric parameter guard",
         "degree must be between 1 and 8" in bad_rom_error
         and "returncode" not in bad_rom_error,
     )
-    mcp_rom = mcp_mod.compute_ansys_rom(
-        path=str(fx["dynamic_rom"]), package_type="auto",
-        train="scenario1,scenario2", validation="scenario3",
-        degree=2, memory=1, model_selection="auto", alpha=1e-6,
-        export=True, output=str(work / "mcp_rom_result.json"),
+    mcp_rom = mcp_mod.fit_surrogate(
+        route="C", data_dir=str(fx["dynamic_rom"]),
+        params=(
+            "method=auto;train=scenario1,scenario2;validation=scenario3;"
+            "degree=2;memory=1;model_selection=auto;alpha=1e-6"
+        ),
+        output=str(work / "mcp_rom"),
     )
-    check("mcp compute_ansys_rom auto + portable export",
-          mcp_rom.get("returncode") == 0
-          and mcp_rom.get("compact", {}).get("selected_deployable") is True
-          and mcp_rom.get("execution_path")
-          and mcp_rom.get("official_comparison_status") == "missing"
-          and mcp_rom.get("portable_model")
-          and Path(mcp_rom["portable_model"]).is_file(),
-          json.dumps(mcp_rom.get("compact", {})))
-    export_package_dir = Path(mcp_rom["export_dir"])
-    check("mcp export package layout has no sidecar",
-          not (export_package_dir / "export_result.json").exists()
+    check("mcp fit_surrogate auto + portable export",
+          mcp_rom.get("status") == "ok"
+          and mcp_rom.get("deployable") is True
+          and mcp_rom.get("exported") is True
+          and mcp_rom.get("package_dir")
+          and Path(mcp_rom["package_dir"], "metadata", "manifest.json").is_file()
+          and Path(mcp_rom["package_dir"], "model", "selected_model.npz").is_file()
+          and mcp_rom.get("metrics", {}).get("official_comparison_status") == "missing",
+          json.dumps(mcp_rom.get("metrics", {}))[:300])
+    export_package_dir = Path(mcp_rom["package_dir"])
+    output_root = (work / "mcp_rom").resolve()
+    check("mcp fit_surrogate explicit output keeps artefacts under output root",
+          "ephemeral" not in mcp_rom
+          and Path(mcp_rom["fit_dir"]).resolve().is_relative_to(output_root)
+          and export_package_dir.resolve().is_relative_to(output_root)
+          and not (work / "mcp_rom.run.json").exists()
+          and not (export_package_dir / "export_result.json").exists()
           and (export_package_dir / "metadata" / "manifest.json").is_file(),
           str(sorted(item.name for item in export_package_dir.iterdir())))
-    no_export = mcp_mod.compute_ansys_rom(
-        path=str(fx["dynamic_rom"]), package_type="auto",
-        train="scenario1,scenario2", validation="scenario3",
-        degree=2, memory=1, model_selection="auto", alpha=1e-6,
-        output=str(work / "mcp_rom_noexport.json"),
-    )
-    check("mcp compute_ansys_rom without export stays clean",
-          no_export.get("returncode") == 0
-          and no_export.get("exports") == {}
-          and no_export.get("portable_model") is None
-          and no_export.get("export_dir") is None,
-          json.dumps(no_export)[:300])
     mcp_export = mcp_mod.export_surrogate(
         result=dynamic_run["result_path"],
         output=str(work / "mcp_export_dynamic"),
@@ -1387,11 +1406,11 @@ def main():
         registered = [
             tool.name for tool in asyncio.run(mcp_mod.mcp.list_tools())
         ]
-        check("mcp server registers eight tools",
+        check("mcp server registers seven tools",
               registered == [
                   "env_probe", "g0_audit", "g1_linearity",
                   "convert_format", "plan_training", "fit_surrogate",
-                  "compute_ansys_rom", "export_surrogate",
+                 "export_surrogate",
               ])
 
     if not have_scipy:
