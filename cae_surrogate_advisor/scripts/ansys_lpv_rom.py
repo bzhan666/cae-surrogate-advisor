@@ -7,9 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from ansys_lti_rom import fit_channel
-from result_contract import write_result
 from scipy.interpolate import PchipInterpolator
+
+try:
+    from .ansys_lti_rom import fit_channel
+    from .result_contract import write_result
+except ImportError:
+    from ansys_lti_rom import fit_channel  # type: ignore[no-redef]
+    from result_contract import write_result  # type: ignore[no-redef]
 
 
 def load_step(root: Path, input_name: str, parameter: float) -> tuple[np.ndarray, np.ndarray]:

@@ -54,8 +54,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from result_contract import numeric_ranges, write_result
 from scipy.spatial import cKDTree
+
+try:
+    from .result_contract import numeric_ranges, write_result
+except ImportError:
+    from result_contract import numeric_ranges, write_result  # type: ignore[no-redef]
 
 pv: Any
 

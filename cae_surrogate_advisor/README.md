@@ -63,11 +63,12 @@ pip install lasso-python     # d3plot
 Use the interpreter that will host the MCP server:
 
 ```bash
-    pip install -r cae_surrogate_advisor/requirements.txt
-    python -m cae_surrogate_advisor.cae_server
+pip install -r cae_surrogate_advisor/requirements.txt
+python -m cae_surrogate_advisor.cae_server
 ```
 
-The repository is also installable and provides a console command:
+For normal client registration, install the package so the console entry point
+is independent of the directory used to start the client:
 
 ```bash
 pip install .
@@ -81,16 +82,17 @@ The importable implementation is `cae_surrogate_advisor.cae_server`. Internally,
 tool registration is separated from detection, route planning, runtime execution
 and PhysicsNeMo discovery. Package modules use relative imports, and
 `cae_runtime.py` is the single subprocess and scripts-location entry point.
+Scripts support direct file execution for CAE workflows and package imports for
+embedded use; their shared imports select the matching form automatically.
 
 ## Register with Codex
 
-Add the absolute path to the active Codex configuration:
+After `pip install .`, use the console entry point in the active Codex
+configuration:
 
 ```toml
 [mcp_servers.cae-surrogate-advisor]
-command = "python"
-args = ["-m", "cae_surrogate_advisor.cae_server"]
-cwd = "C:/absolute/path/to/cae-surrogate-advisor"
+command = "cae-advisor-mcp"
 ```
 
 Point `command` at an interpreter that has `mcp` and the optional analysis
@@ -101,7 +103,7 @@ dependencies installed. Restart Codex after changing the configuration.
 Claude Code:
 
 ```bash
-claude mcp add cae-surrogate-advisor -- python -m cae_surrogate_advisor.cae_server
+claude mcp add cae-surrogate-advisor -- cae-advisor-mcp
 ```
 
 OpenCode:
@@ -111,7 +113,7 @@ OpenCode:
   "mcp": {
     "cae-surrogate-advisor": {
       "type": "local",
-      "command": ["python", "-m", "cae_surrogate_advisor.cae_server"],
+      "command": ["cae-advisor-mcp"],
       "enabled": true
     }
   }

@@ -8,8 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from result_contract import write_result
 from scipy.optimize import least_squares
+
+try:
+    from .result_contract import write_result
+except ImportError:
+    from result_contract import write_result  # type: ignore[no-redef]
 
 
 def numeric_table(path: Path) -> np.ndarray:

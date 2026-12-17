@@ -8,10 +8,15 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from official_rom_header import parse_rom_header
-from result_contract import write_result
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import PolynomialFeatures
+
+try:
+    from .official_rom_header import parse_rom_header
+    from .result_contract import write_result
+except ImportError:
+    from official_rom_header import parse_rom_header  # type: ignore[no-redef]
+    from result_contract import write_result  # type: ignore[no-redef]
 
 
 def named_ranges(names: list[str], values: np.ndarray) -> dict[str, list[float]]:

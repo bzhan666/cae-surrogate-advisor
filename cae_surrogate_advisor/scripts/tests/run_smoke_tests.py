@@ -722,6 +722,21 @@ def main():
               mcp_d3plot["returncode"] != 0
               and bool(mcp_d3plot.get("report_head", "")))
 
+    script_module_names = sorted(
+        path.stem for path in SCRIPTS.glob("*.py") if path.stem != "__init__"
+    )
+    script_modules = [
+        importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
+        for name in script_module_names
+    ]
+    check(
+        "scripts import as package members",
+        len(script_modules) == 18
+        and all(module.__package__ == "cae_surrogate_advisor.scripts"
+                for module in script_modules),
+        f"imported={len(script_modules)}",
+    )
+
     plan = mcp_mod.plan_training(cfg["linear"], route="D")
     check("mcp training plan counts",
           plan["data"]["n_train"] == 12

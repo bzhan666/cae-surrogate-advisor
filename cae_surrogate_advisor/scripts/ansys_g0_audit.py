@@ -27,14 +27,21 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
-from ansys_g1 import (  # noqa: E402
-    evaluate_response_surface_degree,
-    parse_rom_header,
-    poly_design_matrix,
-)
+try:
+    from .ansys_g1 import (
+        evaluate_response_surface_degree,
+        parse_rom_header,
+        poly_design_matrix,
+    )
+except ImportError:
+    HERE = Path(__file__).resolve().parent
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    from ansys_g1 import (  # type: ignore[no-redef]
+        evaluate_response_surface_degree,
+        parse_rom_header,
+        poly_design_matrix,
+    )
 
 
 def natural_key(path):

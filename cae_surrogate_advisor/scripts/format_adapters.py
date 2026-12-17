@@ -22,7 +22,11 @@ from pathlib import Path
 
 import numpy as np
 import pyvista as pv
-from result_contract import write_result
+
+try:
+    from .result_contract import write_result
+except ImportError:
+    from result_contract import write_result  # type: ignore[no-redef]
 
 
 def _range(a):

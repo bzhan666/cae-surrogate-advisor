@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from result_contract import write_result
+
+try:
+    from .result_contract import write_result
+except ImportError:
+    from result_contract import write_result  # type: ignore[no-redef]
 
 SCHEMA_VERSION = "1.0"
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.14.3 - 2026-12-17（Registration and script import consistency）
+
+### Changed
+
+- Recommended installed console entry points for Claude Code and OpenCode
+  registrations so launches do not depend on the client's working directory.
+- Added package/file dual-mode imports to executable scripts. They continue to
+  run by file path while also supporting
+  `import cae_surrogate_advisor.scripts.*`.
+- Cleaned Markdown indentation in the package installation command block and
+  documented the dual execution contract.
+
+### Added
+
+- Regression coverage that imports every executable script as a package member.
+
+### Verified
+
+- `python -m compileall`, `pyflakes`, `ruff` and `mypy` pass across the package.
+- Full synthetic regression suite: **71/71 PASS**.
 ## v0.14.2 - 2026-12-17（Package identity fix）
 
 ### Fixed

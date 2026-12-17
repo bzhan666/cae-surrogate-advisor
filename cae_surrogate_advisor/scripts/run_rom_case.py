@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-from result_contract import read_result, write_result
+try:
+    from .result_contract import read_result, write_result
+except ImportError:
+    from result_contract import read_result, write_result  # type: ignore[no-redef]
 
 SCRIPTS = Path(__file__).resolve().parent
 

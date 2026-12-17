@@ -48,7 +48,11 @@ from pathlib import Path
 
 import numpy as np
 import pyvista as pv
-from result_contract import numeric_ranges, write_result
+
+try:
+    from .result_contract import numeric_ranges, write_result
+except ImportError:
+    from result_contract import numeric_ranges, write_result  # type: ignore[no-redef]
 
 DEFAULT_VOIGT = ["xx", "yy", "zz", "xy", "yz", "xz"]
 

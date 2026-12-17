@@ -37,7 +37,15 @@ import time
 from pathlib import Path
 
 import numpy as np
-from result_contract import named_ranges, numeric_ranges, write_result
+
+try:
+    from .result_contract import named_ranges, numeric_ranges, write_result
+except ImportError:
+    from result_contract import (  # type: ignore[no-redef]
+        named_ranges,
+        numeric_ranges,
+        write_result,
+    )
 
 
 def natural_key(path: str):
