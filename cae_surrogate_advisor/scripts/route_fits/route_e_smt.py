@@ -1,0 +1,207 @@
+"""Route E fitter: quadratic polynomial response surface via SMT.
+
+SMT's QP is fitted on the active inputs; the exported contract expands the
+term set to all inputs (inactive columns get exponent 0 and scale 1) so a
+plain NumPy polynomial can reproduce the prediction.  SMT is imported inside
+``fit`` so the MCP process never loads it.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import numpy as np
+
+try:
+    from ..export_formats.contract import write_fit_result
+    from ._dataset import (
+        Dataset,
+        DatasetError,
+        parse_params,
+        relative_l2,
+        write_result,
+    )
+except ImportError:
+    _SCRIPTS = Path(__file__).resolve().parent.parent
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
+    from export_formats.contract import write_fit_result  # type: ignore[no-redef]
+    from route_fits._dataset import (  # type: ignore[no-redef]
+        Dataset,
+        DatasetError,
+        parse_params,
+        relative_l2,
+        write_result,
+    )
+
+
+def _term_index(active_count: int) -> list[tuple[int, ...]]:
+    """Constant, linear, squares, then cross terms in SMT's QP order.
+
+    SMT's ``QP._response_surface`` emits every square before any cross term,
+    which differs from the sklearn order (square and cross interleaved).
+    """
+    terms: list[tuple[int, ...]] = [()]
+    terms.extend((index,) for index in range(active_count))
+    terms.extend((index, index) for index in range(active_count))
+    terms.extend(combinations(range(active_count), 2))
+    return terms
+
+
+def _metrics(prediction: np.ndarray, truth: np.ndarray) -> dict[str, float]:
+    delta = prediction - truth
+    denominator = max(float(np.linalg.norm(truth)), 1e-30)
+    return {
+        "max": relative_l2(prediction, truth),
+        "mean": relative_l2(prediction, truth),
+        "max_abs": float(np.abs(delta).max()),
+        "relative_l2": float(np.linalg.norm(delta) / denominator),
+    }
+
+
+def fit(dataset: Dataset, params: dict) -> dict:
+    if dataset.layout != "snapshot":
+        raise DatasetError("Route E expects snapshot data (parameters -> scalar)")
+    x = np.asarray(dataset.inputs, dtype=float)
+    y = np.asarray(dataset.outputs, dtype=float)
+    if y.shape[1] != 1:
+        raise DatasetError("Route E exports one scalar output per sample")
+    n_samples, n_inputs = x.shape
+    std = x.std(axis=0)
+    tolerance = float(params.get("active_tolerance", 1e-12))
+    if not np.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError("active_tolerance must be a finite non-negative number")
+    active = np.flatnonzero(std > tolerance)
+    if not len(active):
+        raise DatasetError("all inputs are constant; Route E needs one active input")
+    terms = _term_index(len(active))
+    if n_samples < len(terms):
+        raise DatasetError(
+            f"Route E needs at least {len(terms)} samples for "
+            f"{len(active)} active inputs; got {n_samples}"
+        )
+
+    from smt.surrogate_models import QP  # Route E only; the MCP process never imports it
+
+    qp = QP(print_global=False)
+    qp.set_training_values(x[:, active], y[:, 0][:, None])
+    try:
+        qp.train()
+    except Exception as exc:
+        raise DatasetError(f"SMT QP failed: {exc}") from exc
+    coef = np.asarray(qp.coef, dtype=float).reshape(-1)
+    if coef.shape[0] != len(terms):
+        raise DatasetError(
+            f"SMT QP returned {coef.shape[0]} terms, expected {len(terms)}"
+        )
+    y_mean = float(np.asarray(qp.y_mean, dtype=float).reshape(-1)[0])
+    y_std = float(np.asarray(qp.y_std, dtype=float).reshape(-1)[0])
+    coefficients = np.empty(len(terms), dtype=float)
+    coefficients[0] = y_mean + y_std * coef[0]
+    coefficients[1:] = y_std * coef[1:]
+
+    exponents = np.zeros((len(terms), n_inputs), dtype=float)
+    for row, term in enumerate(terms):
+        for index in term:
+            exponents[row, active[index]] += 1.0
+    mu_mean = np.zeros(n_inputs, dtype=float)
+    mu_std = np.ones(n_inputs, dtype=float)
+    mu_mean[active] = np.asarray(qp.X_offset, dtype=float).reshape(-1)
+    mu_std[active] = np.asarray(qp.X_scale, dtype=float).reshape(-1)
+    if not np.all(mu_std > 0.0):
+        raise DatasetError("SMT returned a non-positive input scale")
+
+    def predict(points: np.ndarray) -> np.ndarray:
+        standardized = (np.asarray(points, dtype=float) - mu_mean) / mu_std
+        features = np.prod(standardized[:, None, :] ** exponents[None, :, :], axis=2)
+        return features @ coefficients
+
+    train_prediction = predict(x)
+    train_metrics = _metrics(train_prediction, y[:, 0])
+    validation = None
+    library_vs_contract = None
+    if dataset.validation_inputs is not None:
+        validation_x = np.asarray(dataset.validation_inputs, dtype=float)
+        validation_y = np.asarray(dataset.validation_outputs, dtype=float)[:, 0]
+        prediction = predict(validation_x)
+        validation = _metrics(prediction, validation_y)
+        try:
+            library_prediction = np.asarray(
+                qp.predict_values(validation_x[:, active]), dtype=float
+            ).reshape(-1)
+            library_vs_contract = relative_l2(library_prediction, prediction)
+        except Exception as exc:  # library check is diagnostic, not a gate
+            library_vs_contract = None
+            print(f"warning: SMT cross-check unavailable: {exc}")
+
+    model = {
+        "model_type": "scalar_response_surface",
+        "input_names": dataset.input_names,
+        "output_names": [dataset.output_names[0]],
+        "degree": 2,
+        "active_inputs": active.tolist(),
+        "n_terms": len(terms),
+        "library": "smt",
+        "input_ranges": dataset.input_ranges(),
+        "output_ranges": dataset.output_ranges(),
+        "validation_source": dataset.validation_source,
+        "n_snapshots": int(n_samples),
+        "n_validation": dataset.n_validation,
+        "train_metrics": train_metrics,
+    }
+    if library_vs_contract is not None:
+        model["library_vs_contract_rel_l2"] = library_vs_contract
+    if validation is not None:
+        model.update({
+            "validation_max_relative_l2": validation["max"],
+            "validation_mean_relative_l2": validation["mean"],
+            "validation_max_absolute_error": validation["max_abs"],
+            "validation_metrics": validation,
+        })
+    arrays = {
+        "coefficients": coefficients,
+        "exponents": exponents,
+        "mu_mean": mu_mean,
+        "mu_std": mu_std,
+    }
+    return {
+        "model": model,
+        "arrays": arrays,
+        "validation": validation,
+        "library_vs_contract_rel_l2": library_vs_contract,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--params", default="")
+    parser.add_argument("--json-out", type=Path)
+    args = parser.parse_args()
+    params = parse_params(args.params)
+    dataset = Dataset.load(args.data_dir)
+    result = fit(dataset, params)
+    output_dir = args.output_dir.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fit_json = output_dir / "fit_model.json"
+    fit_npz = output_dir / "fit_model.npz"
+    write_fit_result(result["model"], result["arrays"], fit_json, fit_npz)
+    if args.json_out:
+        write_result(args.json_out, {
+            "status": "ok",
+            "route": "E",
+            "model_type": "scalar_response_surface",
+            "fit_model": str(fit_json),
+            "fit_npz": str(fit_npz),
+            "validation": result["validation"],
+            "library_vs_contract_rel_l2": result["library_vs_contract_rel_l2"],
+            "train_metrics": result["model"]["train_metrics"],
+        })
+    print(f"Route E fit written to {fit_json}")
+
+
+if __name__ == "__main__":
+    main()

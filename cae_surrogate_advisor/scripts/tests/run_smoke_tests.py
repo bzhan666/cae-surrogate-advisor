@@ -1183,11 +1183,11 @@ def main():
         registered = [
             tool.name for tool in asyncio.run(mcp_mod.mcp.list_tools())
         ]
-        check("mcp server registers seven tools",
+        check("mcp server registers eight tools",
               registered == [
                   "env_probe", "g0_audit", "g1_linearity",
-                  "convert_format", "plan_training", "compute_ansys_rom",
-                  "export_surrogate",
+                  "convert_format", "plan_training", "fit_surrogate",
+                  "compute_ansys_rom", "export_surrogate",
               ])
 
     if not have_scipy:

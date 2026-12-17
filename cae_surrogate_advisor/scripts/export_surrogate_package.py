@@ -101,7 +101,11 @@ def _validation_rows(payload: dict, kind: str, run_payload: dict) -> list[dict]:
             "scenario": "producer_or_loo_validation",
             "relL2_max": payload.get("validation_max_relative_l2"),
             "relL2_mean": payload.get("validation_mean_relative_l2"),
-            "max_abs": payload.get("validation_max_absolute_error_mm"),
+            "max_abs": (
+                payload.get("validation_max_absolute_error_mm")
+                if payload.get("validation_max_absolute_error_mm") is not None
+                else payload.get("validation_max_absolute_error")
+            ),
         })
     comparison = run_payload.get("official_comparison")
     if comparison:
@@ -402,7 +406,13 @@ def _write_metadata(
         metrics["reference_comparison"] = payload.get("reference_comparison")
     else:
         metrics.update({
-            key: payload.get(key) for key in (
+            key: (
+                payload.get("validation_max_absolute_error_mm")
+                if key == "validation_max_absolute_error_mm"
+                and payload.get("validation_max_absolute_error_mm") is None
+                else payload.get(key)
+            )
+            for key in (
                 "validation_max_relative_l2", "validation_mean_relative_l2",
                 "validation_max_absolute_error_mm",
             )

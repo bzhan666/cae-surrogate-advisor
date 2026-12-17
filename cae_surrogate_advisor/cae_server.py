@@ -17,6 +17,7 @@ from . import cae_runtime
 from .cae_detection import adapter_format as _adapter_format
 from .cae_detection import detect as _detect
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
+from .cae_fitting import fit_surrogate
 from .cae_planning import plan_training_impl as _plan_training_impl
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
@@ -663,7 +664,7 @@ def export_surrogate(
 
 TOOLS = [
     env_probe, g0_audit, g1_linearity, convert_format,
-    plan_training, compute_ansys_rom, export_surrogate,
+    plan_training, fit_surrogate, compute_ansys_rom, export_surrogate,
 ]
 
 if mcp is not None:
