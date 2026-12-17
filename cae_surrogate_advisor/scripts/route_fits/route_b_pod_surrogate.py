@@ -19,6 +19,7 @@ try:
     from ._dataset import (
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
         relative_l2,
         write_result,
@@ -31,6 +32,7 @@ except ImportError:
     from route_fits._dataset import (  # type: ignore[no-redef]
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
         relative_l2,
         write_result,
@@ -43,18 +45,6 @@ def _kernel(left: np.ndarray, right: np.ndarray, length_scale: float) -> np.ndar
     distances = left_sq[:, None] + right_sq[None, :] - 2.0 * left @ right.T
     np.maximum(distances, 0.0, out=distances)
     return np.exp(-distances / (2.0 * length_scale ** 2))
-
-
-def _column_metrics(prediction: np.ndarray, truth: np.ndarray) -> dict[str, float]:
-    delta = prediction - truth
-    denominator = np.maximum(np.linalg.norm(truth, axis=0), 1e-30)
-    per_column = np.linalg.norm(delta, axis=0) / denominator
-    return {
-        "max": float(per_column.max()),
-        "mean": float(per_column.mean()),
-        "max_abs": float(np.abs(delta).max()),
-        "relative_l2": relative_l2(prediction, truth),
-    }
 
 
 def _select_length_scale(
@@ -121,9 +111,15 @@ def fit(dataset: Dataset, params: dict) -> dict:
         raise ValueError("energy rank must be in (0, 1]")
     if isinstance(rank, int) and rank < 1:
         raise ValueError("explicit rank must be at least 1")
-    ridge = float(params.get("ridge", 1e-12))
-    if not np.isfinite(ridge) or ridge < 0.0:
-        raise ValueError("ridge must be a finite non-negative number")
+    ridge_request = params.get("ridge", "auto")
+    ridge_selection = "provided"
+    if isinstance(ridge_request, str) and ridge_request.strip().lower() == "auto":
+        ridge = 0.0  # resolved once the kernel condition is known
+        ridge_selection = "auto"
+    else:
+        ridge = float(ridge_request)
+        if not np.isfinite(ridge) or ridge < 0.0:
+            raise ValueError("ridge must be 'auto' or a finite non-negative number")
 
     std = mu.std(axis=0)
     scale = np.where(std > 1e-12, std, 1.0)
@@ -138,9 +134,13 @@ def fit(dataset: Dataset, params: dict) -> dict:
         centers, target, params.get("length_scale", "loo")
     )
     kernel = _kernel(centers, centers, length_scale)
+    if ridge_selection == "auto":
+        ill_conditioned = condition > 1e10
+        ridge = 1e-10 if ill_conditioned else 1e-12
+        ridge_selection = "auto_ill_conditioned" if ill_conditioned else "auto"
     weights = np.linalg.solve(kernel + ridge * np.eye(centers.shape[0]), target)
     train_reconstruction = pod_mean[:, None] + basis @ (kernel @ weights).T
-    train_metrics = _column_metrics(train_reconstruction.T, y)
+    train_metrics = column_metrics(train_reconstruction.T, y)
 
     validation = None
     library_vs_contract = None
@@ -152,7 +152,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         validation_reconstruction = (
             pod_mean[:, None] + basis @ (validation_kernel @ weights).T
         )
-        validation = _column_metrics(
+        validation = column_metrics(
             validation_reconstruction.T,
             np.asarray(dataset.validation_outputs, dtype=float),
         )
@@ -180,6 +180,9 @@ def fit(dataset: Dataset, params: dict) -> dict:
         warning = (
             "RBF kernel is ill-conditioned; predictions may be sensitive to "
             "parameter scaling"
+        ) + (
+            f" (auto ridge raised to {ridge:.1e})"
+            if ridge_selection == "auto_ill_conditioned" else ""
         )
     model = {
         "model_type": "pod_rbf",
@@ -192,6 +195,8 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "length_scale_selection": scale_selection,
         "kernel": "gaussian",
         "kernel_condition_number": condition,
+        "ridge": ridge,
+        "ridge_selection": ridge_selection,
         "rank": int(basis.shape[1]),
         "rank_selection": rank_selection,
         "library": "ezyrb",
@@ -207,12 +212,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
     if library_vs_contract is not None:
         model["library_vs_contract_rel_l2"] = library_vs_contract
     if validation is not None:
-        model.update({
-            "validation_max_relative_l2": validation["max"],
-            "validation_mean_relative_l2": validation["mean"],
-            "validation_max_absolute_error": validation["max_abs"],
-            "validation_metrics": validation,
-        })
+        model["validation"] = validation
     if warning:
         model["warning"] = warning
     arrays = {

@@ -19,6 +19,7 @@ try:
     from ._dataset import (
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
         relative_l2,
         write_result,
@@ -31,6 +32,7 @@ except ImportError:
     from route_fits._dataset import (  # type: ignore[no-redef]
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
         relative_l2,
         write_result,
@@ -48,17 +50,6 @@ def _term_index(active_count: int) -> list[tuple[int, ...]]:
     terms.extend((index, index) for index in range(active_count))
     terms.extend(combinations(range(active_count), 2))
     return terms
-
-
-def _metrics(prediction: np.ndarray, truth: np.ndarray) -> dict[str, float]:
-    delta = prediction - truth
-    denominator = max(float(np.linalg.norm(truth)), 1e-30)
-    return {
-        "max": relative_l2(prediction, truth),
-        "mean": relative_l2(prediction, truth),
-        "max_abs": float(np.abs(delta).max()),
-        "relative_l2": float(np.linalg.norm(delta) / denominator),
-    }
 
 
 def fit(dataset: Dataset, params: dict) -> dict:
@@ -119,14 +110,14 @@ def fit(dataset: Dataset, params: dict) -> dict:
         return features @ coefficients
 
     train_prediction = predict(x)
-    train_metrics = _metrics(train_prediction, y[:, 0])
+    train_metrics = column_metrics(train_prediction, y[:, 0])
     validation = None
     library_vs_contract = None
     if dataset.validation_inputs is not None:
         validation_x = np.asarray(dataset.validation_inputs, dtype=float)
         validation_y = np.asarray(dataset.validation_outputs, dtype=float)[:, 0]
         prediction = predict(validation_x)
-        validation = _metrics(prediction, validation_y)
+        validation = column_metrics(prediction, validation_y)
         try:
             library_prediction = np.asarray(
                 qp.predict_values(validation_x[:, active]), dtype=float
@@ -154,12 +145,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
     if library_vs_contract is not None:
         model["library_vs_contract_rel_l2"] = library_vs_contract
     if validation is not None:
-        model.update({
-            "validation_max_relative_l2": validation["max"],
-            "validation_mean_relative_l2": validation["mean"],
-            "validation_max_absolute_error": validation["max_abs"],
-            "validation_metrics": validation,
-        })
+        model["validation"] = validation
     arrays = {
         "coefficients": coefficients,
         "exponents": exponents,

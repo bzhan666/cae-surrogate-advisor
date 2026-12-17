@@ -173,7 +173,10 @@ def fitter_params(raw: str, parsed: dict) -> str:
 
 
 def fit_metrics(payload: dict) -> dict:
-    metrics: dict[str, Any] = dict(payload.get("validation") or {})
+    metrics: dict[str, Any] = {}
+    validation = payload.get("validation")
+    if isinstance(validation, dict):
+        metrics["validation"] = validation
     for key in (
         "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
     ):

@@ -16,8 +16,8 @@ try:
     from ._dataset import (
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
-        relative_l2,
         write_result,
     )
 except ImportError:
@@ -28,22 +28,10 @@ except ImportError:
     from route_fits._dataset import (  # type: ignore[no-redef]
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
-        relative_l2,
         write_result,
     )
-
-
-def _metrics(prediction: np.ndarray, truth: np.ndarray) -> dict[str, float]:
-    delta = prediction - truth
-    denominator = np.maximum(np.linalg.norm(truth, axis=0), 1e-30)
-    per_column = np.linalg.norm(delta, axis=0) / denominator
-    return {
-        "max": float(per_column.max()),
-        "mean": float(per_column.mean()),
-        "max_abs": float(np.abs(delta).max()),
-        "relative_l2": relative_l2(prediction, truth),
-    }
 
 
 def fit(dataset: Dataset, params: dict) -> dict:
@@ -71,7 +59,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
             "rank-deficient affine design; remove collinear inputs"
         )
     prediction = design @ coefficients
-    train_metrics = _metrics(prediction, y)
+    train_metrics = column_metrics(prediction, y)
 
     validation = None
     if dataset.validation_inputs is not None:
@@ -81,7 +69,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         validation_design = np.column_stack(
             [np.ones(validation_inputs.shape[0]), z[:, active]]
         )
-        validation = _metrics(validation_design @ coefficients, validation_outputs)
+        validation = column_metrics(validation_design @ coefficients, validation_outputs)
 
     unit = next((value for value in dataset.output_units if value), "")
     model = {
@@ -104,12 +92,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "train_metrics": train_metrics,
     }
     if validation is not None:
-        model.update({
-            "validation_max_relative_l2": validation["max"],
-            "validation_mean_relative_l2": validation["mean"],
-            "validation_max_absolute_error": validation["max_abs"],
-            "validation_metrics": validation,
-        })
+        model["validation"] = validation
     arrays = {
         "B": np.asarray(coefficients, dtype=float),
         "mu_mean": np.asarray(mean, dtype=float),

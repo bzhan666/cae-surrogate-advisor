@@ -30,6 +30,7 @@ except ImportError:
 __all__ = [
     "Dataset",
     "DatasetError",
+    "column_metrics",
     "grouped_ranges",
     "named_ranges",
     "parse_params",
@@ -48,6 +49,29 @@ def relative_l2(pred, truth) -> float:
     truth_array = np.asarray(truth, dtype=float).reshape(-1)
     denominator = max(float(np.linalg.norm(truth_array)), 1e-30)
     return float(np.linalg.norm(pred_array - truth_array) / denominator)
+
+
+def column_metrics(prediction, truth) -> dict[str, float]:
+    """Canonical validation block shared by every route fitter.
+
+    ``max_rel_l2`` / ``mean_rel_l2`` are per output column; ``relative_l2``
+    is the overall error.  Every route writes this block under
+    ``model["validation"]`` so exporters need no route-specific keys.
+    """
+    pred = np.asarray(prediction, dtype=float)
+    ref = np.asarray(truth, dtype=float)
+    if pred.ndim == 1:
+        pred = pred.reshape(-1, 1)
+        ref = ref.reshape(-1, 1)
+    delta = pred - ref
+    denominator = np.maximum(np.linalg.norm(ref, axis=0), 1e-30)
+    per_column = np.linalg.norm(delta, axis=0) / denominator
+    return {
+        "max_rel_l2": float(per_column.max()),
+        "mean_rel_l2": float(per_column.mean()),
+        "max_abs": float(np.abs(delta).max()),
+        "relative_l2": relative_l2(pred, ref),
+    }
 
 
 def grouped_ranges(names, sizes, matrix) -> dict[str, list[float]]:

@@ -17,8 +17,8 @@ try:
     from ._dataset import (
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
-        relative_l2,
         write_result,
     )
 except ImportError:
@@ -29,8 +29,8 @@ except ImportError:
     from route_fits._dataset import (  # type: ignore[no-redef]
         Dataset,
         DatasetError,
+        column_metrics,
         parse_params,
-        relative_l2,
         write_result,
     )
 
@@ -45,18 +45,6 @@ def _real_view(values: np.ndarray, label: str) -> np.ndarray:
     return array.real.astype(float)
 
 
-def _column_metrics(prediction: np.ndarray, truth: np.ndarray) -> dict[str, float]:
-    delta = prediction - truth
-    denominator = np.maximum(np.linalg.norm(truth, axis=0), 1e-30)
-    per_column = np.linalg.norm(delta, axis=0) / denominator
-    return {
-        "max": float(per_column.max()),
-        "mean": float(per_column.mean()),
-        "max_abs": float(np.abs(delta).max()),
-        "relative_l2": relative_l2(prediction, truth),
-    }
-
-
 def fit(dataset: Dataset, params: dict) -> dict:
     if dataset.layout != "trajectory":
         raise DatasetError("Route C DMD expects trajectory data (time -> fields)")
@@ -64,9 +52,27 @@ def fit(dataset: Dataset, params: dict) -> dict:
     u = np.asarray(dataset.inputs, dtype=float)
     if y.shape[0] < 4:
         raise DatasetError("Route C DMD needs at least four time steps")
-    rank = params.get("rank", -1)
-    if isinstance(rank, bool) or not isinstance(rank, int) or rank < -1 or rank == 0:
-        raise ValueError("rank must be -1 (all modes) or a positive integer")
+    rank = params.get("rank", 0.999)
+    rank_selection = ""
+    if isinstance(rank, bool):
+        raise ValueError(
+            "rank must be -1 (all modes), a positive integer, or an energy "
+            "fraction in (0, 1]"
+        )
+    if isinstance(rank, int):
+        if rank == -1:
+            rank_selection = "all_modes"
+        elif rank >= 1:
+            rank_selection = "explicit"
+        else:
+            raise ValueError("explicit rank must be -1 (all modes) or at least 1")
+    elif isinstance(rank, float) and 0.0 < rank <= 1.0:
+        rank_selection = "energy"
+    else:
+        raise ValueError(
+            "rank must be -1 (all modes), a positive integer, or an energy "
+            "fraction in (0, 1]"
+        )
 
     import pydmd  # Route C only; the MCP process never imports it
 
@@ -110,12 +116,12 @@ def fit(dataset: Dataset, params: dict) -> dict:
         return result
 
     train_prediction = rollout(u, y[0])
-    train_metrics = _column_metrics(train_prediction, y)
+    train_metrics = column_metrics(train_prediction, y)
     validation = None
     if dataset.validation_outputs is not None:
         validation_inputs = np.asarray(dataset.validation_inputs, dtype=float)
         validation_outputs = np.asarray(dataset.validation_outputs, dtype=float)
-        validation = _column_metrics(
+        validation = column_metrics(
             rollout(validation_inputs, validation_outputs[0]), validation_outputs
         )
     threshold = float(params.get("deployable_rel_l2", 0.05))
@@ -125,7 +131,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         stable
         and validation is not None
         and np.isfinite(validation["relative_l2"])
-        and validation["max"] <= threshold
+        and validation["max_rel_l2"] <= threshold
     )
 
     model = {
@@ -135,6 +141,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "sample_period": dataset.sample_period,
         "order": int(a_tilde.shape[0]),
         "rank": rank,
+        "rank_selection": rank_selection,
         "spectral_radius": spectral_radius,
         "stable": stable,
         "eigenvalues": [
@@ -147,6 +154,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "n_validation": dataset.n_validation,
         "library": "pydmd",
         "train_metrics": train_metrics,
+        "validation": validation,
         "selected_model": {
             "selected": "dmdc",
             "scenarios": {},
@@ -155,13 +163,12 @@ def fit(dataset: Dataset, params: dict) -> dict:
     }
     if validation is not None:
         model["selected_model"]["scenarios"]["held_out"] = {
-            "relL2_max": validation["max"],
-            "relL2_mean": validation["mean"],
+            "max_rel_l2": validation["max_rel_l2"],
+            "mean_rel_l2": validation["mean_rel_l2"],
             "max_abs": validation["max_abs"],
             "stable": stable,
             "deployable": deployable,
         }
-        model["validation_metrics"] = validation
     arrays = {
         "A_tilde": a_tilde,
         "modes": basis,

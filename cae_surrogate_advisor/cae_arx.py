@@ -145,9 +145,9 @@ def arx_scenario(
     rel_l2_mean = float(np.mean(numeric)) if numeric else None
     stable = bool(np.all(np.abs(np.asarray(a, dtype=float)) < 1.0))
     return {
-        "relL2_max": rel_l2_max,
-        "relL2_mean": rel_l2_mean,
-        "relL2_per_channel": per_channel,
+        "max_rel_l2": rel_l2_max,
+        "mean_rel_l2": rel_l2_mean,
+        "rel_l2_per_channel": per_channel,
         "max_abs": max_abs,
         "complete": complete,
         "stable": stable,
@@ -328,6 +328,7 @@ def fit_arx(
         "validation_source": "sequential_holdout",
         "n_snapshots": n_train,
         "n_validation": n_test,
+        "validation": scenario,
         "selected_model": {
             "selected": "arx_per_channel" if per_channel else "arx_shared",
             "deployable": scenario["deployable"],

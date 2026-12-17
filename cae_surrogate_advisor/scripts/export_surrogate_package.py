@@ -50,7 +50,11 @@ def _model_kind(payload: dict, run_payload: dict | None = None) -> str:
         return "dynamic"
     if "state_space_lpv" in payload or "causal_lpv" in payload:
         return "lpv"
-    if "basis_path" in payload or "validation_max_relative_l2" in payload:
+    if (
+        "basis_path" in payload
+        or "validation" in payload
+        or "validation_max_relative_l2" in payload
+    ):
         return "static"
     raise ValueError(
         "cannot infer model kind; expected Static/Response Surface, Dynamic, LTI, or LPV result"
@@ -79,6 +83,22 @@ def _json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf8")
 
 
+def _validation_block(payload: dict) -> dict:
+    """Canonical validation block; legacy top-level keys are a fallback."""
+    block = payload.get("validation")
+    if isinstance(block, dict):
+        return dict(block)
+    max_abs = payload.get("validation_max_absolute_error_mm")
+    if max_abs is None:
+        max_abs = payload.get("validation_max_absolute_error")
+    legacy = {
+        "max_rel_l2": payload.get("validation_max_relative_l2"),
+        "mean_rel_l2": payload.get("validation_mean_relative_l2"),
+        "max_abs": max_abs,
+    }
+    return {key: value for key, value in legacy.items() if value is not None}
+
+
 def _validation_rows(payload: dict, kind: str, run_payload: dict) -> list[dict]:
     rows: list[dict] = []
     if kind == "dynamic":
@@ -99,13 +119,7 @@ def _validation_rows(payload: dict, kind: str, run_payload: dict) -> list[dict]:
     else:
         rows.append({
             "scenario": "producer_or_loo_validation",
-            "relL2_max": payload.get("validation_max_relative_l2"),
-            "relL2_mean": payload.get("validation_mean_relative_l2"),
-            "max_abs": (
-                payload.get("validation_max_absolute_error_mm")
-                if payload.get("validation_max_absolute_error_mm") is not None
-                else payload.get("validation_max_absolute_error")
-            ),
+            **_validation_block(payload),
         })
     comparison = run_payload.get("official_comparison")
     if comparison:
@@ -402,7 +416,11 @@ def _write_metadata(
     if kind == "dynamic":
         model = payload.get("selected_model") or payload.get("quadratic_narx") or {}
         scenarios = model.get("scenarios") or {}
-        values = [item.get("relL2_max") for item in scenarios.values()]
+        values = [
+            item.get("max_rel_l2", item.get("relL2_max"))
+            for item in scenarios.values()
+            if item.get("max_rel_l2", item.get("relL2_max")) is not None
+        ]
         metrics["selected_relL2_max"] = max(values) if values else None
         metrics["selected_deployable"] = payload.get("selected_deployable")
     elif kind == "lti":
@@ -414,18 +432,7 @@ def _write_metadata(
     elif kind == "lpv":
         metrics["reference_comparison"] = payload.get("reference_comparison")
     else:
-        metrics.update({
-            key: (
-                payload.get("validation_max_absolute_error_mm")
-                if key == "validation_max_absolute_error_mm"
-                and payload.get("validation_max_absolute_error_mm") is None
-                else payload.get(key)
-            )
-            for key in (
-                "validation_max_relative_l2", "validation_mean_relative_l2",
-                "validation_max_absolute_error_mm",
-            )
-        })
+        metrics.update(_validation_block(payload))
     _json(validation_dir / "metrics.json", metrics)
 
     reports = package_dir / "reports"

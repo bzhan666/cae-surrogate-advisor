@@ -541,7 +541,7 @@ def main():
     )
     check("fit_surrogate route A affine + ONNX",
           fit_a.get("status") == "ok"
-          and fit_a.get("metrics", {}).get("max", 1.0) <= 1e-12
+          and fit_a.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-12
           and fit_onnx_ok(fit_a),
           json.dumps(fit_a.get("exports") or {})[:180])
 
@@ -552,13 +552,26 @@ def main():
         )
         check("fit_surrogate route B low-rank + ONNX",
               fit_b.get("status") == "ok"
-              and fit_b.get("metrics", {}).get("max", 1.0) <= 1e-3
+              and fit_b.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-3
               and fit_b.get("metrics", {}).get(
                   "library_vs_contract_rel_l2", 1.0) <= 1e-8
               and fit_onnx_ok(fit_b),
               json.dumps(fit_b.get("exports") or {})[:180])
+        b_model: dict = {}
+        if fit_b.get("status") == "ok":
+            b_model = json.loads(
+                (Path(str(fit_b["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        check("fit_surrogate route B records adaptive ridge",
+              b_model.get("ridge_selection") in (
+                  "auto", "auto_ill_conditioned", "provided")
+              and isinstance(b_model.get("ridge"), (int, float)),
+              f"ridge={b_model.get('ridge')} "
+              f"selection={b_model.get('ridge_selection')}")
     else:
         check("fit_surrogate route B low-rank + ONNX", None, "EZyRB not installed")
+        check("fit_surrogate route B records adaptive ridge", None, "EZyRB not installed")
 
     fit_arx = mcp_mod.fit_surrogate(
         route="C", data_dir=str(fx["route_c_arx"]),
@@ -605,9 +618,29 @@ def main():
               and fit_dmd.get("deployable") is True
               and fit_onnx_ok(fit_dmd),
               f"eig_err {eig_error:.2e}")
+        fit_dmd_explicit = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["route_c_lti"]),
+            params="method=dmd;rank=2", output=str(work / "fit_dmd_rank2"),
+        )
+        explicit_model: dict = {}
+        if fit_dmd_explicit.get("status") == "ok":
+            explicit_model = json.loads(
+                (Path(str(fit_dmd_explicit["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        check("fit_surrogate route C DMD rank default is energy, explicit rank honoured",
+              eig_model.get("rank_selection") == "energy"
+              and explicit_model.get("rank_selection") == "explicit"
+              and explicit_model.get("order") == 2
+              and explicit_model.get("rank") == 2,
+              f"default={eig_model.get('rank_selection')} "
+              f"explicit={explicit_model.get('rank_selection')}/"
+              f"{explicit_model.get('order')}")
     else:
         check("fit_surrogate route C DMD eigenvalues + ONNX", None,
               "PyDMD not installed")
+        check("fit_surrogate route C DMD rank default is energy, explicit rank honoured",
+              None, "PyDMD not installed")
 
     if have_smt:
         fit_e = mcp_mod.fit_surrogate(
@@ -616,11 +649,28 @@ def main():
         )
         check("fit_surrogate route E quadratic + ONNX",
               fit_e.get("status") == "ok"
-              and fit_e.get("metrics", {}).get("max", 1.0) <= 1e-6
+              and fit_e.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-6
               and fit_onnx_ok(fit_e),
               json.dumps(fit_e.get("exports") or {})[:180])
     else:
         check("fit_surrogate route E quadratic + ONNX", None, "SMT not installed")
+
+    canonical_keys = {"max_rel_l2", "mean_rel_l2", "max_abs"}
+    canonical_results = {"A": fit_a, "C/arx": fit_arx}
+    if have_pydmd:
+        canonical_results["C/dmd"] = fit_dmd
+    if have_ezyrb:
+        canonical_results["B"] = fit_b
+    if have_smt:
+        canonical_results["E"] = fit_e
+    missing_keys = {
+        name: sorted(canonical_keys - set(item.get("metrics", {}).get("validation") or {}))
+        for name, item in canonical_results.items()
+        if item.get("status") == "ok"
+    }
+    check("route validation blocks share canonical keys",
+          bool(missing_keys) and all(not keys for keys in missing_keys.values()),
+          json.dumps(missing_keys))
 
     mcp_scalar = mcp_mod.g1_linearity(
         s_lin, timeout=120, output=str(work / "mcp_scalar_basis.npz")
