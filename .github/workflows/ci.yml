@@ -40,8 +40,8 @@ jobs:
       - name: Ruff
         run: python -m ruff check mcp scripts
 
-      - name: MCP type check
-        run: python -m mypy mcp
+      - name: Package and scripts type check
+        run: python -m mypy mcp scripts
 
       - name: Smoke suite
         run: python scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke"

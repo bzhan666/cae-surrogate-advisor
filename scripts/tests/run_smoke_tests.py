@@ -40,14 +40,27 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
-MCP = SCRIPTS.parent / "mcp"
+REPOSITORY_ROOT = SCRIPTS.parent
+MCP = REPOSITORY_ROOT / "mcp"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
-if str(MCP) not in sys.path:
-    sys.path.insert(0, str(MCP))
-import cae_runtime  # noqa: E402
 import make_fixtures  # noqa: E402
 import surrogate_inference as surrogate_inf  # noqa: E402
+
+if importlib.util.find_spec("cae_surrogate_advisor") is None:
+    package_spec = importlib.util.spec_from_file_location(
+        "cae_surrogate_advisor",
+        MCP / "__init__.py",
+        submodule_search_locations=[str(MCP)],
+    )
+    if package_spec is None or package_spec.loader is None:
+        raise RuntimeError("could not load cae_surrogate_advisor package")
+    package = importlib.util.module_from_spec(package_spec)
+    sys.modules[package_spec.name] = package
+    package_spec.loader.exec_module(package)
+
+import cae_surrogate_advisor.cae_server as mcp_mod  # noqa: E402
+from cae_surrogate_advisor import cae_runtime  # noqa: E402
 
 results = []
 
@@ -83,12 +96,6 @@ def main():
     fmt = str(SCRIPTS / "format_adapters.py")
     arx = str(SCRIPTS / "route_c_arx.py")
     pred = str(SCRIPTS / "linear_predict.py")
-    mcp_path = SCRIPTS.parent / "mcp" / "cae_advisor_mcp.py"
-    mcp_spec = importlib.util.spec_from_file_location("cae_advisor_mcp", mcp_path)
-    if mcp_spec is None or mcp_spec.loader is None:
-        raise RuntimeError("could not load MCP module for smoke tests")
-    mcp_mod: Any = importlib.util.module_from_spec(mcp_spec)
-    mcp_spec.loader.exec_module(mcp_mod)
     cfg = {k: str(v / "config.json") for k, v in fx.items() if v is not None}
 
     from dataclasses import FrozenInstanceError
@@ -774,6 +781,18 @@ def main():
     check("mcp input validation uses tool error",
           "config not found" in missing_g1_error
           and "returncode" not in missing_g1_error)
+    try:
+        bad_rom = mcp_mod.compute_ansys_rom(
+            str(fx["dynamic_rom"]), degree=0, output=str(work / "bad_rom.json"),
+        )
+        bad_rom_error = str(bad_rom.get("error", ""))
+    except Exception as exc:
+        bad_rom_error = str(exc)
+    check(
+        "mcp compute numeric parameter guard",
+        "degree must be between 1 and 8" in bad_rom_error
+        and "returncode" not in bad_rom_error,
+    )
     mcp_rom = mcp_mod.compute_ansys_rom(
         path=str(fx["dynamic_rom"]), package_type="auto",
         train="scenario1,scenario2", validation="scenario3",

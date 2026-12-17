@@ -39,7 +39,7 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `mcp/cae_advisor_mcp.py` | six-tool registration, tool schemas and response shaping |
+| `mcp/cae_server.py` | six-tool registration, tool schemas and response shaping |
 | `mcp/cae_detection.py` | bounded, exception-safe dataset and format detection |
 | `mcp/cae_route_specs.py` | frozen RouteSpec single source of truth |
 | `mcp/cae_planning.py` | data-driven route resolution and training plans |
@@ -48,7 +48,9 @@ The server layer is intentionally small and layered:
 | `mcp/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 
 Scripts remain independent CLI tools and communicate with the MCP layer through
-strict JSON result files.
+strict JSON result files. Package modules use relative imports and resolve their
+scripts through one runtime helper; direct execution of `mcp/cae_advisor_mcp.py`
+is supported by a launcher that loads the package without polluting `sys.path`.
 
 ## Install
 

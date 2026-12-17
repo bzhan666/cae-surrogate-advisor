@@ -6,25 +6,21 @@ import re
 from pathlib import Path
 from typing import Any
 
-from cae_detection import (
+from .cae_detection import (
     KIND_ROUTE_TABLE,
     config_to_kind,
     detect,
 )
-from cae_route_specs import (
+from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_ARCHITECTURE,
     ROUTE_IMPLEMENTATION_RECIPES,
     ROUTE_LIBRARIES_DETAIL,
     ROUTE_PRIMARY_PACKAGES,
 )
-from cae_runtime import LIBRARY_SPECS, installed, route_feasibility
+from .cae_runtime import LIBRARY_SPECS, installed, route_feasibility, scripts_dir
 
-script_candidates = [
-    Path(__file__).resolve().parent.parent / "scripts",
-    Path(__file__).resolve().parent / "scripts",
-]
-SCRIPTS = next((path for path in script_candidates if path.is_dir()), script_candidates[0])
+SCRIPTS = scripts_dir()
 PROJECT_ROOT = SCRIPTS.parent
 
 

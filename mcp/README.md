@@ -75,9 +75,11 @@ cae-advisor-mcp
 The server finds `<skill>/scripts/*.py` relative to `mcp/`, so keep both
 directories together.
 
-Internally, tool registration is separated from detection, route planning,
-runtime execution and PhysicsNeMo discovery. Each concern has its own module
-under this directory; `cae_runtime.py` is the single subprocess entry point.
+The importable implementation is `cae_surrogate_advisor.cae_server`; the legacy
+`cae_advisor_mcp.py` path remains as a direct-run launcher. Internally, tool
+registration is separated from detection, route planning, runtime execution and
+PhysicsNeMo discovery. Package modules use relative imports, and
+`cae_runtime.py` is the single subprocess and scripts-location entry point.
 
 ## Register with Codex
 

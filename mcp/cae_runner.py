@@ -1,15 +1,15 @@
 """Unified Dynamic/LTI/LPV ROM execution runner for the MCP server."""
 from __future__ import annotations
 
+import math
 import shutil
 import sys
 import tempfile
 from pathlib import Path
 from typing import Literal
 
-import cae_runtime
-from cae_runtime import combine_output, compact
-from result_contract import read_result
+from . import cae_runtime
+from .cae_runtime import combine_output, compact, read_result, scripts_dir
 
 
 def _validate_amplitudes(value: str) -> str:
@@ -32,7 +32,7 @@ def compute_ansys_rom(
     validation: str = "",
     aedt_file: str = "",
     schedule_dataset: str = "",
-    amplitudes: str = "0.6,0.6,0",
+    amplitudes: str = "1,1,1",
     degree: int = 2,
     memory: int = 1,
     model_selection: Literal["auto", "fixed"] = "auto",
@@ -58,6 +58,26 @@ def compute_ansys_rom(
         return cae_runtime.cae_runtime_validation_error(
             "export=True requires an explicit output path; refusing to write "
             "a deliverable package into the system temp directory"
+        )
+    if not 1 <= degree <= 8:
+        return cae_runtime.cae_runtime_validation_error(
+            "degree must be between 1 and 8"
+        )
+    if not 1 <= memory <= 8:
+        return cae_runtime.cae_runtime_validation_error(
+            "memory must be between 1 and 8"
+        )
+    if not math.isfinite(alpha) or alpha < 0:
+        return cae_runtime.cae_runtime_validation_error(
+            "alpha must be a finite non-negative number"
+        )
+    if not math.isfinite(zero_tolerance) or zero_tolerance < 0:
+        return cae_runtime.cae_runtime_validation_error(
+            "zero_tolerance must be a finite non-negative number"
+        )
+    if timeout < 1:
+        return cae_runtime.cae_runtime_validation_error(
+            "timeout must be at least 1 second"
         )
     try:
         normalized_amplitudes = _validate_amplitudes(amplitudes)
@@ -99,13 +119,7 @@ def compute_ansys_rom(
         export_dir = str(output_path.parent / f"surrogate_package_{package_type}")
         args.extend(["--export-dir", export_dir])
 
-    runner_candidates = [
-        Path(__file__).resolve().parent.parent / "scripts" / "run_rom_case.py",
-        Path(__file__).resolve().parent / "scripts" / "run_rom_case.py",
-    ]
-    runner = next(
-        (path for path in runner_candidates if path.is_file()), runner_candidates[0]
-    )
+    runner = scripts_dir() / "run_rom_case.py"
     returncode, stdout, stderr = cae_runtime.cae_runtime_run(
         [sys.executable, str(runner), *args], timeout=timeout
     )

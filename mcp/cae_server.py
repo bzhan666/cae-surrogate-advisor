@@ -1,0 +1,615 @@
+"""Compact MCP execution layer for the CAE Surrogate Advisor."""
+from __future__ import annotations
+
+import csv
+import importlib.util
+import json
+import platform
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Literal
+
+from . import __version__ as package_version
+from . import cae_runtime
+from .cae_detection import adapter_format as _adapter_format
+from .cae_detection import detect as _detect
+from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
+from .cae_planning import plan_training_impl as _plan_training_impl
+from .cae_route_specs import (
+    ROUTE_ALTERNATIVE_PACKAGES,
+    ROUTE_ARCHITECTURE,
+    ROUTE_IMPLEMENTATION_RECIPES,
+    ROUTE_LIBRARIES,
+    ROUTE_LIBRARIES_DETAIL,
+    ROUTE_PRIMARY_PACKAGES,
+    ROUTE_REQUIREMENTS,
+    ROUTE_SPECS,
+    RouteSpec,
+)
+from .cae_runner import compute_ansys_rom
+from .cae_runtime import (
+    LIBRARY_SPECS,
+    read_result,
+    route_feasibility,
+    scripts_dir,
+)
+from .cae_runtime import combine_output as _combine_output
+from .cae_runtime import compact as _compact
+from .cae_runtime import library_status as _library_status
+
+SCRIPTS = scripts_dir()
+
+__all__ = [
+    "ROUTE_ALTERNATIVE_PACKAGES",
+    "ROUTE_ARCHITECTURE",
+    "ROUTE_IMPLEMENTATION_RECIPES",
+    "ROUTE_LIBRARIES",
+    "ROUTE_LIBRARIES_DETAIL",
+    "ROUTE_PRIMARY_PACKAGES",
+    "ROUTE_REQUIREMENTS",
+    "ROUTE_SPECS",
+    "RouteSpec",
+]
+
+__version__ = package_version
+try:
+    from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore[attr-defined]
+except ImportError:
+    try:
+        from mcp.server.mcpserver import MCPServer as _ServerClass
+    except ImportError:
+        _ServerClass = None
+
+mcp = _ServerClass("cae-surrogate-advisor") if _ServerClass else None
+
+
+# --------------------------------------------------------------------------
+def env_probe(
+    response_format: Literal["compact", "report"] = "compact",
+    check_discover: bool = False,
+) -> dict:
+    """Read-only Python/route/GPU availability probe."""
+    result: dict[str, Any]
+    libs = _library_status()
+    routes = route_feasibility()
+
+    gpu = None
+    spec = importlib.util.find_spec("torch")
+    if spec:
+        try:
+            import torch
+            gpu = {
+                "cuda": torch.cuda.is_available(),
+                "device": (
+                    torch.cuda.get_device_name(0)
+                    if torch.cuda.is_available() else None
+                ),
+                "vram_gb": (
+                    round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
+                    if torch.cuda.is_available() else None
+                ),
+            }
+        except Exception as exc:
+            gpu = {"error": str(exc)}
+
+    solvers = {}
+    for label, bins in {
+        "openfoam": ["simpleFoam", "sonicFoam", "pimpleFoam"],
+        "calculix": ["ccx"],
+        "ansys": ["ansys", "runwb2"],
+        "simcenter": ["simcenter"],
+        "lsdyna": ["ls-dyna"],
+    }.items():
+        found = [b for b in bins if shutil.which(b)]
+        if found:
+            solvers[label] = found
+
+    docker = bool(shutil.which("docker"))
+
+    result = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "libraries": libs,
+        "route_feasibility": routes,
+        "gpu": gpu,
+        "solvers_on_path": solvers,
+        "docker_available": docker,
+        "docker_note": "optional - G1 scripts run natively with numpy+scipy+pyvista",
+    }
+    # Only check physicsnemo-discover version when explicitly requested (avoids network in default probe).
+    if check_discover:
+        discover_status = _check_discover_skill_version()
+        if discover_status:
+            result["physicsnemo_discover_skill"] = discover_status
+    if response_format == "compact":
+        missing = [name for name, status in result["libraries"].items()
+                   if not status.get("installed")]
+        gpu_compact = _compact(gpu) if isinstance(gpu, dict) else gpu
+        compact = {
+            "python": result["python"],
+            "missing_libraries": missing,
+            "install_commands": [
+                LIBRARY_SPECS[name]["install"] for name in missing
+            ],
+            "routes_feasible": [route for route, status in result["route_feasibility"].items()
+                                if status.get("feasible")],
+            "gpu": gpu_compact,
+            "solvers_on_path": result["solvers_on_path"],
+            "docker_available": result["docker_available"],
+            "physicsnemo_discover_skill": result.get("physicsnemo_discover_skill"),
+        }
+        return _compact(compact)
+    return result
+
+
+# --------------------------------------------------------------------------
+# tool 2: G0 audit
+# --------------------------------------------------------------------------
+def _audit_openfoam(path: Path) -> dict:
+    info: dict[str, Any]
+    ctl = path / "system" / "controlDict"
+    info = {"kind": "openfoam_case", "path": str(path)}
+    if ctl.exists():
+        txt = ctl.read_text(encoding="utf8", errors="replace")
+        for key in ("application", "endTime", "deltaT", "startTime"):
+            m = re.search(rf"^\s*{key}\s+([^;]+);", txt, re.M)
+            if m:
+                info[key] = m.group(1).strip()
+    times = [p for p in path.iterdir() if p.is_dir() and re.match(r"^[0-9.eE+-]+$", p.name)]
+    info["stored_time_steps"] = len(times)
+    if times:
+        last = sorted(times, key=lambda p: float(p.name))[-1]
+        info["last_time"] = last.name
+        info["fields_last_step"] = sorted(p.name for p in last.iterdir() if p.is_file())
+    info["verdict_hint"] = (
+        "single transient case -> NO parametric surrogate possible (G1 = N/A). "
+        "Route C (single-trajectory POD/DMD) is the only analysis that applies; "
+        "for a parametric surrogate compute >= 20-50 cases."
+        if len(times) > 1 and not (path.parent / "manifest.json").exists() else
+        "see G1 gate"
+    )
+    return info
+
+
+def _audit_mesh_dir(path: Path, kind: str) -> dict:
+    info: dict[str, Any]
+    info = {"kind": kind, "path": str(path)}
+    man = path / "manifest.json"
+    if man.exists():
+        try:
+            data = json.loads(man.read_text(encoding="utf8"))
+            rows = data["samples"] if isinstance(data, dict) else data
+            splits: dict = {}
+            for r in rows:
+                splits[r.get("split", "?")] = splits.get(r.get("split", "?"), 0) + 1
+            info["splits"] = splits
+            info["n_cases"] = len(rows)
+        except Exception as exc:
+            info["manifest_error"] = str(exc)
+    for split in ("train", "validation", "test"):
+        d = path / split
+        if d.is_dir():
+            files = list(d.glob("*.vt*"))
+            info.setdefault("split_files", {})[split] = len(files)
+    info["next_step"] = ("write a config for linearity_check.py or "
+                         "geometry_varying_linearity_check.py and call g1_linearity")
+    return info
+
+
+def _g0_audit_impl(path: str) -> dict:
+    """Auto-detect a CAE data package and audit it."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return {"error": f"path not found: {p}"}
+    try:
+        kind, ev = _detect(p)
+    except PermissionError as exc:
+        return {"error": f"permission denied while detecting {p}: {exc}"}
+
+    if kind == "openfoam_case":
+        out = _audit_openfoam(p)
+        out["evidence"] = ev
+        return out
+    if kind in ("mesh_dataset_manifest", "mesh_dataset_split_dirs", "mesh_files_dir"):
+        out = _audit_mesh_dir(p, kind)
+        out["evidence"] = ev
+        return out
+    if kind == "ansys_twin_builder":
+        rc, txt, stderr = cae_runtime.cae_runtime_run(
+            [sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
+                                "--dir", str(p)])
+        return {
+            "kind": kind,
+            "evidence": ev,
+            "returncode": rc,
+            "report": _combine_output(txt, stderr)[-8000:],
+        }
+    if kind == "format_adapter":
+        rc, txt, _stderr = cae_runtime.cae_runtime_run([
+            sys.executable,
+            str(SCRIPTS / "format_adapters.py"),
+            "--file", ev["file"],
+            "--format", ev["format"],
+        ])
+        return {
+            "kind": kind,
+            "format": ev["format"],
+            "evidence": ev,
+            "returncode": rc,
+            "report": _combine_output(txt, _stderr)[-8000:],
+            "next_step": (
+                "export CGNS to VTU before G1"
+                if ev["format"] == "cgns"
+                else "use the audited arrays to assemble a model-ready dataset"
+            ),
+        }
+    if kind == "simcenter_scalar_table":
+        if p.is_file() and p.suffix.lower() in (".csv", ".tsv"):
+            delimiter = "," if p.suffix.lower() == ".csv" else "\t"
+            with p.open(encoding="utf-8-sig", newline="") as stream:
+                rows = [
+                    row for row in csv.reader(stream, delimiter=delimiter)
+                    if any(cell.strip() for cell in row)
+                ]
+            header = rows[0] if rows else []
+            return {
+                "kind": kind,
+                "evidence": ev,
+                "tables": [{
+                    "file": p.name,
+                    "n_rows": max(len(rows) - 1, 0),
+                    "n_columns": len(header),
+                    "columns": header[:12],
+                }],
+                "next_step": "use scalar_linearity_check.py for the G1 gate",
+            }
+        files = [p] if p.is_file() else sorted(p.glob("*.data"))
+        rep = []
+        for f in files[:4]:
+            lines = [
+                text_line
+                for text_line in f.read_text(
+                    encoding="utf8", errors="replace"
+                ).splitlines()
+                if text_line.strip() and not text_line.strip().startswith("#")
+            ]
+            rep.append({"file": f.name, "n_rows": len(lines),
+                        "first_row_cols": len(lines[0].split()) if lines else 0})
+        return {"kind": kind, "evidence": ev, "tables": rep,
+                "next_step": "use scalar_linearity_check.py for the G1 gate"}
+    if kind == "single_mesh_file":
+        try:
+            import pyvista as pv
+            g = pv.read(str(p))
+            return {"kind": kind, "evidence": ev,
+                    "n_points": g.n_points, "n_cells": g.n_cells,
+                    "point_arrays": {
+                        key: list(getattr(g.point_data[key], "shape", ()))
+                        for key in g.point_data
+                    },
+                    "verdict_hint": "single file - no parametric variation"}
+        except Exception as exc:
+            return {"kind": kind, "evidence": ev, "read_error": str(exc)}
+    if kind == "parametric_vtk_series":
+        n_files = ev.get("n_files", "?")
+        varying = ev.get("geometry_varying")
+        counts = ev.get("sample_point_counts", [])
+        hint = (
+            "geometry-varying mesh; Route D (neural operator / MGN) recommended"
+            if varying else
+            "fixed mesh VTK series; Route A/B may be viable"
+            if varying is False else
+            "VTK series detected; mesh variation unknown"
+        )
+        return {
+            "kind": kind,
+            "n_files": n_files,
+            "geometry_varying": varying,
+            "sample_point_counts": counts,
+            "verdict_hint": hint,
+            "recommended_route": "D" if varying else None,
+            "recommended_model": "PhysicsNeMo MeshGraphNet (MGN) or BSMS-MGN" if varying else None,
+        }
+    if kind == "parametric_mesh_series":
+        n_cases = ev.get("n_cases", "?")
+        return {
+            "kind": kind,
+            "n_cases": n_cases,
+            "sample_dirs": ev.get("sample_dirs", []),
+            "formats": ev.get("formats", []),
+            "verdict_hint": (
+                f"geometry-varying parametric mesh dataset ({n_cases} cases); "
+                "Route D (neural operator) recommended"
+            ),
+            "recommended_route": "D",
+        }
+    if kind == "tfrecord_mgn_dataset":
+        return {
+            "kind": kind,
+            "meta": ev.get("meta"),
+            "n_tfrecords": ev.get("n_tfrecords"),
+            "verdict_hint": "TFRecord MGN dataset; Route D (neural operator) recommended",
+            "recommended_route": "D",
+        }
+    if kind == "training_package":
+        return {
+            "kind": kind,
+            "verdict_hint": (
+                "existing training package; skill does not re-route; run its "
+                "own preflight_check.py or train entrypoint"
+            ),
+            "recommended_route": None,
+        }
+    return {"kind": kind, "evidence": ev,
+            "verdict_hint": "format not recognised - export to VTU/VTP/CSV "
+                            "or add an adapter; the advisor stops here (G0)"}
+
+
+def g0_audit(
+    path: str, response_format: Literal["compact", "report"] = "compact"
+) -> dict:
+    """Compact G0 package audit; report mode adds raw text."""
+    result = _g0_audit_impl(path)
+    if response_format == "report":
+        if result.get("report"):
+            result["report_tail"] = result["report"][-4000:]
+        return result
+    compact = _compact({key: value for key, value in result.items() if key != "report"})
+    failed = bool(result.get("error") or result.get("returncode"))
+    if failed and result.get("report"):
+        compact["report_head"] = result["report"][:1800]
+    return compact
+
+
+# --------------------------------------------------------------------------
+# tool 3: G1 linearity gate (runs the gate script as subprocess)
+# --------------------------------------------------------------------------
+def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
+                 output: str = "",
+                 response_format: Literal["compact", "report"] = "compact") -> dict:
+    """Run the cheapest linearity gate and return a compact verdict."""
+    cfg_path = Path(config).expanduser()
+    if not cfg_path.exists():
+        return cae_runtime.cae_runtime_validation_error(f"config not found: {cfg_path}")
+
+    # auto-detect script kind
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+    except Exception as exc:
+        return cae_runtime.cae_runtime_validation_error(f"config not valid JSON: {exc}")
+    pkg = str(cfg.get("package_type", "")).strip().lower()
+    if pkg in ("ansys_static_rom", "ansys_response_surface"):
+        script, kind = "ansys_g1.py", pkg
+    elif "splits" in cfg:
+        script, kind = "geometry_varying_linearity_check.py", "geometry_varying"
+    elif "cases" in cfg or "manifest" in cfg:
+        script, kind = "linearity_check.py", "fixed_mesh"
+    elif "files" in cfg or "file" in cfg:
+        script, kind = "scalar_linearity_check.py", "scalar"
+    else:
+        return cae_runtime.cae_runtime_validation_error(
+            "config does not match fixed-mesh, geometry-varying, scalar, "
+            "ansys_static_rom or ansys_response_surface G1 schemas"
+        )
+
+    script_path = SCRIPTS / script
+    if not script_path.exists():
+        return cae_runtime.cae_runtime_validation_error(f"script not found: {script_path}")
+
+    if output:
+        basis_path = Path(output).expanduser().resolve()
+        basis_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        tmp_dir = tempfile.mkdtemp(prefix="cae_g1_")
+        basis_path = Path(tmp_dir) / "basis.npz"
+
+    result_temp = tempfile.TemporaryDirectory(prefix="cae_g1_result_")
+    returncode = 1
+    txt = ""
+    g1_stderr = ""
+    combined = ""
+    structured = {}
+    try:
+        result_path = Path(result_temp.name) / "result.json"
+        args = [
+            sys.executable, str(script_path), "--config", str(cfg_path),
+            "--out", str(basis_path),
+        ]
+        if kind not in ("scalar", "ansys_response_surface"):
+            args += ["--svd-max", str(svd_max)]
+        args += ["--json-out", str(result_path)]
+        returncode, txt, g1_stderr = cae_runtime.cae_runtime_run(args, timeout=timeout)
+        combined = _combine_output(txt, g1_stderr)
+        try:
+            structured = read_result(result_path)
+        except Exception:
+            structured = {}
+    finally:
+        result_temp.cleanup()
+    if not output and (returncode != 0 or not structured):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    verdict = structured.get("verdict")
+    if returncode != 0:
+        verdict = "ERROR"
+    elif verdict is None:
+        verdict = "ERROR"
+
+    result = {
+        "kind": kind,
+        "script": script,
+        "evaluation": structured.get("evaluation"),
+        "returncode": returncode,
+        "verdict": verdict,
+        "max_test_relL2": structured.get("max_test_relL2"),
+        "mean_test_relL2": structured.get("mean_test_relL2"),
+        "baseline_mean": structured.get("baseline_mean"),
+        "baseline_max": structured.get("baseline_max"),
+        "design_rank": structured.get("design_rank"),
+        "condition_number": structured.get("condition_number"),
+        "basis_path": (
+            structured.get("basis_path")
+            if structured.get("basis_path") and Path(structured["basis_path"]).exists()
+            else str(basis_path) if basis_path.exists() else None
+        ),
+        "result_schema_version": structured.get("schema_version"),
+        "n_train": structured.get("n_train"),
+        "n_test": structured.get("n_test"),
+        "input_ranges": structured.get("input_ranges"),
+        "match_distance_median": structured.get("match_distance_median"),
+        "match_distance_max": structured.get("match_distance_max"),
+        "contaminated_by_matching_error":
+            structured.get("contaminated_by_matching_error"),
+        "report_tail": combined[-4000:] if response_format == "report" else None,
+    }
+    if response_format == "report":
+        return result
+    result = _compact(result)
+    if combined and verdict in ("ERROR", None):
+        result["report_head"] = (
+            combined[:1800]
+        )
+    return result
+
+
+# --------------------------------------------------------------------------
+# tool 4: format conversion
+# --------------------------------------------------------------------------
+def convert_format(
+    source: str,
+    output: str | None = None,
+    target_format: Literal["auto", "cgns", "tfrecord", "d3plot"] = "auto",
+    max_records: int = 1,
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Audit or convert CGNS/TFRecord/d3plot."""
+    source_path = Path(source).expanduser()
+    if not source_path.exists():
+        return cae_runtime.cae_runtime_validation_error(f"source not found: {source_path}")
+    fa = SCRIPTS / "format_adapters.py"
+    if not fa.exists():
+        return cae_runtime.cae_runtime_validation_error(
+            f"format_adapters.py not found at {fa}"
+        )
+    supported_formats = {"cgns", "tfrecord", "d3plot"}
+    resolved_format = (
+        _adapter_format(source_path)
+        if target_format == "auto" else target_format.lower()
+    )
+    if resolved_format not in supported_formats:
+        return cae_runtime.cae_runtime_validation_error(
+            f"unsupported source format: {resolved_format or 'unknown'}",
+            supported_formats=sorted(supported_formats),
+        )
+    args = [sys.executable, str(fa), "--file", str(source_path),
+            "--format", resolved_format,
+            "--max-records", str(max_records)]
+    if output:
+        output_path = Path(output).expanduser()
+        suffix = output_path.suffix.lower()
+        if suffix == ".vtu":
+            if resolved_format != "cgns":
+                return cae_runtime.cae_runtime_validation_error(
+                    "VTU export is available only for CGNS input",
+                    source_format=resolved_format,
+                )
+            args += ["--to-vtu", str(output_path)]
+        elif suffix == ".npz":
+            if resolved_format not in ("tfrecord", "d3plot"):
+                return cae_runtime.cae_runtime_validation_error(
+                    "NPZ export is available only for TFRecord or d3plot input",
+                    source_format=resolved_format,
+                )
+            args += ["--to-npz", str(output_path)]
+        else:
+            return cae_runtime.cae_runtime_validation_error(
+                f"unsupported output extension: {suffix or '<none>'}",
+                supported_outputs=[".vtu", ".npz"],
+            )
+    temp_context: tempfile.TemporaryDirectory | None = None
+    temp_context = tempfile.TemporaryDirectory(prefix="cae_format_")
+    result_path = Path(temp_context.name) / "result.json"
+    args += ["--json-out", str(result_path)]
+    try:
+        rc, txt, stderr = cae_runtime.cae_runtime_run(args, timeout=600)
+        combined = _combine_output(txt, stderr)
+        try:
+            structured = read_result(result_path)
+        except Exception:
+            structured = {}
+    finally:
+        temp_context.cleanup()
+    lines = [line for line in combined.splitlines() if line.strip()]
+    report_lines = lines[-30:] if response_format == "report" or rc != 0 else lines[:8]
+    result = {
+        "source": str(source_path),
+        "resolved_format": resolved_format,
+        "output": str(Path(output).expanduser()) if output else None,
+        "returncode": rc,
+        "structured": structured,
+        "report": "\n".join(report_lines),
+    }
+    if response_format == "report":
+        return result
+    if rc == 0:
+        result.pop("report", None)
+    return _compact(result)
+
+
+# --------------------------------------------------------------------------
+# registration
+# --------------------------------------------------------------------------
+def plan_training(
+    g1_config: str,
+    route: Literal["", "A", "B", "C", "D", "E", "F"] = "",
+    goal: Literal["stress", "displacement", "both"] = "both",
+    gpu: str = "",
+    max_epochs: int = 300,
+    training_entrypoint: str = "",
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Compact open-source route and implementation plan."""
+    result = _plan_training_impl(g1_config, route, goal, gpu, max_epochs,
+                                 training_entrypoint)
+    if response_format == "report":
+        return result
+    if result.get("error"):
+        return {"error": result["error"]}
+    availability = result.get("route_availability", {})
+    return _compact({
+        "route": result.get("route"),
+        "auto_route_info": result.get("auto_route_info"),
+        "goal": result.get("goal"),
+        "goal_guidance": result.get("goal_guidance"),
+        "architecture": result.get("architecture"),
+        "primary_library": result.get("primary_library"),
+        "data": result.get("data"),
+        "commands": result.get("commands"),
+        "gaps": result.get("gaps"),
+        "missing_dependencies": availability.get("install_commands", []),
+        "normalization": result.get("normalization"),
+    })
+
+
+TOOLS = [
+    env_probe, g0_audit, g1_linearity, convert_format,
+    plan_training, compute_ansys_rom,
+]
+
+if mcp is not None:
+    for fn in TOOLS:
+        mcp.tool()(fn)
+
+
+def main() -> None:
+    if mcp is None:
+        print("mcp SDK not installed: pip install mcp", file=sys.stderr)
+        raise SystemExit(1)
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

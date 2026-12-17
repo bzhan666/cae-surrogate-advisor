@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.14.1 - 2026-12-17（Package boundary fixes）
+
+### Fixed
+
+- Converted the MCP implementation into a real `cae_surrogate_advisor` package:
+  runtime, planning, runner and server modules now use relative imports, and
+  installed submodule imports no longer depend on running the server entrypoint
+  first.
+- Kept `python mcp/cae_advisor_mcp.py` working through a launcher only; package
+  modules no longer inject implementation directories into `sys.path`.
+- Centralized repository/installed scripts discovery in
+  `cae_runtime.scripts_dir()` and removed three duplicate path-resolution lists.
+- Made the CI mypy gate match local verification by checking both `mcp` and
+  `scripts`.
+- Added range checks for Dynamic/LTI/LPV runner parameters and aligned the MCP
+  default amplitudes with the runner CLI.
+- Returned a structured audit error when protected directories raise
+  `PermissionError` during detection.
+
+### Verified
+
+- `python -m compileall -q mcp scripts` passed.
+- `python -m pyflakes mcp scripts` passed.
+- `python -m ruff check mcp scripts` passed.
+- `python -m mypy mcp scripts` passed across 30 source files.
+- Full synthetic regression suite: **70/70 PASS**.
+- Built and verified `cae_surrogate_advisor-0.14.1-py3-none-any.whl`; installed
+  `cae_runner` and `cae_server` imports work without server-first side effects
+  or implementation directories appearing in `sys.path`.
 ## v0.14.0 - 2026-12-17（Architecture refactor）
 
 ### Changed
