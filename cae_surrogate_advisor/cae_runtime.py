@@ -72,7 +72,7 @@ LIBRARY_SPECS = {
     },
     "pandas": {
         "module": "pandas", "install": "pip install pandas",
-        "role": "Ansys Dynamic ROM CSV reader",
+        "role": "Dynamic ROM CSV reader",
     },
     "XGBoost": {
         "module": "xgboost", "install": "pip install xgboost",

@@ -95,7 +95,7 @@ def manifest_rows(cfg_path: Path, cfg: dict) -> tuple[Path, list[dict]] | None:
 
 def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
     pkg = str(cfg.get("package_type", "")).strip().lower()
-    if pkg == "ansys_response_surface":
+    if pkg == "response_surface":
         root = resolve_data_root(cfg_path, cfg)
         total = count_numeric_rows(root / cfg.get("inputs_file", "inputs.dat"))
         tr = cfg.get("train_indices")
@@ -110,15 +110,15 @@ def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
             return {
                 "n_train": n_train,
                 "n_test": n_test,
-                "source": "ansys response surface explicit split",
+                "source": "response surface explicit split",
             }
         return {
             "n_train": total,
             "n_test": None,
-            "source": "ansys response surface (LOO over all design points)",
+            "source": "response surface (LOO over all design points)",
         }
 
-    if pkg == "ansys_static_rom":
+    if pkg == "static_rom":
         root = resolve_data_root(cfg_path, cfg)
         doe = root / "doe.csv"
         if not doe.is_file():
@@ -149,7 +149,7 @@ def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
             return {
                 "n_train": n_train,
                 "n_test": n_test,
-                "source": "ansys static rom explicit split",
+                "source": "static rom explicit split",
             }
         if str(cfg.get("evaluation", "auto")).lower() != "loo":
             for rom_file in sorted(root.glob("roms/*.rom")):
@@ -184,7 +184,7 @@ def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
         return {
             "n_train": total,
             "n_test": None,
-            "source": "ansys static rom (LOO over all snapshots)",
+            "source": "static rom (LOO over all snapshots)",
         }
 
     if "files" in cfg:
@@ -278,7 +278,7 @@ def first_training_case(cfg_path: Path, cfg: dict) -> Path | None:
 
 def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
     pkg = str(cfg.get("package_type", "")).strip().lower()
-    if pkg == "ansys_response_surface":
+    if pkg == "response_surface":
         root = resolve_data_root(cfg_path, cfg)
         inputs_file = root / cfg.get("inputs_file", "inputs.dat")
         if inputs_file.is_file():
@@ -292,7 +292,7 @@ def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
                         else text.split()
                     )
                     return len(tokens)
-    if pkg == "ansys_static_rom":
+    if pkg == "static_rom":
         root = resolve_data_root(cfg_path, cfg)
         doe = root / "doe.csv"
         if not doe.is_file():

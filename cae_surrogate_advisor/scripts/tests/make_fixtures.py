@@ -238,12 +238,12 @@ def build_static_rom(root, n=20, n_points=12, seed=8):
     rom_prefix = np.asarray([1, len(rom_hdr)], dtype="<u4").tobytes()
     (root / "roms" / "myROM.rom").write_bytes(rom_prefix + rom_hdr)
     cfg = {
-        "package_type": "ansys_static_rom",
+        "package_type": "static_rom",
         "data_root": str(root),
     }
     (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
     cfg_loo = {
-        "package_type": "ansys_static_rom",
+        "package_type": "static_rom",
         "data_root": str(root),
         "evaluation": "loo",
     }
@@ -288,7 +288,7 @@ def build_response_surface(root):
     (root / "inputs.dat").write_text("\n".join(in_lines) + "\n", encoding="utf8")
     (root / "outputs.dat").write_text("\n".join(out_lines) + "\n", encoding="utf8")
     cfg = {
-        "package_type": "ansys_response_surface",
+        "package_type": "response_surface",
         "data_root": str(root),
         "evaluation": "loo",
     }

@@ -1,9 +1,9 @@
-"""G0 audit for Ansys Twin Builder data packages (advisor-side, no fitting).
+"""G0 audit for Twin Builder data packages (advisor-side, no fitting).
 
 Auto-detects the package type and prints the audit tables the skill needs:
 
   static-rom     Snapshots/*.bin + doe.csv + settings.json
-                 (Ansys Static ROM Builder: 8-byte count header + float64)
+                 (Static ROM Builder: 8-byte count header + float64)
   dynamic-rom    <scenario>/<scenario>_exc.csv + _out.csv
                  (';' separated time series from Dynamic ROM Builder)
   lpv            dataInfo.txt + *.txt training files
@@ -12,7 +12,7 @@ Auto-detects the package type and prints the audit tables the skill needs:
                  (Thermal Model Identification / TDVF)
 
 Usage:
-  python ansys_g0_audit.py --dir <package folder>
+  python g0_audit.py --dir <package folder>
 
 This is a G0/G1 *diagnostic* tool: it reports ranks, POD spectra and LOO
 numbers. It never builds or trains a ROM.
@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from .ansys_g1 import (
+    from .g1_linearity import (
         evaluate_response_surface_degree,
         parse_rom_header,
         poly_design_matrix,
@@ -37,7 +37,7 @@ except ImportError:
     HERE = Path(__file__).resolve().parent
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
-    from ansys_g1 import (  # type: ignore[no-redef]
+    from g1_linearity import (  # type: ignore[no-redef]
         evaluate_response_surface_degree,
         parse_rom_header,
         poly_design_matrix,
@@ -331,7 +331,7 @@ def main():
                       audit_thermal_id, audit_response_surface):
             found = audit(str(cand)) or found
     if not found:
-        raise SystemExit(f"no known Ansys package layout detected under {d}")
+        raise SystemExit(f"no known package layout detected under {d}")
 
 
 if __name__ == "__main__":

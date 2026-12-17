@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,20 @@ import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 try:
-    from .ansys_lti_rom import fit_channel
-    from .result_contract import write_result
+    from ..result_contract import write_result
 except ImportError:
-    from ansys_lti_rom import fit_channel  # type: ignore[no-redef]
+    _SCRIPTS = Path(__file__).resolve().parent.parent
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     from result_contract import write_result  # type: ignore[no-redef]
+
+try:
+    from .fit_lti_state_space import fit_channel
+except ImportError:
+    _ROUTE_FITS = Path(__file__).resolve().parent
+    if str(_ROUTE_FITS) not in sys.path:
+        sys.path.insert(0, str(_ROUTE_FITS))
+    from fit_lti_state_space import fit_channel  # type: ignore[no-redef]
 
 
 def load_step(root: Path, input_name: str, parameter: float) -> tuple[np.ndarray, np.ndarray]:
@@ -338,7 +348,10 @@ def main() -> None:
                     help="comma-separated AEDT dataset:output pairs for comparison")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
-    from ansys_aedt_datasets import read_datasets
+    try:
+        from ..loaders.twin_builder_exports import read_datasets
+    except ImportError:
+        from loaders.twin_builder_exports import read_datasets  # type: ignore[no-redef]
     datasets = read_datasets(args.aedt_file)
     if args.schedule_dataset not in datasets:
         raise SystemExit(f"dataset {args.schedule_dataset} not found")

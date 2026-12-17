@@ -70,17 +70,19 @@ access only when `check_discover=True`.
 
 ## Execution paths
 
-- Static ROM / Response Surface: `ansys_g1.py`.
-- Dynamic ROM: `ansys_dynamic_rom.py` (training-only model zoo: ARX and
-  polynomial NARX; leave-one-learning-scenario-out selection).
-- LTI/TDVF: `ansys_lti_rom.py` (parsimonious exponential modal fit).
-- LPV: `ansys_lpv_rom.py` (causal convolution plus local diagonal state-space
-  interpolation; report both stability/error evidence).
+- Static ROM / Response Surface: `g1_linearity.py`.
+- Dynamic ROM: `route_fits/fit_dynamic_rom.py` (training-only model zoo: ARX
+  and polynomial NARX; leave-one-learning-scenario-out selection).
+- LTI/TDVF: `route_fits/fit_lti_state_space.py` (parsimonious exponential
+  modal fit).
+- LPV: `route_fits/fit_lpv.py` (causal convolution plus local diagonal
+  state-space interpolation; report both stability/error evidence).
 - LPV guard: report scheduling extrapolation and leave-one-parameter-out
   uncertainty before deployment.
-- Vendor headers: `official_rom_header.py`.
-- Embedded AEDT datasets: `ansys_aedt_datasets.py`.
-- Unified MCP dispatch: `compute_ansys_rom`.
+- Vendor headers: `loaders/official_rom_header.py`.
+- Embedded AEDT datasets: `loaders/twin_builder_exports.py`.
+- Unified MCP dispatch: `fit_surrogate` (the `compute_ansys_rom` name stays
+  as a deprecated alias for one release).
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
 - Portable deliverable: `export_surrogate_package.py` (model, inference,
   metadata, validation and reports). LTI additionally retains a Modelica block.

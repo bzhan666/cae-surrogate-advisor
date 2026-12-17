@@ -37,7 +37,7 @@ Two fit modes:
     input coupling is well above noise.
 
 Usage:
-  python route_c_arx.py --csv data.csv --time-col 0 --input-cols 5 \
+  python route_fits/fit_arx.py --csv data.csv --time-col 0 --input-cols 5 \
       --output-cols 1,2,3,4 --train-frac 0.5 --out arx_results.json
 
 Exit code 0. Advisor-only: fits a small linear model, never launches

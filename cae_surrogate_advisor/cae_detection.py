@@ -40,15 +40,15 @@ KIND_ROUTE_TABLE = {
         "routes": ["E"],
         "reason": "scalar table; response surface",
     },
-    "ansys_twin_builder": {
+    "twin_builder_package": {
         "routes": ["C", "D"],
-        "reason": "Ansys Twin Builder package; dynamic ROM or parametric",
+        "reason": "Twin Builder package; dynamic ROM or parametric",
     },
 }
 
 CONFIG_PKG_ROUTE = {
-    "ansys_static_rom": "ansys_static_rom",
-    "ansys_response_surface": "ansys_response_surface",
+    "static_rom": "static_rom",
+    "response_surface": "response_surface",
 }
 
 DETECT_MAX_DEPTH = 6
@@ -95,7 +95,7 @@ def detect(path: Path) -> tuple[str, dict]:
 
     names = {item.name for item in path.iterdir()}
     dynamic_scenarios = []
-    nested_ansys = []
+    nested_packages = []
     for child in path.iterdir():
         if not child.is_dir():
             continue
@@ -128,7 +128,7 @@ def detect(path: Path) -> tuple[str, dict]:
                     for grandchild in grandchildren
                 )
                 if direct_marker or scenario_marker or nested_marker or nested_scenario:
-                    nested_ansys.append(f"{child.name}/{sub.name}")
+                    nested_packages.append(f"{child.name}/{sub.name}")
     if "system" in names and (
         "constant" in names
         or any(name.endswith(".foam") or name.endswith(".OpenFOAM") for name in names)
@@ -139,13 +139,13 @@ def detect(path: Path) -> tuple[str, dict]:
         "Input_PortNames.txt", "inputs.dat", "outputs.dat",
     } & names or \
             any(name.endswith("_exc.csv") or name.endswith("_out.csv") for name in names) or \
-            dynamic_scenarios or nested_ansys:
+            dynamic_scenarios or nested_packages:
         evidence = {"top": sorted(names)[:12]}
         if dynamic_scenarios:
             evidence["scenario_dirs"] = sorted(dynamic_scenarios)[:8]
-        if nested_ansys:
-            evidence["package_dirs"] = sorted(nested_ansys)[:8]
-        return "ansys_twin_builder", evidence
+        if nested_packages:
+            evidence["package_dirs"] = sorted(nested_packages)[:8]
+        return "twin_builder_package", evidence
     if "manifest.json" in names and "samples" in names:
         return "mesh_dataset_manifest", {"manifest": "manifest.json"}
     if any(name.endswith(".data") for name in names):

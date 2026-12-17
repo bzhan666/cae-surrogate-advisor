@@ -231,7 +231,7 @@ scripts, which print the N/A verdict instead of fitting.
 | Status | **Route C CLOSED LOOP COMPLETED** - first dynamics case: G0 -> G1 -> G2 -> implementation -> acceptance |
 
 Gate chain (all numbers reproducible via `scripts/scalar_linearity_check.py`
-and `scripts/route_c_arx.py`):
+and `scripts/route_fits/fit_arx.py`):
 
 1. **G0**: MCP `g0_audit` returns `simcenter_scalar_table` (single-file CSV
    detection, first real-file verification of the v0.5 fix).
@@ -241,7 +241,7 @@ and `scripts/route_c_arx.py`):
    not the instantaneous value.
 3. **G2**: Route C (dynamics). `plan_training(route="C")` returns the PyDMD
    toolchain with implementation recipe and acceptance checklist.
-4. **Implementation** (`scripts/route_c_arx.py`, first-order ARX):
+4. **Implementation** (`scripts/route_fits/fit_arx.py`, first-order ARX):
    T(t+1) = a*T(t) + b*Q(t) + c fitted on the first 424 steps,
    sequential simulation over the last 424.
 
@@ -253,7 +253,7 @@ and `scripts/route_c_arx.py`):
 | T_d | 0.1028 | 0.0210 | 0.0773 | 4.9x |
 | **mean** | **0.1587** | **0.0716** | 0.1373 | **2.2x** |
 
-Modeling lesson (documented in `route_c_arx.py --help`): the input
+Modeling lesson (documented in `route_fits/fit_arx.py --help`): the input
 coupling b sits at the noise level (~1e-6, DC gain ~1e-4 - essentially
 indistinguishable from zero over this window). With the coupling
 unidentifiable, the parsimonious SHARED model (3 parameters total,

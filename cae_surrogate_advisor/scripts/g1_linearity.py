@@ -1,8 +1,8 @@
-"""G1 gate for Ansys Twin Builder Static ROM and Response Surface packages.
+"""G1 gate for Twin Builder Static ROM and Response Surface packages.
 
 Supports two package types without requiring a VTU/VTP mesh export:
 
-1. "ansys_response_surface":
+1. "response_surface":
    Reads inputs.dat + outputs.dat (semicolon-separated tables).
    Evaluates train-only standardized affine fit (and optional degree 1..3
    complete polynomial diagnostics with combinations_with_replacement)
@@ -12,7 +12,7 @@ Supports two package types without requiring a VTU/VTP mesh export:
    zero-output points are excluded from relative error and reported with
    absolute error.
 
-2. "ansys_static_rom":
+2. "static_rom":
    Reads Snapshots/*.bin (8-byte <u8 count header + float64 payload),
    doe.csv and settings.json.
    Split resolution order:
@@ -97,7 +97,7 @@ def read_table(path: str | Path) -> tuple[list[str], np.ndarray]:
 
 
 def read_doe(path: str | Path) -> tuple[list[str], list[str], np.ndarray]:
-    """Read Ansys Static ROM doe.csv -> (snapshot_files, input_names, X)."""
+    """Read Static ROM doe.csv -> (snapshot_files, input_names, X)."""
     lines = [
         line.strip()
         for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
@@ -199,7 +199,7 @@ def load_static_rom_package(root: str | Path) -> dict:
 
 
 def parse_rom_header(path: str | Path) -> dict | None:
-    """Parse the embedded JSON header at the start of an Ansys .rom binary."""
+    """Parse the embedded JSON header at the start of a Static ROM .rom binary."""
     raw = Path(path).read_bytes()
     if len(raw) < 12:
         return None
@@ -482,7 +482,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             "a parametric response surface is undefined."
         )
         write_result(args.json_out, {
-            "kind": "ansys_response_surface",
+            "kind": "response_surface",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "input_ranges": named_ranges(in_names, ref_x),
@@ -503,7 +503,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
     if args.audit:
         print("audit-only mode: G0 report above; no fit performed.")
         write_result(args.json_out, {
-            "kind": "ansys_response_surface",
+            "kind": "response_surface",
             "evaluation": eval_mode,
             "verdict": "AUDIT_ONLY",
             "input_ranges": named_ranges(in_names, ref_x),
@@ -518,7 +518,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"{A0.shape[1]} coefficients (need > {A0.shape[1]})."
         )
         write_result(args.json_out, {
-            "kind": "ansys_response_surface",
+            "kind": "response_surface",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "n_train": min_train_len,
@@ -548,7 +548,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             "relative error is undefined."
         )
         write_result(args.json_out, {
-            "kind": "ansys_response_surface",
+            "kind": "response_surface",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "input_ranges": named_ranges(in_names, ref_x),
@@ -644,7 +644,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
         "affine": affine,
         "active": deg1["active"].tolist(),
         "n_inputs": len(in_names),
-        "package_type": "ansys_response_surface",
+        "package_type": "response_surface",
         "evaluation": eval_mode,
     }
     np.savez_compressed(
@@ -655,7 +655,7 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
         meta=np.array(json.dumps(meta)),
     )
     write_result(args.json_out, {
-        "kind": "ansys_response_surface",
+        "kind": "response_surface",
         "input_names": in_names,
         "output_names": out_names,
         "evaluation": eval_mode,
@@ -751,7 +751,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             "superposition cannot be tested."
         )
         write_result(args.json_out, {
-            "kind": "ansys_static_rom",
+            "kind": "static_rom",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "input_ranges": named_ranges(in_names, ref_x),
@@ -772,7 +772,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
     if args.audit:
         print("audit-only mode: G0 report above; no fit performed.")
         write_result(args.json_out, {
-            "kind": "ansys_static_rom",
+            "kind": "static_rom",
             "evaluation": eval_mode,
             "verdict": "AUDIT_ONLY",
             "input_ranges": named_ranges(in_names, ref_x),
@@ -787,7 +787,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"{A0.shape[1]} coefficients (need > {A0.shape[1]})."
         )
         write_result(args.json_out, {
-            "kind": "ansys_static_rom",
+            "kind": "static_rom",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "n_train": min_train_len,
@@ -886,7 +886,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
     if not fit_rels:
         print("\nVERDICT: N/A - all validation snapshots have zero norm.")
         write_result(args.json_out, {
-            "kind": "ansys_static_rom",
+            "kind": "static_rom",
             "evaluation": eval_mode,
             "verdict": "N/A",
             "input_ranges": numeric_ranges(ref_x),
@@ -931,7 +931,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         "affine": affine,
         "active": active0.tolist(),
         "n_inputs": len(in_names),
-        "package_type": "ansys_static_rom",
+        "package_type": "static_rom",
         "evaluation": eval_mode,
     }
     np.savez_compressed(
@@ -942,7 +942,7 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
         meta=np.array(json.dumps(meta)),
     )
     write_result(args.json_out, {
-        "kind": "ansys_static_rom",
+        "kind": "static_rom",
         "input_names": in_names,
         "output_names": [field_name],
         "evaluation": eval_mode,
@@ -981,14 +981,14 @@ def main() -> None:
     cfg_path = Path(args.config).expanduser().resolve()
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     pkg = str(cfg.get("package_type", "")).strip().lower()
-    if pkg == "ansys_response_surface":
+    if pkg == "response_surface":
         run_response_surface_g1(cfg, cfg_path, args)
-    elif pkg == "ansys_static_rom":
+    elif pkg == "static_rom":
         run_static_rom_g1(cfg, cfg_path, args)
     else:
         raise SystemExit(
             f"unsupported package_type {pkg!r}; expected "
-            f"'ansys_response_surface' or 'ansys_static_rom'"
+            f"'response_surface' or 'static_rom'"
         )
 
 

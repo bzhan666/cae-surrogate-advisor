@@ -96,7 +96,7 @@ RTX 3090 + physicsnemo 26.03 container, real scipy):
 | `scripts/linearity_check.py` | one fixed mesh for all cases; optional `derived` (von Mises from a 6-component tensor); `--audit`, `--svd-max`, `--thresh`, `--out` |
 | `scripts/geometry_varying_linearity_check.py` | per-case meshes: bbox normalization + KDTree matching; `--audit`, `--match-tol`, `--svd-max`, `--thresh`, `--max-train`, `--max-test`, `--out` |
 | `scripts/scalar_linearity_check.py` | scalar QOI tables (Simcenter `.data` XY, CSV/TSV): same standardized affine fit, max relL2 verdict, train-mean baseline and N/A checks; no mesh needed |
-| `scripts/ansys_g0_audit.py` | auto-detects Ansys Twin Builder packages (Static ROM, Dynamic ROM, LPV, Thermal Model ID, Response Surface) and prints G0 facts (layout, ranges, POD spectrum, LOO) |
+| `scripts/g0_audit.py` | auto-detects Ansys Twin Builder packages (Static ROM, Dynamic ROM, LPV, Thermal Model ID, Response Surface) and prints G0 facts (layout, ranges, POD spectrum, LOO) |
 | `scripts/linear_predict.py` | consume `affine_basis.npz`: predict fields for new inputs, optionally write a VTU and compare against a truth file |
 
 ## Scalar QOI tables (no mesh)

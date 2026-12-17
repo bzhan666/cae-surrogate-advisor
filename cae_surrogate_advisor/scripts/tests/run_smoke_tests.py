@@ -13,8 +13,8 @@ subprocesses and checks the current end-to-end contract:
   underdet    VERDICT: N/A (n_train <= n_coefficients)
   predict     linear_predict.py roundtrip relL2 < 1e-6, signed inputs
   scalar      scalar_linearity_check.py: EXACT / NOT linear / N/A + predictor
-  ARX         route_c_arx.py: deterministic multi-input sequential simulation
-  ansys       ansys_g0_audit.py: Static ROM + Dynamic ROM layouts
+  ARX         route_fits/fit_arx.py: deterministic multi-input sequential simulation
+  twin builder g0_audit.py: Static ROM + Dynamic ROM layouts
   adapters    format_adapters.py: TFRecord and MultiBlock leaf export
   packages    Dynamic, LTI, LPV and static portable-model inference
   numerics    NARX feature order, exact LTI ZOH, LPV domain guard
@@ -93,10 +93,10 @@ def main():
     lin = str(SCRIPTS / "linearity_check.py")
     geo = str(SCRIPTS / "geometry_varying_linearity_check.py")
     scal = str(SCRIPTS / "scalar_linearity_check.py")
-    ansys = str(SCRIPTS / "ansys_g0_audit.py")
-    ansys_g1 = str(SCRIPTS / "ansys_g1.py")
+    g0_script = str(SCRIPTS / "g0_audit.py")
+    g1_script = str(SCRIPTS / "g1_linearity.py")
     fmt = str(SCRIPTS / "format_adapters.py")
-    arx = str(SCRIPTS / "route_c_arx.py")
+    arx = str(SCRIPTS / "route_fits" / "fit_arx.py")
     pred = str(SCRIPTS / "linear_predict.py")
     cfg = {k: str(v / "config.json") for k, v in fx.items() if v is not None}
 
@@ -530,29 +530,29 @@ def main():
           and mcp_geometry["match_distance_max"] is not None
           and mcp_geometry["contaminated_by_matching_error"])
 
-    mcp_ansys = mcp_mod.g0_audit(str(fx["static_rom"]))
-    check("mcp g0 ansys subprocess",
-          mcp_ansys.get("returncode") == 0
-          and "report_head" not in mcp_ansys)
+    mcp_g0_static = mcp_mod.g0_audit(str(fx["static_rom"]))
+    check("mcp g0 twin builder subprocess",
+          mcp_g0_static.get("returncode") == 0
+          and "report_head" not in mcp_g0_static)
     mcp_dynamic = mcp_mod.g0_audit(str(fx["dynamic_rom"]))
-    check("mcp g0 ansys dynamic scenarios",
-          mcp_dynamic.get("kind") == "ansys_twin_builder"
+    check("mcp g0 twin builder dynamic scenarios",
+          mcp_dynamic.get("kind") == "twin_builder_package"
           and mcp_dynamic.get("returncode") == 0
           and "report_head" not in mcp_dynamic)
 
-    rc, out = run([ansys, "--dir", str(fx["static_rom"])])
+    rc, out = run([g0_script, "--dir", str(fx["static_rom"])])
     m = re.search(r"affine LOO relL2: max ([0-9.eE+-]+)", out)
-    check("ansys static rom", rc == 0 and "Static ROM package" in out
+    check("twin builder static rom", rc == 0 and "Static ROM package" in out
           and "rom header (myROM.rom)" in out
           and m is not None and float(m.group(1)) < 1e-6,
           f"LOO max {m.group(1)}" if m else "no LOO parsed")
-    rc, out = run([ansys, "--dir", str(fx["dynamic_rom"])])
-    check("ansys dynamic rom", rc == 0 and "Dynamic ROM package" in out
+    rc, out = run([g0_script, "--dir", str(fx["dynamic_rom"])])
+    check("twin builder dynamic rom", rc == 0 and "Dynamic ROM package" in out
           and "input reduction" in out)
-    rc, out = run([ansys, "--dir", str(fx["response_surface"])])
+    rc, out = run([g0_script, "--dir", str(fx["response_surface"])])
     m_deg1 = re.search(r"degree-1 \(3 terms\) per-output LOO relL2: max ([0-9.eE+-]+)", out)
     m_deg3 = re.search(r"degree-3 \(10 terms\) per-output LOO relL2: max ([0-9.eE+-]+)", out)
-    check("ansys response surface per-output + full cubic",
+    check("twin builder response surface per-output + full cubic",
           rc == 0
           and m_deg1 is not None and float(m_deg1.group(1)) > 0.1
           and m_deg3 is not None and float(m_deg3.group(1)) < 1e-9,
@@ -676,7 +676,7 @@ def main():
 
     from run_rom_case import compact_script_result
     empty_dynamic = compact_script_result(
-        "ansys_dynamic_rom.py", {"selected_model": {"scenarios": {}}}
+        "route_fits/fit_dynamic_rom.py", {"selected_model": {"scenarios": {}}}
     )
     check("dynamic compact rejects empty metrics as deployable",
           empty_dynamic.get("selected_deployable") is False)
@@ -721,7 +721,7 @@ def main():
         "--out", str(work / "lpv_run_result.json"),
     ])
     lpv_run = json.loads((work / "lpv_run_result.run.json").read_text(encoding="utf8"))
-    from ansys_aedt_datasets import read_datasets as read_aedt
+    from loaders.twin_builder_exports import read_datasets as read_aedt
     aedt = read_aedt(fx["lpv_thermal"] / "validation.aedt")
     truth = np.asarray(aedt["$CH34"]["value"])
     lpv_result = json.loads(Path(lpv_run["result_path"]).read_text(encoding="utf8"))
@@ -729,7 +729,7 @@ def main():
     causal_prediction = np.asarray(lpv_result["causal_lpv"]["prediction"])[:, 0] + truth[0]
     lpv_guard = lpv_result["state_space_lpv"]["schedule_guard"]
     lpv_uncertainty = lpv_result["state_space_lpv"]["uncertainty"]
-    from ansys_lpv_rom import schedule_context as lpv_schedule_context
+    from route_fits.fit_lpv import schedule_context as lpv_schedule_context
     truth_at_prediction = np.interp(np.asarray(lpv_result["state_space_lpv"]["validation_time"]),
                                     np.asarray(aedt["$CH34"]["time"]), truth)
     state_error = state_prediction - truth_at_prediction
@@ -902,13 +902,13 @@ def main():
         and ood_rejected,
     )
 
-    rc, out = run([ansys_g1, "--config", str(fx["static_rom"] / "config.json")])
-    check("ansys_g1 static rom (.rom split)",
+    rc, out = run([g1_script, "--config", str(fx["static_rom"] / "config.json")])
+    check("g1_linearity static rom (.rom split)",
           rc == 0
           and "from myROM.rom svdLearnSnapshots" in out
           and "EXACT affine/linear map" in out)
-    rc, out = run([ansys_g1, "--config", str(fx["response_surface"] / "config.json")])
-    check("ansys_g1 response surface (per-output LOO)",
+    rc, out = run([g1_script, "--config", str(fx["response_surface"] / "config.json")])
+    check("g1_linearity response surface (per-output LOO)",
           rc == 0
           and "zero-output validation rows: 1" in out
           and "degree-3 (10 terms)" in out
@@ -919,8 +919,8 @@ def main():
         timeout=120,
         output=str(work / "mcp_static_rom_basis.npz"),
     )
-    check("mcp g1 ansys_static_rom (.rom split)",
-          mcp_srom_g1.get("kind") == "ansys_static_rom"
+    check("mcp g1 static_rom (.rom split)",
+          mcp_srom_g1.get("kind") == "static_rom"
           and mcp_srom_g1.get("evaluation") == "rom_split"
           and mcp_srom_g1.get("verdict") == "EXACT"
           and mcp_srom_g1.get("n_train") == 10
@@ -932,8 +932,8 @@ def main():
         timeout=120,
         output=str(work / "mcp_static_rom_loo_basis.npz"),
     )
-    check("mcp g1 ansys_static_rom (LOO)",
-          mcp_srom_loo.get("kind") == "ansys_static_rom"
+    check("mcp g1 static_rom (LOO)",
+          mcp_srom_loo.get("kind") == "static_rom"
           and mcp_srom_loo.get("evaluation") == "loo"
           and mcp_srom_loo.get("verdict") == "EXACT"
           and mcp_srom_loo.get("n_train") is None
@@ -943,8 +943,8 @@ def main():
         timeout=120,
         output=str(work / "mcp_rs_basis.npz"),
     )
-    check("mcp g1 ansys_response_surface (per-output LOO)",
-          mcp_rs_g1.get("kind") == "ansys_response_surface"
+    check("mcp g1 response_surface (per-output LOO)",
+          mcp_rs_g1.get("kind") == "response_surface"
           and mcp_rs_g1.get("evaluation") == "loo"
           and mcp_rs_g1.get("verdict") == "NOT_LINEAR"
           and mcp_rs_g1.get("n_train") is None
@@ -1029,7 +1029,9 @@ def main():
               and bool(mcp_d3plot.get("report_head", "")))
 
     script_module_names = sorted(
-        path.stem for path in SCRIPTS.glob("*.py") if path.stem != "__init__"
+        ".".join(path.relative_to(SCRIPTS).with_suffix("").parts)
+        for path in SCRIPTS.rglob("*.py")
+        if path.stem != "__init__" and "tests" not in path.parts
     )
     script_modules = [
         importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
@@ -1037,9 +1039,11 @@ def main():
     ]
     check(
         "scripts import as package members",
-        len(script_modules) == 18
-        and all(module.__package__ == "cae_surrogate_advisor.scripts"
-                for module in script_modules),
+        len(script_modules) >= 18
+        and all(
+            (module.__package__ or "").startswith("cae_surrogate_advisor.scripts")
+            for module in script_modules
+        ),
         f"imported={len(script_modules)}",
     )
 

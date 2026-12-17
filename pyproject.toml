@@ -42,6 +42,8 @@ packages = [
   "cae_surrogate_advisor",
   "cae_surrogate_advisor.scripts",
   "cae_surrogate_advisor.scripts.export_formats",
+  "cae_surrogate_advisor.scripts.loaders",
+  "cae_surrogate_advisor.scripts.route_fits",
 ]
 
 [tool.setuptools.package-data]

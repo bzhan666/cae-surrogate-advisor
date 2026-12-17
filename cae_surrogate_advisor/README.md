@@ -34,9 +34,9 @@ those files and does not scrape verdict text or parse JSON from stdout.
 - OpenFOAM case directories
 - VTU, VTP and VTK mesh files
 - CGNS, TFRecord and LS-DYNA d3plot through `cae_surrogate_advisor/scripts/format_adapters.py`
-- Ansys Twin Builder packages through `cae_surrogate_advisor/scripts/ansys_g0_audit.py`
-  and `cae_surrogate_advisor/scripts/ansys_g1.py`
-  (`package_type: "ansys_static_rom"` / `"ansys_response_surface"`)
+- Ansys Twin Builder packages through `cae_surrogate_advisor/scripts/g0_audit.py`
+  and `cae_surrogate_advisor/scripts/g1_linearity.py`
+  (`package_type: "static_rom"` / `"response_surface"`)
 - Simcenter scalar `.data` tables and CSV/TSV time series
 - Fixed-mesh and geometry-varying sample packages
 

@@ -100,7 +100,6 @@ def env_probe(
     for label, bins in {
         "openfoam": ["simpleFoam", "sonicFoam", "pimpleFoam"],
         "calculix": ["ccx"],
-        "ansys": ["ansys", "runwb2"],
         "simcenter": ["simcenter"],
         "lsdyna": ["ls-dyna"],
     }.items():
@@ -218,9 +217,9 @@ def _g0_audit_impl(path: str) -> dict:
         out = _audit_mesh_dir(p, kind)
         out["evidence"] = ev
         return out
-    if kind == "ansys_twin_builder":
+    if kind == "twin_builder_package":
         rc, txt, stderr = cae_runtime.cae_runtime_run(
-            [sys.executable, str(SCRIPTS / "ansys_g0_audit.py"),
+            [sys.executable, str(SCRIPTS / "g0_audit.py"),
                                 "--dir", str(p)])
         return {
             "kind": kind,
@@ -382,8 +381,8 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
     except Exception as exc:
         return cae_runtime.cae_runtime_validation_error(f"config not valid JSON: {exc}")
     pkg = str(cfg.get("package_type", "")).strip().lower()
-    if pkg in ("ansys_static_rom", "ansys_response_surface"):
-        script, kind = "ansys_g1.py", pkg
+    if pkg in ("static_rom", "response_surface"):
+        script, kind = "g1_linearity.py", pkg
     elif "splits" in cfg:
         script, kind = "geometry_varying_linearity_check.py", "geometry_varying"
     elif "cases" in cfg or "manifest" in cfg:
@@ -393,7 +392,7 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
     else:
         return cae_runtime.cae_runtime_validation_error(
             "config does not match fixed-mesh, geometry-varying, scalar, "
-            "ansys_static_rom or ansys_response_surface G1 schemas"
+            "static_rom or response_surface G1 schemas"
         )
 
     script_path = SCRIPTS / script
@@ -419,7 +418,7 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
             sys.executable, str(script_path), "--config", str(cfg_path),
             "--out", str(basis_path),
         ]
-        if kind not in ("scalar", "ansys_response_surface"):
+        if kind not in ("scalar", "response_surface"):
             args += ["--svd-max", str(svd_max)]
         args += ["--json-out", str(result_path)]
         returncode, txt, g1_stderr = cae_runtime.cae_runtime_run(args, timeout=timeout)

@@ -1,4 +1,4 @@
-"""Detect and run an open-source Ansys ROM baseline from one case root."""
+"""Detect and run an open-source ROM baseline from one case root."""
 from __future__ import annotations
 
 import argparse
@@ -17,7 +17,8 @@ SCRIPTS = Path(__file__).resolve().parent
 
 
 def compact_script_result(script: str, result: dict) -> dict | None:
-    if script == "ansys_dynamic_rom.py":
+    name = Path(script).name
+    if name == "fit_dynamic_rom.py":
         selection = result.get("model_selection") or {}
         selected = result.get("selected_model") or {}
         metrics = selected.get("scenarios") or {}
@@ -35,13 +36,13 @@ def compact_script_result(script: str, result: dict) -> dict | None:
                 item.get("deployable") for item in metrics.values()
             ),
         }
-    if script == "ansys_lti_rom.py":
+    if name == "fit_lti_state_space.py":
         return {
             key: result.get(key) for key in (
                 "retained_channels", "retained_relL2_max", "retained_relL2_mean"
             )
         }
-    if script == "ansys_lpv_rom.py":
+    if name == "fit_lpv.py":
         primary = result.get("state_space_lpv") or result.get("causal_lpv") or {}
         compact = {
             "inputs": primary.get("inputs"),
@@ -95,7 +96,7 @@ def scenarios(root: Path) -> list[str]:
 
 
 def infer_dynamic_split(root: Path, all_scenarios: list[str]) -> tuple[list[str], list[str]]:
-    from official_rom_header import parse_rom_header
+    from loaders.official_rom_header import parse_rom_header
     learned = set()
     for path in sorted(root.glob("roms/*.rom")):
         try:
@@ -222,11 +223,11 @@ def main() -> None:
             "--memory", str(args.memory), "--alpha", str(args.alpha),
             "--model-selection", args.model_selection,
         ]
-        script = "ansys_dynamic_rom.py"
+        script = "route_fits/fit_dynamic_rom.py"
     elif package_type == "lti":
         package_root = discover_lti(args.root) or args.root
         script_args = ["--package", str(package_root), "--zero-tolerance", str(args.zero_tolerance)]
-        script = "ansys_lti_rom.py"
+        script = "route_fits/fit_lti_state_space.py"
     else:
         package_root = discover_lpv(args.root) or args.root
         if not args.aedt_file or not args.schedule_dataset:
@@ -238,7 +239,7 @@ def main() -> None:
         ]
         if args.reference_map:
             script_args.extend(["--reference-map", args.reference_map])
-        script = "ansys_lpv_rom.py"
+        script = "route_fits/fit_lpv.py"
 
     output_path = args.out.resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +13,13 @@ from sklearn.linear_model import Ridge
 from sklearn.preprocessing import PolynomialFeatures
 
 try:
-    from .official_rom_header import parse_rom_header
-    from .result_contract import write_result
+    from ..loaders.official_rom_header import parse_rom_header
+    from ..result_contract import write_result
 except ImportError:
-    from official_rom_header import parse_rom_header  # type: ignore[no-redef]
+    _SCRIPTS = Path(__file__).resolve().parent.parent
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
+    from loaders.official_rom_header import parse_rom_header  # type: ignore[no-redef]
     from result_contract import write_result  # type: ignore[no-redef]
 
 
@@ -239,7 +243,10 @@ def select_dynamic_model(data: dict, train: list[str], validation: list[str],
 
 
 def official_header(root: Path) -> list[dict]:
-    from official_rom_header import compact
+    try:
+        from ..loaders.official_rom_header import compact
+    except ImportError:
+        from loaders.official_rom_header import compact  # type: ignore[no-redef]
     return [compact(parse_rom_header(path)) for path in sorted(root.glob("roms/*.rom"))]
 
 

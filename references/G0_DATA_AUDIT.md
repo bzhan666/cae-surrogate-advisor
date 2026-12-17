@@ -10,7 +10,7 @@ complete.
 `scripts/geometry_varying_linearity_check.py --audit` (per-case meshes, reads
 every case) print most of this table - splits, mesh size, field layout, mask
 coverage, per-input extremes per split, numeric rank - without fitting.
-`scripts/ansys_g0_audit.py --dir <package>` additionally auto-detects Ansys
+`scripts/g0_audit.py --dir <package>` additionally auto-detects Ansys
 Twin Builder packages (Static ROM, Dynamic ROM, LPV, Thermal Model
 Identification, Response Surface) and prints the same G0 facts.
 
@@ -71,7 +71,7 @@ Identification, Response Surface) and prints the same G0 facts.
     and `*_out.csv`, `;`-separated), LPV (`dataInfo.txt` + training files
     with `//` header lines), Thermal Model Identification
     (`Input_PortNames.txt` + `*.out` step responses) and Response Surface
-    (`inputs.dat` + `outputs.dat`). Use `scripts/ansys_g0_audit.py`.
+    (`inputs.dat` + `outputs.dat`). Use `scripts/g0_audit.py`.
     When a container has no reader, stop at G0 and ask for an export
     (CSV/VTU); never guess-parse a binary container.
 13. **Dynamic coverage is trajectory-level, not box-level.** In the Siemens

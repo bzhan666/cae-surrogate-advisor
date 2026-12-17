@@ -1,9 +1,10 @@
-"""Fit compact two-exponential LTI ROMs from Ansys TDVF step responses."""
+"""Fit compact two-exponential LTI ROMs from TDVF step responses."""
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,11 @@ import numpy as np
 from scipy.optimize import least_squares
 
 try:
-    from .result_contract import write_result
+    from ..result_contract import write_result
 except ImportError:
+    _SCRIPTS = Path(__file__).resolve().parent.parent
+    if str(_SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(_SCRIPTS))
     from result_contract import write_result  # type: ignore[no-redef]
 
 

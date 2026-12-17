@@ -167,6 +167,8 @@ def compute_ansys_rom(
         Path(export_root) / "model" / "selected_model.npz" if export_root else None
     )
     result: dict[str, Any] = {
+        "deprecated": True,
+        "successor": "fit_surrogate",
         "package_type": package_type,
         "returncode": returncode,
         "output_path": str(output_path) if output_path.exists() else None,

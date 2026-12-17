@@ -230,7 +230,13 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
     }
     kernel_keys = []
     if package_root:
-        from ansys_lpv_rom import impulse_response, load_step
+        try:
+            from .route_fits.fit_lpv import impulse_response, load_step
+        except ImportError:
+            from route_fits.fit_lpv import (  # type: ignore[no-redef]
+                impulse_response,
+                load_step,
+            )
 
         for input_name in inputs:
             for parameter in parameters:
