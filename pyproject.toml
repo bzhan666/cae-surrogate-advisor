@@ -1,6 +1,6 @@
 [project]
 name = "cae-surrogate-advisor"
-version = "0.13.0"
+version = "0.13.1"
 description = "Open-source CAE/ROM surrogate routing, validation and portable model packaging"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -39,6 +39,6 @@ target-version = "py310"
 select = ["E9", "F"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 ignore_missing_imports = true
 exclude = ["scripts/"]

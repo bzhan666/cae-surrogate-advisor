@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.13.1 - 2026-12-17（CI compatibility fix）
+
+### Fixed
+
+- Set the MCP type-check target to Python 3.12 while runtime support remains
+  Python 3.10+. Current NumPy type stubs use `type` statements that mypy
+  rejects when analyzing a 3.12+ environment under a 3.10 syntax target.
+  Runtime compatibility is still exercised by the Python 3.10 CI matrix and
+  compile checks.
+
 ## v0.13.0 - 2026-12-17（Structured tool contracts and honest applicability guards）
 
 ### Fixed

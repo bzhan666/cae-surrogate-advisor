@@ -52,7 +52,7 @@ __all__ = [
     "RouteSpec",
 ]
 
-__version__ = "0.13.0"
+__version__ = "0.13.1"
 
 try:
     from mcp.server.fastmcp import FastMCP as _ServerClass  # type: ignore[attr-defined]
