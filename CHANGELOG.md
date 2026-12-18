@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.18.0 - 2026-12-18（task-intent gate, CRM schema fixes）
+
+### Added
+
+- Task-intent gate between G0 and G1 (a required answer, not a new numbered
+  gate). `g0_audit` returns `capabilities` (`field_surfaces` formats/n_cases
+  and `scalar_qoi` sources/n_cases) and sets `task_intent_required`,
+  `task_intent_options` and `task_intent_question` when a dataset carries
+  both deliverables. `plan_training` accepts `task_intent`
+  (`scalar` / `field` / `both`): auto-routing filters candidate routes by
+  intent, an explicit route is checked via `route_serves_intent`, and a
+  missing intent is assumed `scalar` with `intent_assumed: true` plus a
+  `gaps` reminder.
+- Thin-data warning: when `data_sufficient` is false, `gaps` states the
+  sample count, parameter count and the heuristic ratio.
+- `plan_training` accepts a data directory (CRM-style per-sample folders)
+  instead of only a JSON config; sample and parameter counts are derived
+  from the first `params.json`.
+
+### Changed
+
+- `parametric_mesh_series` now routes `["D", "B"]` and declares
+  `scalar_routes: ["E", "B"]`; the G0 verdict hint separates field delivery
+  (Route D) from scalar QOI (Route E/B).
+- DMD `rank` is an integer mode count again; the energy threshold moved to
+  `energy_threshold` (`rank_selection`: `energy` / `explicit` /
+  `all_modes`). Downstream code that read the threshold from `rank` must
+  switch to `energy_threshold`.
+- A fit that completes but fails validation reports
+  `status: "not_deployable"` with `export_skipped_reason` instead of
+  `status: "ok"` + `deployable: false` (`fit_surrogate`, ARX and Route C).
+- `cae_legacy.py` is renamed `cae_route_c.py`; it is the long-lived
+  Dynamic/LTI/LPV dispatch, not legacy code.
+- `plan_training(route=...)` now lists `AUTO` in its schema; the
+  implementation already accepted it.
+
+### Fixed
+
+- `scalar_linearity_check` and `count_numeric_rows` no longer fail opaquely
+  on a leading identifier column such as `sample_id`: it is dropped with a
+  printed note, while any other non-numeric column is named in the error.
+- `g1_linearity` with `package_type: "response_surface"` pointed at a
+  CSV/TSV table now returns an actionable hint (omit `package_type`) instead
+  of "Response Surface files not found".
+- README release note: setuptools never prunes `build/`; delete stale
+  `build/`, `dist/` and `*.egg-info/` before cutting a release, or old
+  modules are packaged next to the current ones.
+
+### Verified
+
+- Full synthetic regression: **118/118 PASS** (G0 capabilities, task-intent
+  routing for field/scalar/both/assumed/invalid, directory input,
+  leading-id CSV, response-surface guidance, DMD rank semantics,
+  `not_deployable`).
+- `ruff`, `mypy` (45 source files) and `pyflakes` pass.
+
 ## v0.17.0 - 2026-12-17（package-member exporters, fitting split, canonical validation）
 
 ### Breaking changes

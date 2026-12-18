@@ -7,12 +7,18 @@ structured evidence.
 | Tool | Purpose | Side effects |
 |---|---|---|
 | `env_probe()` | Compact route/library/GPU availability | none by default; GitHub read only when `check_discover=True` |
-| `g0_audit(path)` | Detect and inventory supported CAE packages | none |
+| `g0_audit(path)` | Detect and inventory supported CAE packages; report field/scalar `capabilities` and set `task_intent_required` when both are present | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
-| `plan_training(...)` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call | none |
+| `plan_training(..., task_intent="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable | none |
 | `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E and export a portable package | writes the fit and package directories; ephemeral when `output=""` |
 | `export_surrogate(result, output, ...)` | Package an existing fit-result pair; optional ONNX/PyTorch graphs | writes the requested package directory |
+
+Fit results report one of three `status` values: `ok` (validated and
+exported), `not_deployable` (the fit completed but validation failed;
+`export_skipped_reason` names the failed gate), or `error` (the fitter did
+not produce a usable result). Check `status`, not just the presence of a
+result directory, before consuming a fit.
 
 The MCP server never starts training, GPU jobs or commercial solvers. Its scope
 ends at a trained surrogate model package.
@@ -148,13 +154,20 @@ OpenCode:
 ## One-stop flow
 
 1. `env_probe()` returns feasible routes and exact `pip install` commands.
-2. `g0_audit(path)` identifies the dataset and checks format/layout.
+2. `g0_audit(path)` identifies the dataset, checks format/layout and reports
+   `capabilities` (field surfaces vs scalar QOI). When both are present it
+   sets `task_intent_required: true`: ask the user which deliverable is
+   needed (`field`, `scalar` or `both`) instead of assuming one.
 3. `g1_linearity(config)` returns the gate verdict and numeric evidence.
-4. G2/G3 choose the route and architecture from that evidence.
-5. `plan_training(...)` returns the open-source primary stack, runtime,
+4. G2/G3 choose the route and architecture from that evidence and the
+   confirmed task intent.
+5. `plan_training(..., task_intent=...)` returns the open-source primary
+   stack, runtime,
    alternatives, implementation recipe and missing install commands. Routes
    A/B/C/E return `commands.mcp`, a ready `fit_surrogate` call, with
-   `executable: true` and `reference_tutorials`. Route D keeps
+   `executable: true` and `reference_tutorials`. Without `task_intent` the
+   plan assumes `scalar` and flags `intent_assumed: true`; a route that
+   cannot serve the intent is reported in `gaps`. Route D keeps
    `commands.docker_argv` and `commands.native_argv` (argument lists, never
    shell strings) only when a real `training_entrypoint` is supplied and
    exists; without one, `commands` is `{}` and the missing prerequisite is

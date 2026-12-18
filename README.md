@@ -28,6 +28,13 @@ primary recommendation for geometry-varying / high-rank / strongly nonlinear
 datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
 explicitly unverified fallback when that skill is unavailable.
 
+The same package can carry more than one deliverable. `g0_audit` reports
+`capabilities` (field surfaces vs scalar QOI) and sets `task_intent_required`
+when both are present; record the intent (`field`, `scalar` or `both`) before
+G1 and pass it to `plan_training(task_intent=...)`, which then only proposes
+routes able to produce that artifact. A missing intent is assumed `scalar`
+and flagged `intent_assumed: true`.
+
 ## MCP tools (7)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
@@ -46,6 +53,10 @@ follow one layout:
 `validation/` directory, and `inputs.json`, `outputs.json`, `ports.json`.
 `scripts/loaders/twin_builder_exports.py` converts producer exports to this
 layout. Route F is plan-only; Route D training is deferred.
+
+A fit that completes but fails its validation gate returns
+`status: "not_deployable"` with `export_skipped_reason`; only `status: "ok"`
+means a validated package was exported.
 
 ## Portable exports
 
