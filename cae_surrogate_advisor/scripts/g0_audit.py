@@ -52,7 +52,7 @@ def natural_key(path):
 def read_table(path):
     """Generic numeric table: ';' / ',' / whitespace, skips '//' and '#'."""
     rows, header = [], None
-    for line in Path(path).read_text(encoding="utf8").splitlines():
+    for line in Path(path).read_text(encoding="utf-8-sig").splitlines():
         s = line.strip()
         if not s or s.startswith(("#", "//")):
             if s.startswith("//") and header is None:
@@ -113,7 +113,7 @@ def read_doe(path):
     """DOE table whose first column may be a snapshot filename."""
     lines = [
         line.strip()
-        for line in Path(path).read_text(encoding="utf8").splitlines()
+        for line in Path(path).read_text(encoding="utf-8-sig").splitlines()
         if line.strip()
     ]
     header = [t.strip() for t in lines[0].split(";")]
@@ -162,7 +162,7 @@ def audit_static_rom(d):
           f"smallest {os.path.basename(snaps[int(np.argmin(mag))])}")
     settings = os.path.join(d, "settings.json")
     if os.path.exists(settings):
-        meta = json.loads(Path(settings).read_text(encoding="utf8"))
+        meta = json.loads(Path(settings).read_text(encoding="utf-8-sig"))
         print(f"  settings: name={meta.get('name')} location={meta.get('location')} "
               f"unit={meta.get('unit')} dim={meta.get('dimensionality')}")
     for rom_path in sorted(glob.glob(os.path.join(d, "roms", "*.rom"))):
@@ -209,7 +209,7 @@ def audit_lpv(d):
         return False
     print(f"\n== LPV package: {d} ==")
     kv = {}
-    for line in Path(info).read_text(encoding="utf8").splitlines():
+    for line in Path(info).read_text(encoding="utf-8-sig").splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip()
@@ -239,14 +239,14 @@ def audit_thermal_id(d):
     print(f"\n== Thermal Model Identification package: {d} ==")
     lines = [
         line.strip()
-        for line in Path(ports).read_text(encoding="utf8").splitlines()
+        for line in Path(ports).read_text(encoding="utf-8-sig").splitlines()
         if line.strip()
     ]
     print(f"  inputs: {lines[0] if lines else '?'}")
     print(f"  outputs: {lines[1] if len(lines) > 1 else '?'}")
     for f in sorted(outs, key=natural_key):
         rows = []
-        for line in Path(f).read_text(encoding="utf8").splitlines():
+        for line in Path(f).read_text(encoding="utf-8-sig").splitlines():
             s = line.strip()
             if not s:
                 continue
@@ -262,7 +262,7 @@ def audit_thermal_id(d):
     err = os.path.join(d, "FitErrorInfo.txt")
     if os.path.exists(err):
         print("  FitErrorInfo:")
-        for line in Path(err).read_text(encoding="utf8").splitlines():
+        for line in Path(err).read_text(encoding="utf-8-sig").splitlines():
             if line.strip():
                 print("    " + line.strip())
     return True

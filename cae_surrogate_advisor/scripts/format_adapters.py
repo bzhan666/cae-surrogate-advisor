@@ -145,7 +145,7 @@ def audit_tfrecord(path, max_records=1, to_npz=None):
     meta_path = Path(path).with_name("meta.json")
     if not meta_path.exists():
         meta_path = Path(path).parent / "meta.json"
-    meta = json.loads(meta_path.read_text(encoding="utf8")) if meta_path.exists() else None
+    meta = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.exists() else None
     print(f"TFRecord: {path}")
     if meta is None:
         raise SystemExit(f"{path}: meta.json not found next to the tfrecord")

@@ -27,8 +27,19 @@ Config format (JSON):
 
 inputs.type options:
   info_txt_kv  - <split>_info/<sid>_info.txt with "Key : value" lines
-  loads_json   - samples/<sid>/loads.json, dotted key (e.g. "q4_N")
-  manifest_key - manifest.json rows, dotted key
+  loads_json   - samples/<sid>/loads.json; either "key": one dotted path
+                 that resolves to a scalar or a list (e.g. "q4_N"), or
+                 "keys": a list of dotted paths concatenated into one row
+                 vector (e.g. ["mach", "alpha_deg", "q4_N"])
+  manifest_key - manifest.json rows; same key/keys semantics
+
+Every case must resolve to the same vector length.  A wrong dotted path is
+reported with the first offending case instead of silently dropping cases.
+
+Spectrum caveat: the snapshot spectrum is computed from at most --svd-max
+snapshots.  With fewer than 30 training snapshots it is rank-limited and
+systematically under-reports the number of modes; the verdict carries
+"spectrum_rank_limited": true in that case.
 
 Usage:
   python geometry_varying_linearity_check.py --config config.json [--audit]
@@ -47,6 +58,7 @@ per-field test relL2 against a train-mean baseline, match-distance gate, N/A
 verdict, robust split discovery, single read pass, full --audit.
 """
 import argparse
+import difflib
 import glob
 import json
 import time
@@ -55,6 +67,8 @@ from typing import Any
 
 import numpy as np
 from scipy.spatial import cKDTree
+
+SPECTRUM_RANK_LIMIT = 30
 
 try:
     from .result_contract import numeric_ranges, write_result
@@ -78,6 +92,18 @@ def get_nested(d, dotted):
     return cur
 
 
+def _record_vector(record, spec) -> np.ndarray:
+    """Resolve "key" (one dotted path) or "keys" (concatenated dotted paths)."""
+    keys = spec.get("keys")
+    if isinstance(keys, list) and keys:
+        parts = [np.asarray(get_nested(record, key), dtype=np.float64).reshape(-1)
+                 for key in keys]
+        return np.concatenate(parts)
+    if "key" not in spec:
+        raise ValueError('inputs need either "key" or "keys"')
+    return np.asarray(get_nested(record, spec["key"]), dtype=np.float64).reshape(-1)
+
+
 def rel_l2(pred, gt, lo, hi):
     """Relative L2 error of pred[:, lo:hi] against gt[:, lo:hi]."""
     p, g = pred[:, lo:hi], gt[:, lo:hi]
@@ -88,7 +114,7 @@ def rel_l2(pred, gt, lo, hi):
 def read_inputs(cfg, root, split, sid):
     it = cfg["inputs"]["type"]
     if it == "info_txt_kv":
-        txt = (root / f"{split}_info" / f"{sid}_info.txt").read_text(encoding="utf8")
+        txt = (root / f"{split}_info" / f"{sid}_info.txt").read_text(encoding="utf-8-sig")
         kv = {}
         for line in txt.splitlines():
             if ":" in line:
@@ -97,15 +123,13 @@ def read_inputs(cfg, root, split, sid):
         return np.array([kv[k] for k in cfg["inputs"]["keys"]], dtype=np.float64)
     if it == "loads_json":
         loads = json.loads((root / "samples" / f"{sid}" / "loads.json")
-                           .read_text(encoding="utf8"))
-        return np.asarray(get_nested(loads, cfg["inputs"]["key"]),
-                          dtype=np.float64).reshape(-1)
+                           .read_text(encoding="utf-8-sig"))
+        return _record_vector(loads, cfg["inputs"])
     if it == "manifest_key":
-        rows = json.loads((root / cfg["manifest"]).read_text(encoding="utf8"))
+        rows = json.loads((root / cfg["manifest"]).read_text(encoding="utf-8-sig"))
         rows = rows["samples"] if isinstance(rows, dict) else rows
         row = next(r for r in rows if r["sample_id"] == sid)
-        return np.asarray(get_nested(row, cfg["inputs"]["key"]),
-                          dtype=np.float64).reshape(-1)
+        return _record_vector(row, cfg["inputs"])
     raise ValueError(f"unsupported inputs.type {it}")
 
 
@@ -117,7 +141,16 @@ def read_case(cfg, root, split, sid):
     grid = pv.read(str(f))
     arrays, sizes = [], []
     for name in cfg["field_arrays"]:
-        arr = np.asarray(grid.point_data[name], dtype=np.float64)
+        try:
+            arr = np.asarray(grid.point_data[name], dtype=np.float64)
+        except KeyError as exc:
+            available = list(grid.point_data.keys())
+            close = difflib.get_close_matches(name, available, n=1, cutoff=0.3)
+            hint = f"; did you mean {close[0]!r}?" if close else ""
+            raise KeyError(
+                f"{f.name}: point array {name!r} not found; available point "
+                f"arrays: {available}{hint}"
+            ) from exc
         if arr.ndim == 1:
             arr = arr.reshape(-1, 1)
         arrays.append(arr)
@@ -150,7 +183,7 @@ def main():
     ap.add_argument("--json-out", default=None,
                     help="structured result file for MCP callers")
     args = ap.parse_args()
-    cfg = json.loads(Path(args.config).read_text(encoding="utf8"))
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
     root = Path(cfg["data_root"])
     ref_stride = int(cfg.get("ref_stride", 5))
     affine = bool(cfg.get("affine", True))
@@ -181,20 +214,31 @@ def main():
                          f"{len(test_sids)} - check the 'pattern' entries")
 
     # G0 guard: drop cases whose input records are missing (e.g. the Ahmed
-    # dataset's case10 has no info file) - report what was skipped.
+    # dataset's case10 has no info file).  The first failure is reported so a
+    # wrong key path is visible; a file that exists for no case is an error,
+    # not "every case skipped".
     def has_input(split, sid):
         try:
             read_inputs(cfg, root, split, sid)
-            return True
-        except (OSError, KeyError, StopIteration):
-            return False
+            return None
+        except (OSError, KeyError, StopIteration, ValueError, TypeError) as exc:
+            return exc
 
     def filter_missing(split, sids):
-        missing = [s for s in sids if not has_input(split, s)]
+        errors = {s: has_input(split, s) for s in sids}
+        missing = [s for s in sids if errors[s] is not None]
         if missing:
             print(f"G0: {len(missing)} {split} case(s) without input records, "
                   f"skipped: {missing[:5]}{'...' if len(missing) > 5 else ''}",
                   flush=True)
+            first = errors[missing[0]]
+            print(f"   first failure ({missing[0]}): {first}", flush=True)
+            if len(missing) == len(sids):
+                raise SystemExit(
+                    f"every {split} case failed to resolve inputs "
+                    f"({type(first).__name__}: {first}); fix inputs.key/keys "
+                    f"or the input record layout"
+                )
         drop = set(missing)
         return [s for s in sids if s not in drop]
 
@@ -352,7 +396,16 @@ def main():
     def modes_for(frac):
         return int(min(len(evals), np.searchsorted(cum, frac) + 1))
 
-    print(f"  modes for 99% / 99.9% energy: {modes_for(0.99)} / {modes_for(0.999)}")
+    modes_99, modes_999 = modes_for(0.99), modes_for(0.999)
+    print(f"  modes for 99% / 99.9% energy: {modes_99} / {modes_999}")
+    rank_limited = n_train < SPECTRUM_RANK_LIMIT or k_cache < n_train
+    if n_train < SPECTRUM_RANK_LIMIT:
+        print(f"  NOTE: only {n_train} training snapshots - the spectrum is "
+              f"rank-limited; expect more modes with more data. Do not read "
+              f"fast decay as evidence that a low-order route suffices.")
+    elif rank_limited:
+        print(f"  NOTE: spectrum uses {k_cache} of {n_train} snapshots "
+              f"(--svd-max); raise it for the final report.")
 
     # ---- evaluate on TEST ----
     bounds = np.cumsum([0] + sizes0)
@@ -395,6 +448,18 @@ def main():
     max_d = float(np.max([x[1] for x in all_dist]))
     contaminated = max_d > args.match_tol
     print(f"match distance (normalized units): median {med_d:.4f} max {max_d:.4f}")
+    match_per_case = [
+        {"sid": sid, "split": split, "median": med, "max": mx,
+         "exceeds_tolerance": bool(mx > args.match_tol)}
+        for split, sids, stats in (
+            ("train", train_sids, dist_stats), ("test", test_sids, test_dist),
+        )
+        for sid, (med, mx) in zip(sids, stats)
+    ]
+    exceeding = [row["sid"] for row in match_per_case if row["exceeds_tolerance"]]
+    if exceeding:
+        print(f"  cases above --match-tol {args.match_tol:g}: "
+              f"{', '.join(exceeding[:10])}{'...' if len(exceeding) > 10 else ''}")
     if contaminated:
         print(f"  WARNING: max match distance {max_d:.4f} > --match-tol "
               f"{args.match_tol:g}: the nearest-neighbor resampling itself is "
@@ -420,7 +485,12 @@ def main():
             "match_tol": args.match_tol, "thresh": args.thresh}
     np.savez_compressed(out, B=B.astype(np.float32), mu_mean=mu_mean,
                         mu_std=mu_std, ref_norm=ref_norm.astype(np.float32),
-                        meta=np.array(json.dumps(meta)))
+                        meta=np.array(json.dumps(meta)),
+                        match_distance=np.asarray(all_dist, dtype=np.float64),
+                        match_sids=np.asarray(
+                            [row["sid"] for row in match_per_case]),
+                        match_split=np.asarray(
+                            [row["split"] for row in match_per_case]))
     write_result(args.json_out, {
         "kind": "geometry_varying",
         "evaluation": "split",
@@ -433,9 +503,15 @@ def main():
         "condition_number": cond,
         "n_train": n_train,
         "n_test": len(test_sids),
+        "spectrum_rank_limited": bool(rank_limited),
+        "spectrum_snapshots_used": int(min(k_cache, n_train)),
+        "spectrum_modes_99": modes_99,
+        "spectrum_modes_999": modes_999,
         "input_ranges": numeric_ranges(mu_train),
         "match_distance_median": med_d,
         "match_distance_max": max_d,
+        "match_distance_per_case": match_per_case,
+        "match_distance_exceeding": exceeding,
         "contaminated_by_matching_error": bool(contaminated),
         "basis_path": str(out.resolve()),
     })

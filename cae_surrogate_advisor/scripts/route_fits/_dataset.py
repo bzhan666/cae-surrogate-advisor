@@ -7,6 +7,18 @@ A dataset directory is either:
 Training data lives in <root>/train when that directory exists; validation
 data lives in <root>/validation when provided.  Without a validation split a
 sequential holdout is carved from the training tail.
+
+Field (snapshot) layout:
+  train/samples.npz          mu [n, d] parameters, y [n, P] resampled fields
+  validation/samples.npz     same arrays for the held-out split
+  ports.json (root or train/)  {"fields": [...], "field_sizes": [...],
+                                "n_points": N, "layout": "snapshot"}
+  P == n_points * sum(field_sizes); each row is point-major
+  [p0/f0c0, ..., p0/fLast, p1/f0c0, ...] - the order produced by stacking
+  the point arrays of one mesh side by side.  Do not write outputs.json for
+  field data: per-column names cannot describe P columns.  When a
+  outputs.json is present and its name count disagrees with P while
+  ports.json declares fields, the field declaration wins.
 """
 from __future__ import annotations
 
@@ -31,8 +43,10 @@ __all__ = [
     "Dataset",
     "DatasetError",
     "column_metrics",
+    "field_columns",
     "grouped_ranges",
     "named_ranges",
+    "per_field_metrics",
     "parse_params",
     "relative_l2",
     "write_result",
@@ -51,7 +65,7 @@ def relative_l2(pred, truth) -> float:
     return float(np.linalg.norm(pred_array - truth_array) / denominator)
 
 
-def column_metrics(prediction, truth) -> dict[str, float]:
+def column_metrics(prediction, truth) -> dict[str, Any]:
     """Canonical validation block shared by every route fitter.
 
     ``max_rel_l2`` / ``mean_rel_l2`` are per output column; ``relative_l2``
@@ -74,22 +88,71 @@ def column_metrics(prediction, truth) -> dict[str, float]:
     }
 
 
-def grouped_ranges(names, sizes, matrix) -> dict[str, list[float]]:
-    """Train-only min/max ranges for contiguous field blocks."""
+def field_columns(field_sizes, n_points: int) -> list[np.ndarray]:
+    """Column indices of every field inside a point-major snapshot row."""
+    sizes = [int(size) for size in field_sizes]
+    width = sum(sizes)
+    if width <= 0:
+        raise ValueError("field_sizes must sum to a positive width")
+    if int(n_points) < 1:
+        raise ValueError("n_points must be at least 1")
+    columns: list[np.ndarray] = []
+    offset = 0
+    for size in sizes:
+        block = np.arange(size) + offset
+        if int(n_points) > 1:
+            block = (
+                block[None, :] + np.arange(int(n_points))[:, None] * width
+            ).reshape(-1)
+        columns.append(block)
+        offset += size
+    return columns
+
+
+def grouped_ranges(names, sizes, matrix, n_points: int = 1) -> dict[str, list[float]]:
+    """Train-only min/max ranges per field block of a snapshot matrix."""
     values = np.asarray(matrix, dtype=float)
     if values.ndim != 2:
         raise ValueError("grouped_ranges expects a 2D matrix")
     names = [str(name) for name in names]
     sizes = [int(size) for size in sizes]
-    if len(names) != len(sizes) or sum(sizes) != values.shape[1]:
+    if len(names) != len(sizes):
         raise ValueError("field names/sizes do not match matrix columns")
+    columns = field_columns(sizes, n_points)
+    if sum(len(block) for block in columns) != values.shape[1]:
+        raise ValueError("field layout does not match matrix columns")
     ranges: dict[str, list[float]] = {}
-    offset = 0
-    for name, size in zip(names, sizes):
-        block = values[:, offset:offset + size]
-        ranges[name] = [float(block.min()), float(block.max())]
-        offset += size
+    for name, block in zip(names, columns):
+        field = values[:, block]
+        ranges[name] = [float(field.min()), float(field.max())]
     return ranges
+
+
+def per_field_metrics(
+    prediction, truth, field_names, field_sizes, n_points: int,
+) -> dict[str, dict[str, float]]:
+    """Per-field relL2 / max_abs / RMSE for a snapshot prediction.
+
+    Per-column metrics blow up on near-zero field values (stagnation or
+    separation points); this block is the report-grade number for field data.
+    """
+    pred = np.asarray(prediction, dtype=float)
+    ref = np.asarray(truth, dtype=float)
+    if pred.ndim != 2 or pred.shape != ref.shape:
+        raise ValueError("per_field_metrics expects two equal 2D matrices")
+    columns = field_columns(field_sizes, n_points)
+    if sum(len(block) for block in columns) != pred.shape[1]:
+        raise ValueError("field layout does not match matrix columns")
+    metrics: dict[str, dict[str, float]] = {}
+    for name, block in zip(field_names, columns):
+        delta = pred[:, block] - ref[:, block]
+        denominator = max(float(np.linalg.norm(ref[:, block])), 1e-30)
+        metrics[str(name)] = {
+            "relative_l2": float(np.linalg.norm(delta) / denominator),
+            "max_abs": float(np.abs(delta).max()) if delta.size else 0.0,
+            "rmse": float(np.sqrt(np.mean(delta ** 2))) if delta.size else 0.0,
+        }
+    return metrics
 
 
 def parse_params(text: str | None) -> dict[str, Any]:
@@ -343,9 +406,13 @@ class Dataset:
         return named_ranges(self.input_names, self.inputs)
 
     def output_ranges(self) -> dict[str, list[float]]:
-        if len(self.output_names) == self.outputs.shape[1]:
+        if self.output_names and len(self.output_names) == self.outputs.shape[1]:
             return named_ranges(self.output_names, self.outputs)
-        return grouped_ranges(self.field_names, self.field_sizes, self.outputs)
+        if not self.field_names:
+            return {}
+        return grouped_ranges(
+            self.field_names, self.field_sizes, self.outputs, self.n_points
+        )
 
     def validate_shapes(self) -> None:
         if self.n_points * sum(self.field_sizes) != self.outputs.shape[1]:
@@ -371,6 +438,9 @@ class Dataset:
         samples = _load_samples(train_dir, layout, None, None)
         inputs = np.asarray(samples["inputs"], dtype=float)
         outputs = np.asarray(samples["outputs"], dtype=float)
+        fields = ports.get("fields")
+        field_list = fields if isinstance(fields, list) and fields else []
+        declared_fields = bool(field_list)
 
         names = _names_from(
             [root_path / "inputs.json", train_dir / "inputs.json", ports_path],
@@ -395,17 +465,25 @@ class Dataset:
                 f"input names ({len(input_names)}) do not match "
                 f"input columns ({inputs.shape[1]})"
             )
-        if len(output_names) != outputs.shape[1]:
-            raise DatasetError(
-                f"output names ({len(output_names)}) do not match "
-                f"output columns ({outputs.shape[1]})"
-            )
+        if output_names and len(output_names) != outputs.shape[1]:
+            if declared_fields:
+                print(
+                    f"note: output names ({len(output_names)}) do not match the "
+                    f"{outputs.shape[1]} output columns; using the ports.json "
+                    f"field declaration ({len(field_list)} field(s)) instead",
+                    flush=True,
+                )
+                output_names, output_units = [], []
+            else:
+                raise DatasetError(
+                    f"output names ({len(output_names)}) do not match "
+                    f"output columns ({outputs.shape[1]})"
+                )
 
-        fields = ports.get("fields")
-        if isinstance(fields, list) and fields:
+        if declared_fields:
             field_names = [
                 str(item.get("name") if isinstance(item, dict) else item)
-                for item in fields
+                for item in field_list
             ]
             field_sizes = [int(value) for value in ports.get(
                 "field_sizes", [1] * len(field_names)

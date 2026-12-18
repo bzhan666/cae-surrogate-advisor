@@ -245,7 +245,7 @@ def main() -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     script_args.extend(["--out", str(output_path)])
     execution = run_script(script, script_args, args.timeout, output_path)
-    result = json.loads(output_path.read_text(encoding="utf8")) if output_path.exists() else {}
+    result = json.loads(output_path.read_text(encoding="utf-8-sig")) if output_path.exists() else {}
     comparison = compare_dynamic(result, validation) if package_type == "dynamic" and validation else []
     export = None
     if args.export_dir:

@@ -5,6 +5,27 @@ the reference library can be compared numerically.  Like EZyRB, the POD is
 computed on the raw snapshots without mean removal, so constant offsets live
 in the basis instead of being lost by a constant-free RBF kernel.  EZyRB is
 imported inside ``fit`` so the MCP process never loads it.
+
+Field dataset layout (geometry-varying CFD/FEA surfaces resampled to one
+reference point set):
+
+    <root>/train/samples.npz        mu [n, d] parameters, y [n, P] fields
+    <root>/validation/samples.npz   same arrays, held-out samples
+    <root>/ports.json (or train/ports.json)
+        {"fields": ["Pressure (Pa)", "Wall Shear Stress (N/m2)"],
+         "field_sizes": [1, 3], "n_points": 99914, "layout": "snapshot"}
+
+P = n_points * sum(field_sizes) and each row is point-major
+([p0/pressure, p0/wss_xyz, p1/pressure, ...]), i.e. the concatenation of the
+mesh point arrays.  Do NOT write outputs.json for field data: a few field
+names cannot name P columns.  If one is present and disagrees with P while
+ports.json declares fields, the field declaration wins (a note is printed).
+``build_field_dataset.py`` produces this layout with exactly the
+resampling used by ``geometry_varying_linearity_check.py``.
+
+Validation carries both the per-column block (``max_rel_l2`` etc., which is
+sensitive to near-zero field values) and ``per_field`` relL2 / max_abs / RMSE
+per declared field - report the per-field numbers for field data.
 """
 from __future__ import annotations
 
@@ -21,6 +42,7 @@ try:
         DatasetError,
         column_metrics,
         parse_params,
+        per_field_metrics,
         relative_l2,
         write_result,
     )
@@ -34,8 +56,23 @@ except ImportError:
         DatasetError,
         column_metrics,
         parse_params,
+        per_field_metrics,
         relative_l2,
         write_result,
+    )
+
+
+def _attach_per_field(block: dict, prediction, truth, dataset: Dataset) -> None:
+    try:
+        block["per_field"] = per_field_metrics(
+            prediction, truth, dataset.field_names, dataset.field_sizes,
+            dataset.n_points,
+        )
+    except ValueError:
+        return
+    block["note"] = (
+        "max_rel_l2/mean_rel_l2 are per output column and sensitive to "
+        "near-zero field values; use per_field for field datasets"
     )
 
 
@@ -141,6 +178,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
     weights = np.linalg.solve(kernel + ridge * np.eye(centers.shape[0]), target)
     train_reconstruction = pod_mean[:, None] + basis @ (kernel @ weights).T
     train_metrics = column_metrics(train_reconstruction.T, y)
+    _attach_per_field(train_metrics, train_reconstruction.T, y, dataset)
 
     validation = None
     library_vs_contract = None
@@ -152,9 +190,10 @@ def fit(dataset: Dataset, params: dict) -> dict:
         validation_reconstruction = (
             pod_mean[:, None] + basis @ (validation_kernel @ weights).T
         )
-        validation = column_metrics(
-            validation_reconstruction.T,
-            np.asarray(dataset.validation_outputs, dtype=float),
+        validation_truth = np.asarray(dataset.validation_outputs, dtype=float)
+        validation = column_metrics(validation_reconstruction.T, validation_truth)
+        _attach_per_field(
+            validation, validation_reconstruction.T, validation_truth, dataset
         )
         try:
             import ezyrb

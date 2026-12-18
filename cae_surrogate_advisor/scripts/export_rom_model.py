@@ -194,7 +194,7 @@ def main() -> None:
     ap.add_argument("--output-dir", required=True, type=Path)
     ap.add_argument("--kind", choices=("auto", "lti", "dynamic", "lpv"), default="auto")
     args = ap.parse_args()
-    result = json.loads(args.result.read_text(encoding="utf8"))
+    result = json.loads(args.result.read_text(encoding="utf-8-sig"))
     kind = args.kind if args.kind != "auto" else _model_kind(result)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     if kind == "lti":

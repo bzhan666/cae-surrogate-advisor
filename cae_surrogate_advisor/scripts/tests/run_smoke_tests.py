@@ -214,7 +214,7 @@ def main():
     check("underdetermined -> N/A", rc == 0 and "VERDICT: N/A" in out)
 
     case = fx["linear"] / "samples" / "case012"
-    mu = json.loads((case / "loads.json").read_text(encoding="utf8"))["q4_N"]
+    mu = json.loads((case / "loads.json").read_text(encoding="utf-8-sig"))["q4_N"]
     rc, out = run([pred, "--basis", str(fx["linear"] / "affine_basis.npz"),
                    "--mu", ",".join(repr(float(v)) for v in mu),
                    "--truth", str(case / "fields.vtu")])
@@ -497,7 +497,7 @@ def main():
     rows = [
         line.split()
         for line in (fx["scalar_linear"] / "scalar_V.data")
-        .read_text(encoding="utf8")
+        .read_text(encoding="utf-8-sig")
         .splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
@@ -526,7 +526,7 @@ def main():
         "--train-frac", "0.7",
         "--out", str(arx_json),
     ])
-    arx_result = json.loads(arx_json.read_text(encoding="utf8")) if arx_json.exists() else {}
+    arx_result = json.loads(arx_json.read_text(encoding="utf-8-sig")) if arx_json.exists() else {}
     check("route C ARX multi-input",
           rc == 0
           and arx_result.get("test_relL2_mean", 1.0) < 1e-9
@@ -598,9 +598,27 @@ def main():
               and isinstance(b_model.get("ridge"), (int, float)),
               f"ridge={b_model.get('ridge')} "
               f"selection={b_model.get('ridge_selection')}")
+        fit_b_field = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["route_b_field"]),
+            params="rank=3", output=str(work / "fit_b_field"),
+        )
+        b_field_validation = (
+            (fit_b_field.get("metrics") or {}).get("validation") or {})
+        b_field_per_field = b_field_validation.get("per_field") or {}
+        check("fit_surrogate route B field layout per_field",
+              fit_b_field.get("status") == "ok"
+              and set(b_field_per_field)
+              == {"Pressure (Pa)", "Wall Shear Stress (N/m2)"}
+              and all({"relative_l2", "max_abs", "rmse"} <= set(value)
+                      for value in b_field_per_field.values())
+              and b_field_validation.get("relative_l2", 1.0) < 1e-2
+              and fit_onnx_ok(fit_b_field),
+              json.dumps(b_field_per_field)[:220])
     else:
         check("fit_surrogate route B low-rank + ONNX", None, "EZyRB not installed")
         check("fit_surrogate route B records adaptive ridge", None, "EZyRB not installed")
+        check("fit_surrogate route B field layout per_field", None,
+              "EZyRB not installed")
 
     fit_arx = mcp_mod.fit_surrogate(
         route="C", data_dir=str(fx["route_c_arx"]),
@@ -744,7 +762,49 @@ def main():
     check("mcp geometry verdict + match distance",
           mcp_geometry["verdict"] == "NOT_LINEAR"
           and mcp_geometry["match_distance_max"] is not None
-          and mcp_geometry["contaminated_by_matching_error"])
+          and mcp_geometry["contaminated_by_matching_error"]
+          and mcp_geometry.get("spectrum_rank_limited") is True
+          and mcp_geometry.get("spectrum_modes_99") is not None
+          and mcp_geometry.get("spectrum_modes_999") is not None
+          and mcp_geometry.get("match_distance_case_count")
+          == mcp_geometry["n_train"] + mcp_geometry["n_test"]
+          and len(mcp_geometry.get("match_distance_exceeding") or []) >= 1
+          and len(mcp_geometry.get("match_distance_per_case") or [])
+          == len(mcp_geometry.get("match_distance_exceeding") or []))
+    geo_basis = np.load(work / "mcp_geometry_basis.npz")
+    check("geometry basis stores per-case match distance",
+          {"match_distance", "match_sids", "match_split"}
+          <= set(geo_basis.files)
+          and len(geo_basis["match_sids"]) == len(geo_basis["match_distance"])
+          and set(geo_basis["match_split"]) <= {"train", "test"})
+
+    geo_keys = mcp_mod.g1_linearity(
+        cfg["geometry_keys"], svd_max=6, timeout=120,
+    )
+    check("geometry loads_json keys list",
+          geo_keys.get("verdict") == "NOT_LINEAR"
+          and geo_keys.get("n_train") == mcp_geometry.get("n_train"),
+          f"n_train {geo_keys.get('n_train')}")
+
+    bom_config = work / "geometry_bom.json"
+    bom_config.write_text(
+        (fx["geometry"] / "config.json").read_text(encoding="utf-8-sig"),
+        encoding="utf-8-sig",
+    )
+    geo_bom = mcp_mod.g1_linearity(str(bom_config), svd_max=6, timeout=120)
+    check("geometry config with UTF-8 BOM",
+          geo_bom.get("verdict") == "NOT_LINEAR"
+          and geo_bom.get("n_train") == mcp_geometry.get("n_train"))
+
+    bad_cfg_path = work / "geometry_bad_array.json"
+    bad_cfg = json.loads(
+        (fx["geometry"] / "config.json").read_text(encoding="utf-8-sig"))
+    bad_cfg["field_arrays"] = ["U_mag", "p"]
+    bad_cfg_path.write_text(json.dumps(bad_cfg), encoding="utf8")
+    rc, out = run([geo, "--config", str(bad_cfg_path)])
+    check("geometry missing array name suggests closest",
+          rc != 0 and "available point arrays" in out
+          and "did you mean 'U'" in out)
 
     mcp_g0_static = mcp_mod.g0_audit(str(fx["static_rom"]))
     check("mcp g0 twin builder subprocess",
@@ -795,8 +855,8 @@ def main():
         "--export-dir", str(work / "export_dynamic"),
         "--out", str(work / "dynamic_run_result.json"),
     ])
-    dynamic_run = json.loads((work / "dynamic_run_result.run.json").read_text(encoding="utf8"))
-    dynamic_result = json.loads(Path(dynamic_run["result_path"]).read_text(encoding="utf8"))
+    dynamic_run = json.loads((work / "dynamic_run_result.run.json").read_text(encoding="utf-8-sig"))
+    dynamic_result = json.loads(Path(dynamic_run["result_path"]).read_text(encoding="utf-8-sig"))
     selected = dynamic_result["selected_model"]
     narx = selected["scenarios"]["scenario3"]
     check("unified dynamic ROM model zoo + portable export",
@@ -823,7 +883,7 @@ def main():
         and (work / "export_dynamic/model/selected_model.npz").is_file(),
     )
     dynamic_manifest = json.loads(
-        (work / "export_dynamic/metadata/manifest.json").read_text(encoding="utf8")
+        (work / "export_dynamic/metadata/manifest.json").read_text(encoding="utf-8-sig")
     )
     dynamic_onnx = dynamic_manifest.get("exports", {}).get("onnx", {})
     check("dynamic ONNX contract",
@@ -835,7 +895,7 @@ def main():
           json.dumps(dynamic_torch.get("validation", dynamic_torch))[:400])
     inference_requirements = (
         work / "export_dynamic/inference/requirements.txt"
-    ).read_text(encoding="utf8")
+    ).read_text(encoding="utf-8-sig")
     check(
         "portable inference requirements omit sklearn",
         "numpy" in inference_requirements
@@ -844,7 +904,7 @@ def main():
     )
 
     portable_dynamic_meta = json.loads(
-        (work / "export_dynamic/model/selected_model.json").read_text(encoding="utf8")
+        (work / "export_dynamic/model/selected_model.json").read_text(encoding="utf-8-sig")
     )
     ood_input_name = portable_dynamic_meta["input_names"][0]
     ood_range = portable_dynamic_meta["input_ranges"][ood_input_name]
@@ -916,8 +976,8 @@ def main():
         "--export-dir", str(work / "export_lti"),
         "--out", str(work / "lti_run_result.json"),
     ])
-    lti_run = json.loads((work / "lti_run_result.run.json").read_text(encoding="utf8"))
-    lti_result = json.loads(Path(lti_run["result_path"]).read_text(encoding="utf8"))
+    lti_run = json.loads((work / "lti_run_result.run.json").read_text(encoding="utf-8-sig"))
+    lti_result = json.loads(Path(lti_run["result_path"]).read_text(encoding="utf-8-sig"))
     check("unified LTI/TDVF + portable Modelica export",
           rc == 0
           and lti_run.get("export", {}).get("returncode") == 0
@@ -928,7 +988,7 @@ def main():
           and (work / "export_lti/inference/predict.py").is_file(),
           f"max {lti_result['retained_relL2_max']:.3e} export={lti_run.get('export')}")
     lti_manifest = json.loads(
-        (work / "export_lti/metadata/manifest.json").read_text(encoding="utf8")
+        (work / "export_lti/metadata/manifest.json").read_text(encoding="utf-8-sig")
     )
     lti_onnx = lti_manifest.get("exports", {}).get("onnx", {})
     check("LTI ONNX contract",
@@ -948,11 +1008,11 @@ def main():
         "--export-dir", str(work / "export_lpv"),
         "--out", str(work / "lpv_run_result.json"),
     ])
-    lpv_run = json.loads((work / "lpv_run_result.run.json").read_text(encoding="utf8"))
+    lpv_run = json.loads((work / "lpv_run_result.run.json").read_text(encoding="utf-8-sig"))
     from loaders.twin_builder_exports import read_datasets as read_aedt
     aedt = read_aedt(fx["lpv_thermal"] / "validation.aedt")
     truth = np.asarray(aedt["$CH34"]["value"])
-    lpv_result = json.loads(Path(lpv_run["result_path"]).read_text(encoding="utf8"))
+    lpv_result = json.loads(Path(lpv_run["result_path"]).read_text(encoding="utf-8-sig"))
     state_prediction = np.asarray(lpv_result["state_space_lpv"]["prediction_absolute"])[:, 0]
     causal_prediction = np.asarray(lpv_result["causal_lpv"]["prediction"])[:, 0] + truth[0]
     lpv_guard = lpv_result["state_space_lpv"]["schedule_guard"]
@@ -975,7 +1035,7 @@ def main():
           f"rc={rc} state={state_max:.6f}/{state_abs_rel:.6f} "
           f"causal={causal_max:.6f}/{causal_abs_rel:.6f}")
     lpv_manifest = json.loads(
-        (work / "export_lpv/metadata/manifest.json").read_text(encoding="utf8")
+        (work / "export_lpv/metadata/manifest.json").read_text(encoding="utf-8-sig")
     )
     lpv_onnx = lpv_manifest.get("exports", {}).get("onnx", {})
     lpv_rows = lpv_onnx.get("validation", {}).get("rows", [])
@@ -1028,7 +1088,7 @@ def main():
     coarse_manifest_path = work / "export_lpv_coarse/metadata/manifest.json"
     coarse_exports = {}
     if coarse_manifest_path.is_file():
-        coarse_manifest = json.loads(coarse_manifest_path.read_text(encoding="utf8"))
+        coarse_manifest = json.loads(coarse_manifest_path.read_text(encoding="utf-8-sig"))
         coarse_exports = coarse_manifest.get("exports", {})
     coarse_direct = []
     coarse_model_json = work / "export_lpv_coarse/model/selected_model.json"
@@ -1525,6 +1585,54 @@ def main():
         rc, out = run([geo, "--config", cfg["geometry"], "--svd-max", "6"])
         check("geometry", rc == 0 and "NOT linear" in out
               and "contaminated by matching error" in out)
+
+        import cae_surrogate_advisor.scripts \
+            .geometry_varying_linearity_check as geo_mod
+        from scipy.spatial import cKDTree
+
+        build_json = work / "field_build.json"
+        build_dir = work / "field_dataset"
+        rc, out = run([
+            str(SCRIPTS / "build_field_dataset.py"),
+            "--config", cfg["geometry"],
+            "--output-dir", str(build_dir),
+            "--json-out", str(build_json),
+        ])
+        built = (json.loads(build_json.read_text(encoding="utf-8-sig"))
+                 if build_json.exists() else {})
+        ports_path = build_dir / "ports.json"
+        built_ports = (json.loads(ports_path.read_text(encoding="utf-8-sig"))
+                       if ports_path.exists() else {})
+        gcfg = json.loads(Path(cfg["geometry"]).read_text(encoding="utf-8-sig"))
+        groot = Path(gcfg["data_root"])
+        stride = int(gcfg["ref_stride"])
+        ref_pts, _, _, _, _ = geo_mod.read_case(gcfg, groot, "train", "g000")
+        ref_norm = ref_pts[::stride]
+        sids = sorted(path.stem for path in (groot / "train").glob("*.vtp"))
+        bit_exact = True
+        samples_path = build_dir / "train" / "samples.npz"
+        if samples_path.exists():
+            with np.load(samples_path, allow_pickle=False) as data:
+                built_y = np.asarray(data["y"], dtype=float)
+            for index, sid in enumerate(sids):
+                pts_n, fields, _, _, _ = geo_mod.read_case(
+                    gcfg, groot, "train", sid)
+                if index == 0:
+                    expected = fields[::stride].reshape(-1)
+                else:
+                    _, nearest = cKDTree(pts_n).query(ref_norm)
+                    expected = fields[nearest].reshape(-1)
+                bit_exact = bit_exact and np.array_equal(built_y[index], expected)
+        else:
+            bit_exact = False
+        check("build_field_dataset matches G1 resampling bit for bit",
+              rc == 0 and bit_exact
+              and built_ports.get("fields") == ["U", "p"]
+              and built_ports.get("field_sizes") == [3, 1]
+              and built_ports.get("layout") == "snapshot"
+              and not (build_dir / "outputs.json").exists()
+              and built.get("n_points") == ref_norm.shape[0],
+              f"n_points {built.get('n_points')}")
 
     failed = [n for n, ok, _ in results if ok is False]
     skipped = [n for n, ok, _ in results if ok is None]

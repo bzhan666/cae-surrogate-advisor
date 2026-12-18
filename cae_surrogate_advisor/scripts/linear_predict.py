@@ -75,7 +75,7 @@ def main():
     if args.mu:
         mu = np.asarray([float(x) for x in args.mu.split(",")], dtype=np.float64)
     elif args.mu_file:
-        raw = json.loads(Path(args.mu_file).read_text(encoding="utf8"))
+        raw = json.loads(Path(args.mu_file).read_text(encoding="utf-8-sig"))
         mu = np.asarray(raw["values"] if isinstance(raw, dict) else raw,
                         dtype=np.float64).reshape(-1)
     else:

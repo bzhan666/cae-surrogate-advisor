@@ -155,7 +155,7 @@ def _audit_openfoam(path: Path) -> dict:
     ctl = path / "system" / "controlDict"
     info = {"kind": "openfoam_case", "path": str(path)}
     if ctl.exists():
-        txt = ctl.read_text(encoding="utf8", errors="replace")
+        txt = ctl.read_text(encoding="utf-8-sig", errors="replace")
         for key in ("application", "endTime", "deltaT", "startTime"):
             m = re.search(rf"^\s*{key}\s+([^;]+);", txt, re.M)
             if m:
@@ -182,7 +182,7 @@ def _audit_mesh_dir(path: Path, kind: str) -> dict:
     man = path / "manifest.json"
     if man.exists():
         try:
-            data = json.loads(man.read_text(encoding="utf8"))
+            data = json.loads(man.read_text(encoding="utf-8-sig"))
             rows = data["samples"] if isinstance(data, dict) else data
             splits: dict = {}
             for r in rows:
@@ -440,7 +440,7 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
 
     # auto-detect script kind
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         return cae_runtime.cae_runtime_validation_error(f"config not valid JSON: {exc}")
     pkg = str(cfg.get("package_type", "")).strip().lower()
@@ -535,6 +535,24 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
         "input_ranges": structured.get("input_ranges"),
         "match_distance_median": structured.get("match_distance_median"),
         "match_distance_max": structured.get("match_distance_max"),
+        "match_distance_per_case": (
+            structured.get("match_distance_per_case")
+            if response_format == "report"
+            else [
+                row for row in structured.get("match_distance_per_case") or []
+                if isinstance(row, dict) and row.get("exceeds_tolerance")
+            ]
+        ),
+        "match_distance_exceeding": structured.get("match_distance_exceeding"),
+        "match_distance_case_count": (
+            len(structured["match_distance_per_case"])
+            if isinstance(structured.get("match_distance_per_case"), list)
+            else None
+        ),
+        "spectrum_rank_limited": structured.get("spectrum_rank_limited"),
+        "spectrum_snapshots_used": structured.get("spectrum_snapshots_used"),
+        "spectrum_modes_99": structured.get("spectrum_modes_99"),
+        "spectrum_modes_999": structured.get("spectrum_modes_999"),
         "contaminated_by_matching_error":
             structured.get("contaminated_by_matching_error"),
         "report_tail": combined[-4000:] if response_format == "report" else None,

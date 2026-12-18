@@ -279,6 +279,52 @@ Cross-validation note: the independent script's static baseline
 (0.2046/0.2188/0.1086/0.1028) - the gate and the reference implementation
 agree exactly.
 
+## S9 - SHIFT-Wing CRM surface fields (Luminary/NVIDIA/Otto) - Route B, COMPLETED
+
+| Item | Content |
+|---|---|
+| Data | HuggingFace `luminary-shift/Wing-sample`; 100-sample subset of the 3,000+ SHIFT-Wing CFD campaign (NVIDIA CRM wing x Luminary Cloud x Otto Aviation, DoMINO ecosystem) |
+| Layout | per-sample `merged_surfaces.vtp` + `loads.json` (mach, alpha); fields `Pressure (Pa)`, `Wall Shear Stress (N/m2)`; geometry varies per sample |
+| Task | parametric surface-field surrogate; the dataset's intended use is a DoMINO field model (Route D) |
+| Route taken | field intent -> G0 -> geometry-varying G1 -> Route B (POD + RBF) as the open-source baseline |
+| Status | **Route B CLOSED LOOP COMPLETED** on the dev machine; Route B ceiling documented, Route D handoff recorded |
+
+Two rounds were run on the dev machine (numbers from the v0.18 report;
+this machine did not have the 22.3 GB dataset, so only the fixture-level
+resampling path is smoke-tested here):
+
+| Round | Samples (train/val/test) | G1 geometry verdict | POD spectrum | Route B validation (global field) |
+|---|---|---|---|---|
+| Quick | 8 / 2 / 2 | NOT_LINEAR, contaminated (match max 0.097 > 0.05) | 99% @ 6 modes | 4.8% |
+| Full | 80 / 10 / 10 | NOT_LINEAR; affine beats the train-mean baseline on 10/10 tests (mean 0.158 vs 0.194) | 99% @ 29, 99.9% @ 38 | **2.98%** (train 2.38%, train/val gap 1.25x) |
+
+Lessons that changed the tool:
+
+1. **Spectrum rank limitation.** The quick-round "99% @ 6" was an artifact
+   of having only 8 snapshots; 80 snapshots show 99% @ 29. G1 now prints a
+   rank-limitation note below 30 training snapshots and writes
+   `spectrum_rank_limited` into the verdict.
+2. **Per-point metrics are pathological on wall-bounded fields.** Relative
+   error explodes at WSS ~ 0 (stagnation/separation) - a max of 1.4e29 was
+   recorded - and hides the meaningful global 2.98%. Route B validation now
+   carries a `per_field` block (relative_l2 / max_abs / RMSE per declared
+   field); report those numbers for field data.
+3. **Route B ceiling.** The global field is credible at 2.98%, but
+   per-point accuracy stays limited (max_abs 11.9 kPa at extreme corners).
+   A production field surrogate for this dataset is Route D (DoMINO +
+   full SHIFT-Wing training set), which is what the dataset was built for.
+   Hand off when per-field relL2 must go below ~1% or when the deliverable
+   is a pointwise-accurate surface field.
+4. **Match-distance contamination is per-case.** The max 0.097 comes from
+   individual geometries; the verdict now lists
+   `match_distance_per_case` and `match_distance_exceeding` so those cases
+   can be re-resampled with a finer `ref_stride` or excluded explicitly.
+
+Dataset builder: `scripts/build_field_dataset.py` converts a VTP series +
+per-sample parameter JSON into the Route B snapshot layout using exactly the
+G1 resampling (bbox normalization + KDTree nearest to the first training
+case), so a G1 verdict transfers to the fit.
+
 ## Provenance: where these cases sit in the project's knowledge map
 
 The knowledge map is a project document and is NOT shipped with this skill;

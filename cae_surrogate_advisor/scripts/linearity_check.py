@@ -81,7 +81,7 @@ def load_manifest(root, cfg):
     """Return list of rows with sample_id/split, or None if no manifest."""
     if "manifest" not in cfg:
         return None
-    man = json.loads((root / cfg["manifest"]).read_text(encoding="utf8"))
+    man = json.loads((root / cfg["manifest"]).read_text(encoding="utf-8-sig"))
     return man["samples"] if isinstance(man, dict) else man
 
 
@@ -109,7 +109,7 @@ def main():
     ap.add_argument("--json-out", default=None,
                     help="structured result file for MCP callers")
     args = ap.parse_args()
-    cfg = json.loads(Path(args.config).read_text(encoding="utf8"))
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
     root = Path(cfg["data_root"])
     split_key = cfg.get("split_key", "split")
     manifest_rows = load_manifest(root, cfg)
@@ -122,7 +122,7 @@ def main():
             cases[r["sample_id"]] = r.get(split_key, "train")
     else:
         for f in sorted(root.glob("samples/*/loads.json")):
-            loads = json.loads(f.read_text(encoding="utf8"))
+            loads = json.loads(f.read_text(encoding="utf-8-sig"))
             sid = loads.get("sample_id", f.parent.name)
             cases[sid] = loads.get(split_key, "train")
     splits: dict[str, list[str]] = {}
@@ -143,7 +143,7 @@ def main():
     # ---- inputs first (cheap): extremes, rank, N/A checks ----
     def read_mu(sid):
         if itype == "loads_json":
-            loads = json.loads((root / f"samples/{sid}/loads.json").read_text(encoding="utf8"))
+            loads = json.loads((root / f"samples/{sid}/loads.json").read_text(encoding="utf-8-sig"))
             return np.asarray(get_nested(loads, ikey), dtype=np.float64).reshape(-1)
         if itype == "manifest_key":
             row = next(r for r in manifest_rows if r["sample_id"] == sid)

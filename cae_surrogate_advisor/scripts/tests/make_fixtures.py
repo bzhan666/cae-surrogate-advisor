@@ -81,8 +81,13 @@ def build_fixed(root, nonlinear=False, constant=False, n_train=12, n_test=5, see
     return root
 
 
-def build_geometry(root, n_train=10, n_test=4, seed=1):
-    """Geometry-varying dataset: <split>/<sid>.vtp with different node counts."""
+def build_geometry(root, n_train=10, n_test=4, seed=1, input_style="key"):
+    """Geometry-varying dataset: <split>/<sid>.vtp with different node counts.
+
+    ``input_style="keys"`` writes one scalar per input in loads.json and uses
+    the ``keys`` list form of the loads_json reader; the default keeps the
+    single ``key`` form returning a list.
+    """
     root = Path(root)
     rng = np.random.default_rng(seed)
     (root / "train").mkdir(parents=True, exist_ok=True)
@@ -99,8 +104,12 @@ def build_geometry(root, n_train=10, n_test=4, seed=1):
         g.save(str(root / split / f"{sid}.vtp"))
         d = root / "samples" / sid
         d.mkdir(parents=True, exist_ok=True)
-        (d / "loads.json").write_text(json.dumps(
-            {"q4_N": [float(mu[0]), float(mu[1])]}), encoding="utf8")
+        loads: dict
+        if input_style == "keys":
+            loads = {"mach": float(mu[0]), "alpha_deg": float(mu[1])}
+        else:
+            loads = {"q4_N": [float(mu[0]), float(mu[1])]}
+        (d / "loads.json").write_text(json.dumps(loads), encoding="utf8")
 
     for i in range(n_train):
         write_case(f"g{i:03d}", rng.normal(size=2), "train")
@@ -111,12 +120,69 @@ def build_geometry(root, n_train=10, n_test=4, seed=1):
         "data_root": str(root),
         "splits": {"train": {"pattern": "train/{sid}.vtp"},
                    "test": {"pattern": "test/{sid}.vtp"}},
-        "inputs": {"type": "loads_json", "key": "q4_N"},
+        "inputs": (
+            {"type": "loads_json", "keys": ["mach", "alpha_deg"]}
+            if input_style == "keys"
+            else {"type": "loads_json", "key": "q4_N"}
+        ),
         "field_arrays": ["U", "p"],
         "affine": True,
         "ref_stride": 3,
     }
     (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_route_b_field(root, n_train=24, n_val=8, n_points=6, seed=25):
+    """Point-major field layout for Route B.
+
+    samples.npz + ports.json declare two fields (scalar pressure, 3-component
+    wall shear stress).  The parameter map is a Gaussian-kernel combination
+    so the Route B RBF can represent it exactly (the per-field block is then
+    checked at ONNX tolerance).  A stale outputs.json with only two names is
+    written on purpose: it cannot name 4*n_points columns, so the loader must
+    fall back to the ports.json field declaration instead of raising.
+    """
+    rng = np.random.default_rng(seed)
+    mu_train = rng.uniform(-1.0, 1.0, size=(n_train, 2))
+    mu_val = rng.uniform(-1.0, 1.0, size=(n_val, 2))
+    mean = mu_train.mean(axis=0)
+    scale = np.where(mu_train.std(axis=0) > 1e-12, mu_train.std(axis=0), 1.0)
+    z_train = (mu_train - mean) / scale
+    z_val = (mu_val - mean) / scale
+
+    def kernel(left, right):
+        d2 = (
+            np.sum(left * left, axis=1)[:, None]
+            + np.sum(right * right, axis=1)[None, :]
+            - 2.0 * left @ right.T
+        )
+        return np.exp(-np.maximum(d2, 0.0) / 2.0)
+
+    projection = rng.normal(size=(4 * n_points, 3))
+    coefficients = rng.normal(size=(n_train, 3))
+    y_train = (kernel(z_train, z_train) @ coefficients) @ projection.T
+    y_val = (kernel(z_val, z_train) @ coefficients) @ projection.T
+
+    root = Path(root)
+    for split, mu in (("train", mu_train), ("validation", mu_val)):
+        target = root / split
+        target.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            target / "samples.npz", mu=mu,
+            y=y_train if split == "train" else y_val,
+        )
+    ports = {
+        "fields": ["Pressure (Pa)", "Wall Shear Stress (N/m2)"],
+        "field_sizes": [1, 3],
+        "n_points": n_points,
+        "layout": "snapshot",
+    }
+    (root / "ports.json").write_text(json.dumps(ports), encoding="utf8")
+    (root / "inputs.json").write_text(
+        json.dumps({"names": ["mach", "alpha"]}), encoding="utf8")
+    (root / "outputs.json").write_text(
+        json.dumps({"names": ["pressure", "wss"]}), encoding="utf8")
     return root
 
 
@@ -629,6 +695,8 @@ def build_all(workdir):
         "constant": build_fixed(workdir / "constant", constant=True, seed=3),
         "underdet": build_fixed(workdir / "underdet", n_train=2, n_test=3, seed=4),
         "geometry": build_geometry(workdir / "geometry"),
+        "geometry_keys": build_geometry(
+            workdir / "geometry_keys", input_style="keys"),
         "scalar_linear": build_scalar(workdir / "scalar_linear"),
         "scalar_nonlinear": build_scalar(workdir / "scalar_nonlinear",
                                          nonlinear=True, seed=6),
@@ -644,6 +712,7 @@ def build_all(workdir):
         "route_c_arx": build_route_c_arx(workdir / "route_c_arx"),
         "route_a_affine": build_route_a_affine(workdir / "route_a_affine"),
         "route_b_lowrank": build_route_b_lowrank(workdir / "route_b_lowrank"),
+        "route_b_field": build_route_b_field(workdir / "route_b_field"),
         "route_c_lti": build_route_c_lti(workdir / "route_c_lti"),
         "route_e_quadratic": build_route_e_quadratic(workdir / "route_e_quadratic"),
         "static_rom": build_static_rom(workdir / "static_rom"),

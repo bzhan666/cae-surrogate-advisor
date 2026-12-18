@@ -82,7 +82,7 @@ def count_numeric_rows(path: Path) -> int | None:
         return None
     count = 0
     header_seen = False
-    for line in path.read_text(encoding="utf8", errors="replace").splitlines():
+    for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         text = line.strip()
         if not text or text.startswith(("#", "//")):
             continue
@@ -121,7 +121,7 @@ def manifest_rows(cfg_path: Path, cfg: dict) -> tuple[Path, list[dict]] | None:
     manifest_path = resolve_path(root, value)
     if not manifest_path.exists():
         return None
-    data = json.loads(manifest_path.read_text(encoding="utf8"))
+    data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     rows = data.get("samples", data) if isinstance(data, dict) else data
     if not isinstance(rows, list):
         return None
@@ -382,7 +382,7 @@ def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
         if case_path and case_path.exists():
             loads_path = case_path.parent / "loads.json"
             if loads_path.exists():
-                data = json.loads(loads_path.read_text(encoding="utf8"))
+                data = json.loads(loads_path.read_text(encoding="utf-8-sig"))
                 value = data.get(inputs["key"])
                 if value is not None:
                     return len(value) if hasattr(value, "__len__") else 1
@@ -399,7 +399,7 @@ def _directory_parameter_count(root: Path) -> int | None:
             if not candidate.is_file():
                 continue
             try:
-                data = json.loads(candidate.read_text(encoding="utf8"))
+                data = json.loads(candidate.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             if not isinstance(data, dict):
@@ -553,7 +553,7 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
     if not cfg_path.exists():
         return {"route": None, "reason": f"config not found: {g1_config}"}
     try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         return {"route": None, "reason": f"config not valid JSON: {exc}"}
     matched = match_entry(config_to_kind(cfg))
@@ -615,7 +615,7 @@ def plan_training_impl(
         cfg = {"data_root": str(cfg_path)}
     else:
         try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
         except Exception as exc:
             return {"error": f"config not valid JSON: {exc}"}
 
