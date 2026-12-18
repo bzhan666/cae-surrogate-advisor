@@ -710,32 +710,42 @@ def plan_training_impl(
                 "loaders/twin_builder_exports.py converts producer exports"
             ),
         }
-    elif route == "D" and entrypoint_path and entrypoint_path.exists():
-        case_dir = cfg_path.parent
-        docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
-            "docker_image",
-            "nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
-        )
-        commands = {
-            "docker_argv": [
+    elif route == "D":
+        data_root = str(resolve_data_root(cfg_path, cfg))
+        commands["mcp"] = {
+            "tool": "scaffold_training",
+            "arguments": {"data_dir": data_root},
+            "note": (
+                "scaffold writes config.json/train.py/job.json; run_training "
+                "starts the async job and import_fit_result packages the "
+                "checkpoint as a neural_operator package"
+            ),
+        }
+        if entrypoint_path and entrypoint_path.exists():
+            commands["mcp"]["arguments"]["training_entrypoint"] = str(entrypoint_path)
+            case_dir = cfg_path.parent
+            docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
+                "docker_image",
+                "nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
+            )
+            commands["docker_argv"] = [
                 "docker", "run", "--rm", "--gpus", "all", "--ipc=host",
                 "-v", f"{case_dir}:/data/case:ro",
                 "-v", f"{PROJECT_ROOT}:/work:ro", "-w", "/work",
                 docker_image, "python", str(entrypoint_path),
                 "--config", f"/data/case/{cfg_path.name}",
                 "--route", route, "--epochs", str(max_epochs),
-            ],
-            "native_argv": [
+            ]
+            commands["native_argv"] = [
                 "python", str(entrypoint_path),
                 "--config", str(cfg_path),
                 "--route", route, "--epochs", str(max_epochs),
-            ],
-        }
+            ]
 
     if route in ("A", "B", "C", "E"):
         executable = True
     elif route == "D":
-        executable = bool(commands)
+        executable = True
     else:
         executable = False
 
@@ -762,10 +772,11 @@ def plan_training_impl(
             f"({ratio} per parameter); the heuristic wants >= 10 - reduce "
             "inputs, add cases or expect overfitting"
         )
-    if route == "D" and not commands:
+    if route == "D" and not (entrypoint_path and entrypoint_path.exists()):
         gaps.append(
-            "training entrypoint was not provided or does not exist; "
-            "no executable command was generated"
+            "no training entrypoint was provided or it does not exist; "
+            "scaffold_training can create the job but run_training will "
+            "refuse it until training_entrypoint is set"
         )
     if route == "F":
         gaps.append(

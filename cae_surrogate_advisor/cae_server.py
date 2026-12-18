@@ -19,6 +19,12 @@ from .cae_detection import detect as _detect
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
 from .cae_fitting import fit_surrogate
 from .cae_planning import plan_training_impl as _plan_training_impl
+from .cae_route_d import (
+    import_fit_result,
+    job_status,
+    run_training,
+    scaffold_training,
+)
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_ARCHITECTURE,
@@ -765,7 +771,8 @@ def export_surrogate(
 
 TOOLS = [
     env_probe, g0_audit, g1_linearity, convert_format,
-    plan_training, fit_surrogate, export_surrogate,
+    plan_training, scaffold_training, run_training, job_status,
+    import_fit_result, fit_surrogate, export_surrogate,
 ]
 
 if mcp is not None:

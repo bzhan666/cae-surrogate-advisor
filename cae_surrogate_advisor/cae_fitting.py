@@ -44,7 +44,7 @@ def fit_surrogate(
     """Fit an open-source surrogate from finished simulation data.
 
     Route A/B/C/E run here (fitter subprocess + portable export).  Route D
-    returns a deferral pointing at plan_training; Route F needs a solver
+    returns a deferral pointing at scaffold_training; Route F needs a solver
     environment.  Without ``output`` the fit is written to a temporary
     directory that is removed when the call fails; a successful fit is a
     deliverable and the caller owns its cleanup.
@@ -54,14 +54,28 @@ def fit_surrogate(
             f"invalid route: {route!r}; must be A/B/C/D/E/F"
         )
     if route == "D":
+        if not str(data_dir).strip():
+            return cae_runtime.cae_runtime_validation_error("data_dir must not be empty")
+        source = Path(data_dir).expanduser()
+        if not source.exists():
+            return cae_runtime.cae_runtime_validation_error(
+                f"data_dir not found: {source}"
+            )
         return {
             "route": route,
-            "status": "unsupported",
+            "status": "deferred",
             "reason": (
-                "Route D neural-operator training is deferred; "
-                "use plan_training for the PhysicsNeMo recipe"
+                "Route D training runs as an asynchronous job; scaffold it "
+                "with scaffold_training, then run_training and import_fit_result"
             ),
-            "next": "plan_training",
+            "next": "scaffold_training",
+            "data_dir": str(source.resolve()),
+            "commands": {
+                "mcp": {
+                    "tool": "scaffold_training",
+                    "arguments": {"data_dir": str(source.resolve())},
+                }
+            },
         }
     if route == "F":
         return {

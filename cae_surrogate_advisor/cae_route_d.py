@@ -1,0 +1,634 @@
+"""Route D training-job lifecycle: scaffold, run, status, import.
+
+The MCP process stays free of torch: this module only writes job files and
+starts ``train.py`` / ``import_neural_operator.py`` as subprocesses.
+Training never starts implicitly; ``run_training`` is the only entry point.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from . import cae_runtime
+from .cae_runtime import scripts_dir
+from .scripts.result_contract import read_result
+from .scripts.route_fits._dataset import parse_params
+
+SCHEMA_VERSION = "1.0"
+JOB_FILE = "job.json"
+RESULT_FILE = "result.json"
+LOG_FILE = "train.log"
+
+Architecture = Literal[
+    "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino", "custom"
+]
+
+ARCHITECTURE_GUIDANCE: dict[str, str] = {
+    "auto": (
+        "Select from the data and target: MGN for local near-field/stress "
+        "hotspots, Transolver for global long-range coupling, BSMS-MGN for "
+        "multiscale, FNO on regular grids, DoMINO for geometry-varying surface "
+        "fields. Delegate concrete PhysicsNeMo model discovery to the "
+        "physicsnemo-discover skill."
+    ),
+    "mgn": (
+        "MeshGraphNets-style local message passing for unstructured "
+        "near-field stress and wall quantities."
+    ),
+    "transolver": "Global attention for long-range coupling and integrated loads.",
+    "bsms_mgn": "Multiscale message passing when local and global features both matter.",
+    "fno": "Fourier neural operator for data on regular grids.",
+    "domino": "Decomposition-based geometry-varying surface fields (CRM/DoMINO style).",
+    "custom": (
+        "Provide a training entrypoint; the advisor orchestrates the job and "
+        "verifies the delivery contract only."
+    ),
+}
+
+TRAIN_RUNNER = '''"""Generated Route D training runner (do not edit).
+
+Loads the training entrypoint declared in config.json, calls it with the
+config object and writes result.json. The entrypoint must write
+checkpoint.pt, architecture.json and metrics.json into the job directory.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import importlib.util
+import json
+import math
+import sys
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+EXPECTED = ("checkpoint.pt", "architecture.json", "metrics.json")
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _finite(value):
+    if isinstance(value, dict):
+        return {str(key): _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _load_callable(config):
+    entry = str(config.get("training_entrypoint") or "").strip()
+    if not entry:
+        raise ValueError("config.json has no training_entrypoint")
+    path = Path(entry).expanduser()
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location("route_d_entrypoint", path)
+        if spec is None or spec.loader is None:
+            raise ValueError(f"cannot load training entrypoint: {path}")
+        module = importlib.util.module_from_spec(spec)
+        if str(path.parent) not in sys.path:
+            sys.path.insert(0, str(path.parent))
+        spec.loader.exec_module(module)
+        for name in ("run", "main"):
+            callable_ = getattr(module, name, None)
+            if callable(callable_):
+                return callable_
+        raise ValueError(
+            f"training entrypoint {path} must define run(config) or main(config)"
+        )
+    if ":" in entry:
+        module_name, attribute = entry.split(":", 1)
+        module = importlib.import_module(module_name)
+        callable_ = getattr(module, attribute, None)
+        if callable(callable_):
+            return callable_
+        raise ValueError(f"training entrypoint {entry!r} is not callable")
+    raise ValueError(f"training entrypoint not found and not module:func: {entry}")
+
+
+def _validate(job_dir):
+    missing = [name for name in EXPECTED if not (job_dir / name).is_file()]
+    if missing:
+        raise ValueError(
+            "training entrypoint did not write: " + ", ".join(missing)
+        )
+    arch = json.loads(
+        (job_dir / "architecture.json").read_text(encoding="utf-8-sig")
+    )
+    if not isinstance(arch, dict) or not str(arch.get("builder", "")).strip():
+        raise ValueError(
+            "architecture.json must be an object with builder='module:factory'"
+        )
+    metrics = json.loads(
+        (job_dir / "metrics.json").read_text(encoding="utf-8-sig")
+    )
+    if not isinstance(metrics, dict):
+        raise ValueError("metrics.json root must be an object")
+    return metrics
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    config_path = Path(args.config).expanduser().resolve()
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    job_dir = Path(config.get("job_dir") or config_path.parent).resolve()
+    result = {
+        "schema_version": "1.0",
+        "status": "error",
+        "started_at": _now(),
+        "finished_at": None,
+        "error": None,
+        "metrics": None,
+    }
+    try:
+        entry = _load_callable(config)
+        entry(config)
+        metrics = _validate(job_dir)
+        result["metrics"] = metrics
+        result["status"] = (
+            "not_deployable" if metrics.get("deployable") is False else "completed"
+        )
+    except Exception:
+        result["error"] = traceback.format_exc()
+    finally:
+        result["finished_at"] = _now()
+        (job_dir / "result.json").write_text(
+            json.dumps(_finite(result), indent=2, allow_nan=False),
+            encoding="utf8",
+        )
+    if result["status"] == "error":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+JOB_README = """# Route D training job
+
+Scaffolded by cae-surrogate-advisor. Regenerate with scaffold_training
+instead of editing config.json or train.py.
+
+## Start
+
+    python train.py --config config.json
+
+or through MCP: run_training -> job_status -> import_fit_result.
+
+## Delivery contract
+
+The training entrypoint receives the config object and writes into this
+directory:
+
+- checkpoint.pt: torch state_dict
+- architecture.json: {architecture, builder: "module:factory",
+  input_schema, output_schema, input_ranges?, example_input?, builder_kwargs?}
+- metrics.json: object; set "deployable": false to mark the model not
+  deployable
+
+train.py writes result.json (completed / not_deployable / error).
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _error(message: str, **details: Any) -> dict:
+    return cae_runtime.cae_runtime_validation_error(message, **details)
+
+
+def _read_json(path: Path, label: str) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise ValueError(f"cannot read {label}: {path}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} root must be an object: {path}")
+    return value
+
+
+def _write_job(path: Path, job: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(
+        json.dumps(job, indent=2, allow_nan=False), encoding="utf8"
+    )
+    temporary.replace(path)
+
+
+def _read_job(job_dir: str | Path) -> tuple[Path, dict]:
+    path = Path(job_dir).expanduser().resolve()
+    job_path = path / JOB_FILE
+    if not job_path.is_file():
+        raise ValueError(f"job not found: {job_path}")
+    try:
+        job = _read_json(job_path, "job.json")
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    return path, job
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        import os
+
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _tail(path: Path, lines: int) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return "\n".join(text.splitlines()[-max(1, int(lines)):])
+
+
+def _resolve_entrypoint(data_root: Path, value: str) -> tuple[str, bool]:
+    raw = str(value or "").strip()
+    if not raw:
+        return "", False
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = (data_root / candidate).resolve()
+    if candidate.is_file():
+        return str(candidate), True
+    if re.fullmatch(r"[A-Za-z_][\w.]*:[A-Za-z_]\w*", raw):
+        return raw, False
+    raise ValueError(
+        f"training entrypoint not found: {raw}; use a Python file or module:func"
+    )
+
+
+def scaffold_training(
+    data_dir: str,
+    output: str,
+    architecture: Architecture = "auto",
+    training_entrypoint: str = "",
+    params: str = "",
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Write a self-contained Route D job directory; never starts training."""
+    if architecture not in ARCHITECTURE_GUIDANCE:
+        return _error(
+            f"unknown architecture {architecture!r}; "
+            f"use {', '.join(ARCHITECTURE_GUIDANCE)}"
+        )
+    if not str(data_dir).strip():
+        return _error("data_dir must not be empty")
+    data_root = Path(data_dir).expanduser()
+    if not data_root.exists():
+        return _error(f"data_dir not found: {data_root}")
+    data_root = data_root.resolve()
+    if not str(output).strip():
+        return _error("output must name an explicit job directory")
+    if architecture == "custom" and not str(training_entrypoint).strip():
+        return _error("architecture='custom' requires training_entrypoint")
+    try:
+        entrypoint, entrypoint_is_file = _resolve_entrypoint(
+            data_root, training_entrypoint
+        )
+        parsed = parse_params(params)
+    except ValueError as exc:
+        return _error(str(exc))
+
+    job_dir = Path(output).expanduser().resolve()
+    if (job_dir / JOB_FILE).exists():
+        return _error(f"job already exists: {job_dir / JOB_FILE}")
+    job_dir.mkdir(parents=True, exist_ok=True)
+    created = _now()
+    config = {
+        "schema_version": SCHEMA_VERSION,
+        "route": "D",
+        "job_dir": str(job_dir),
+        "data_dir": str(data_root),
+        "architecture": architecture,
+        "training_entrypoint": entrypoint,
+        "params": parsed,
+        "created_at": created,
+    }
+    config_path = job_dir / "config.json"
+    config_path.write_text(
+        json.dumps(config, indent=2, allow_nan=False), encoding="utf8"
+    )
+    (job_dir / "train.py").write_text(TRAIN_RUNNER, encoding="utf8")
+    (job_dir / "requirements.txt").write_text(
+        "torch>=2.0\nnumpy>=1.24\n", encoding="utf8"
+    )
+    (job_dir / "README.md").write_text(JOB_README, encoding="utf8")
+    train_command = [
+        sys.executable, str(job_dir / "train.py"),
+        "--config", str(config_path),
+    ]
+    job = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "scaffolded",
+        "job_dir": str(job_dir),
+        "data_dir": str(data_root),
+        "architecture": architecture,
+        "training_entrypoint": entrypoint,
+        "entrypoint_is_file": entrypoint_is_file,
+        "executable": bool(entrypoint),
+        "pid": None,
+        "attempt": 0,
+        "created_at": created,
+        "train_command": train_command,
+        "contract": {
+            "entrypoint": "run(config) or main(config)",
+            "outputs": ["checkpoint.pt", "architecture.json", "metrics.json"],
+            "result": RESULT_FILE,
+        },
+    }
+    _write_job(job_dir / JOB_FILE, job)
+    payload: dict[str, Any] = {
+        "status": "scaffolded",
+        "job_dir": str(job_dir),
+        "next": "run_training",
+        "architecture": architecture,
+        "architecture_guidance": ARCHITECTURE_GUIDANCE[architecture],
+        "training_entrypoint": entrypoint,
+        "params": parsed,
+        "train_command": train_command,
+        "executable": bool(entrypoint),
+    }
+    if not entrypoint:
+        payload["warning"] = (
+            "no training entrypoint; run_training will refuse this job until "
+            "scaffold_training is called again with training_entrypoint"
+        )
+    if response_format == "report":
+        payload["config"] = config
+    return payload
+
+
+def _finalize(path: Path, job: dict, returncode: int | None) -> tuple[Path, dict]:
+    result: dict = {}
+    result_path = path / RESULT_FILE
+    if result_path.is_file():
+        try:
+            result = _read_json(result_path, "result.json")
+        except ValueError:
+            result = {}
+    result_status = result.get("status")
+    if result_status in ("completed", "not_deployable") and returncode in (None, 0):
+        status = str(result_status)
+    else:
+        status = "failed"
+    metrics_value = result.get("metrics")
+    metrics = metrics_value if isinstance(metrics_value, dict) else {}
+    architecture = None
+    arch_path = path / "architecture.json"
+    if arch_path.is_file():
+        try:
+            architecture = _read_json(arch_path, "architecture.json").get(
+                "architecture"
+            )
+        except ValueError:
+            architecture = None
+    job["status"] = status
+    job["finished_at"] = _now()
+    if returncode is not None:
+        job["returncode"] = returncode
+    job["result"] = {
+        "status": result_status,
+        "deployable": metrics.get("deployable"),
+        "architecture": architecture,
+        "error": result.get("error"),
+    }
+    _write_job(path / JOB_FILE, job)
+    return path, job
+
+
+def _status_payload(path: Path, job: dict, note: str = "") -> dict:
+    status = str(job.get("status"))
+    payload: dict[str, Any] = {
+        "status": status,
+        "job_dir": str(path),
+        "pid": job.get("pid"),
+        "alive": status == "running" and _pid_alive(int(job.get("pid") or 0)),
+        "attempt": job.get("attempt"),
+        "started_at": job.get("started_at"),
+        "finished_at": job.get("finished_at"),
+        "returncode": job.get("returncode"),
+        "imported_to": job.get("imported_to"),
+    }
+    if note:
+        payload["note"] = note
+    if status in ("completed", "not_deployable"):
+        payload["next"] = "import_fit_result"
+    return payload
+
+
+def run_training(
+    job_dir: str, wait: bool = False, timeout: int = 1800
+) -> dict:
+    """Start a scaffolded Route D job. Never called implicitly by the advisor."""
+    if timeout < 1:
+        return _error("timeout must be at least 1 second")
+    try:
+        path, job = _read_job(job_dir)
+    except ValueError as exc:
+        return _error(str(exc))
+    status = str(job.get("status"))
+    if status == "running":
+        pid = int(job.get("pid") or 0)
+        if pid and _pid_alive(pid):
+            return _error(f"training is already running (pid {pid})")
+        result_path = path / RESULT_FILE
+        path, job = _finalize(
+            path, job, 0 if result_path.is_file() else 1
+        )
+        return _status_payload(path, job, note="stale running job finalized")
+    if status in ("completed", "not_deployable"):
+        return _status_payload(path, job, note="training already finished")
+    if not job.get("executable"):
+        return _error(
+            "job has no training entrypoint; call scaffold_training again "
+            "with training_entrypoint"
+        )
+    config_path = path / "config.json"
+    if not config_path.is_file():
+        return _error(f"config.json not found: {config_path}")
+
+    command = [
+        sys.executable, str(path / "train.py"), "--config", str(config_path)
+    ]
+    log_path = path / LOG_FILE
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(path),
+        "stdout": log_path.open("ab"),
+        "stderr": subprocess.STDOUT,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(command, **popen_kwargs)
+    except OSError as exc:
+        popen_kwargs["stdout"].close()
+        return _error(f"could not start training process: {exc}")
+    popen_kwargs["stdout"].close()
+    job.update({
+        "status": "running",
+        "pid": proc.pid,
+        "attempt": int(job.get("attempt") or 0) + 1,
+        "started_at": _now(),
+        "finished_at": None,
+        "returncode": None,
+        "log": LOG_FILE,
+        "train_command": command,
+    })
+    _write_job(path / JOB_FILE, job)
+    if not wait:
+        return _status_payload(path, job)
+    try:
+        returncode = proc.wait(timeout=int(timeout))
+    except subprocess.TimeoutExpired:
+        return _status_payload(
+            path, job, note=f"still running after {timeout}s"
+        )
+    path, job = _finalize(path, job, returncode)
+    return _status_payload(path, job)
+
+
+def job_status(
+    job_dir: str,
+    tail_lines: int = 40,
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Report job state, process liveness, log tail and result summary."""
+    try:
+        path, job = _read_job(job_dir)
+    except ValueError as exc:
+        return _error(str(exc))
+    if str(job.get("status")) == "running":
+        pid = int(job.get("pid") or 0)
+        if not pid or not _pid_alive(pid):
+            result_path = path / RESULT_FILE
+            path, job = _finalize(
+                path, job, 0 if result_path.is_file() else 1
+            )
+    payload = _status_payload(path, job)
+    payload["log_tail"] = _tail(
+        path / str(job.get("log") or LOG_FILE), tail_lines
+    )
+    result = dict(job.get("result") or {})
+    if response_format == "report":
+        payload["job"] = job
+        payload["result"] = result
+    else:
+        payload["result"] = {
+            key: result.get(key)
+            for key in ("status", "deployable", "architecture", "error")
+            if result.get(key) is not None
+        }
+    return payload
+
+
+def import_fit_result(
+    job_dir: str,
+    output: str,
+    timeout: int = 600,
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Import a finished job into a portable neural_operator package."""
+    try:
+        path, job = _read_job(job_dir)
+    except ValueError as exc:
+        return _error(str(exc))
+    status = str(job.get("status"))
+    if status not in ("completed", "not_deployable"):
+        return _error(
+            f"cannot import a job with status {status!r}; run training first"
+        )
+    if not str(output).strip():
+        return _error("output must name an explicit package directory")
+    if timeout < 1:
+        return _error("timeout must be at least 1 second")
+    output_path = Path(output).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    script = scripts_dir() / "import_neural_operator.py"
+    with tempfile.TemporaryDirectory(prefix="cae_import_") as temp_dir:
+        result_json = Path(temp_dir) / "result.json"
+        returncode, stdout, stderr = cae_runtime.cae_runtime_run(
+            [
+                sys.executable, str(script),
+                "--job-dir", str(path),
+                "--output-dir", str(output_path),
+                "--json-out", str(result_json),
+            ],
+            timeout=timeout,
+        )
+        try:
+            structured = read_result(result_json)
+        except Exception:
+            structured = {}
+    diagnostic = cae_runtime.combine_output(stdout, stderr)
+    payload: dict[str, Any] = dict(structured)
+    payload.update({
+        "returncode": returncode,
+        "job_dir": str(path),
+        "output_dir": str(output_path),
+    })
+    if returncode != 0 or not structured:
+        payload["status"] = "error"
+        payload["error_tail"] = diagnostic[-4000:]
+    if response_format == "report":
+        payload["report_tail"] = diagnostic[-4000:]
+    else:
+        payload.pop("validation", None)
+    if payload.get("status") == "ok":
+        job["imported_to"] = str(output_path)
+        job["imported_at"] = _now()
+        _write_job(path / JOB_FILE, job)
+        payload["imported_to"] = str(output_path)
+    return payload
+
+
+__all__ = [
+    "ARCHITECTURE_GUIDANCE",
+    "Architecture",
+    "SCHEMA_VERSION",
+    "import_fit_result",
+    "job_status",
+    "run_training",
+    "scaffold_training",
+]

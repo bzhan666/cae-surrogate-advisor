@@ -1,6 +1,6 @@
 [project]
 name = "cae-surrogate-advisor"
-version = "0.18.0"
+version = "0.19.0"
 description = "Open-source CAE/ROM surrogate routing, validation and portable model packaging"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,7 +47,10 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-"cae_surrogate_advisor.scripts" = ["examples/*.json"]
+"cae_surrogate_advisor.scripts" = [
+  "examples/*.json",
+  "neural_operator_inference/*",
+]
 
 [tool.ruff]
 target-version = "py310"

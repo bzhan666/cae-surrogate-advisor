@@ -19,7 +19,7 @@ calibration, drift monitoring, and a full digital twin runtime.
 | A | Exact affine/linear basis | numpy lstsq | `fit_surrogate` |
 | B | POD + surrogate (RBF/Kriging/MLP) | EZyRB | `fit_surrogate` |
 | C | Dynamic ROM / ARX / DMD (reference data: Twin Builder exports, used only as fixtures and comparison baselines) | PyDMD | `fit_surrogate` |
-| D | Neural operator (MGN/BSMS/Transolver) | PhysicsNeMo | `plan_training` (training deferred) |
+| D | Neural operator (MGN/BSMS/Transolver/DoMINO) | PhysicsNeMo | `scaffold_training` -> `run_training` -> `import_fit_result` |
 | E | Scalar response surface | SMT | `fit_surrogate` |
 | F | Projection ROM | pyMOR | `plan_training` only |
 
@@ -35,9 +35,10 @@ G1 and pass it to `plan_training(task_intent=...)`, which then only proposes
 routes able to produce that artifact. A missing intent is assumed `scalar`
 and flagged `intent_assumed: true`.
 
-## MCP tools (7)
+## MCP tools (11)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
+`scaffold_training`, `run_training`, `job_status`, `import_fit_result`,
 `fit_surrogate`, `export_surrogate`
 
 ## Fitting
@@ -52,7 +53,36 @@ follow one layout:
 `train/inputs.csv + outputs.csv (+time.csv)` or `samples.npz`, an optional
 `validation/` directory, and `inputs.json`, `outputs.json`, `ports.json`.
 `scripts/loaders/twin_builder_exports.py` converts producer exports to this
-layout. Route F is plan-only; Route D training is deferred.
+layout. Route F is plan-only; Route D runs through the explicit job flow
+below.
+
+## Route D jobs
+
+Route D is the only route that starts a training process, and only when the
+caller explicitly invokes `run_training`. Planning and scaffolding never
+start a process.
+
+1. `scaffold_training(data_dir, output, architecture=...)` writes
+   `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
+   `architecture="custom"` requires `training_entrypoint`; without an
+   entrypoint the job is scaffolded but marked non-executable.
+2. `run_training(job_dir, wait=False)` starts `train.py` as a detached
+   subprocess and returns its pid. `wait=True` blocks up to `timeout`
+   seconds and does not kill the job on expiry.
+3. `job_status(job_dir)` reports state, process liveness and a log tail, and
+   finalizes a stale job whose process is gone.
+4. `import_fit_result(job_dir, output)` runs the importer in a subprocess and
+   writes a `neural_operator` package: `model/checkpoint.pt`,
+   `model/architecture.json`, `model/selected_model.json`, plus a standalone
+   `inference/load_model.py` and `inference/predict.py` that depend only on
+   torch and numpy.
+
+The training entrypoint implements `run(config)` or `main(config)` and writes
+`checkpoint.pt`, `architecture.json` (`builder: "module:factory"`, input and
+output schemas, optional input ranges and example input) and `metrics.json`
+(`deployable: false` marks a non-deployable model) into the job directory.
+The generated runner records `completed`, `not_deployable` or `error` in
+`result.json`. The MCP process itself never imports torch.
 
 A fit that completes but fails its validation gate returns
 `status: "not_deployable"` with `export_skipped_reason`; only `status: "ok"`
@@ -86,7 +116,7 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `cae_surrogate_advisor/cae_server.py` | seven-tool registration, tool schemas and response shaping |
+| `cae_surrogate_advisor/cae_server.py` | eleven-tool registration, tool schemas and response shaping |
 | `cae_surrogate_advisor/cae_detection.py` | bounded, exception-safe dataset and format detection |
 | `cae_surrogate_advisor/cae_route_specs.py` | frozen RouteSpec single source of truth |
 | `cae_surrogate_advisor/cae_planning.py` | data-driven route resolution and training plans |
@@ -94,6 +124,7 @@ The server layer is intentionally small and layered:
 | `cae_surrogate_advisor/cae_fit_common.py` | shared fitter parameters, subprocess runner, export and metrics contract |
 | `cae_surrogate_advisor/cae_arx.py` | Route C ARX in-process fit and rollout validation |
 | `cae_surrogate_advisor/cae_route_c.py` | Dynamic/LTI/LPV dispatch through `run_rom_case.py` |
+| `cae_surrogate_advisor/cae_route_d.py` | Route D job lifecycle: scaffold, run, status, import |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 | `scripts/route_fits/` | per-route subprocess fitters (numpy/EZyRB/PyDMD/SMT) |

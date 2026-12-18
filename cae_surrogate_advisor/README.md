@@ -11,6 +11,10 @@ structured evidence.
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
 | `plan_training(..., task_intent="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable | none |
+| `scaffold_training(data_dir, output, ...)` | Write a self-contained Route D job directory (config, generated runner, requirements) | writes the job directory; never starts training |
+| `run_training(job_dir, ...)` | Start a scaffolded Route D job as a detached subprocess | starts `train.py`; writes `job.json` and `train.log` |
+| `job_status(job_dir, ...)` | Report job state, process liveness and a log tail | finalizes a stale job |
+| `import_fit_result(job_dir, output, ...)` | Package a finished checkpoint as a `neural_operator` package | writes the package directory; runs the importer in a subprocess |
 | `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E and export a portable package | writes the fit and package directories; ephemeral when `output=""` |
 | `export_surrogate(result, output, ...)` | Package an existing fit-result pair; optional ONNX/PyTorch graphs | writes the requested package directory |
 
@@ -20,8 +24,10 @@ exported), `not_deployable` (the fit completed but validation failed;
 not produce a usable result). Check `status`, not just the presence of a
 result directory, before consuming a fit.
 
-The MCP server never starts training, GPU jobs or commercial solvers. Its scope
-ends at a trained surrogate model package.
+The MCP server never starts training implicitly: a Route D job begins only
+when the caller explicitly invokes `run_training`; planning and scaffolding
+write files only. It never launches commercial solvers, and its scope ends at
+a trained surrogate model package.
 It supports both MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
 Invalid input uses the MCP `ToolError` channel, while an analysis subprocess
 that completed nonzero returns structured evidence with `returncode` and an
@@ -64,6 +70,13 @@ those files and does not scrape verdict text or parse JSON from stdout.
   runs itself (`cleanup: "server"` on failure). Route C Dynamic/LTI/LPV go
   through `run_rom_case.py`;
   `compute_ansys_rom` was the former alias and has been removed.
+- `cae_surrogate_advisor/cae_route_d.py` exposes the Route D lifecycle:
+  `scaffold_training` writes `config.json`, a generated `train.py`,
+  `requirements.txt` and `job.json`; `run_training` starts the detached
+  training subprocess; `job_status` reports liveness plus a log tail;
+  `import_fit_result` runs `scripts/import_neural_operator.py` to package
+  `checkpoint.pt` + `architecture.json` into a `neural_operator` package with
+  a torch-only inference runtime. The MCP process never imports torch.
 - `cae_surrogate_advisor/scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
   Dynamic splits from official `learnCases`, performs training-only Dynamic
   model-zoo selection, fits a compact open-source model, writes `.run.json` +
@@ -167,11 +180,12 @@ OpenCode:
    A/B/C/E return `commands.mcp`, a ready `fit_surrogate` call, with
    `executable: true` and `reference_tutorials`. Without `task_intent` the
    plan assumes `scalar` and flags `intent_assumed: true`; a route that
-   cannot serve the intent is reported in `gaps`. Route D keeps
-   `commands.docker_argv` and `commands.native_argv` (argument lists, never
-   shell strings) only when a real `training_entrypoint` is supplied and
-   exists; without one, `commands` is `{}` and the missing prerequisite is
-   reported in `gaps`. Route F is plan-only with `executable: false`.
+   cannot serve the intent is reported in `gaps`. Route D returns
+   `commands.mcp` for `scaffold_training` and keeps `commands.docker_argv` /
+   `commands.native_argv` (argument lists, never shell strings) only when a
+   real `training_entrypoint` is supplied and exists; without one the job can
+   be scaffolded but `run_training` refuses it and `gaps` reports the missing
+   prerequisite. Route F is plan-only with `executable: false`.
 
 If MCP is not connected, the skill falls back to the same scripts and keeps
 working.

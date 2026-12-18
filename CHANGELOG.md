@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.19.0 - 2026-12-18（CRM field-data feedback + Route D execution layer）
+
+### Added
+
+- Route D execution layer as explicit asynchronous jobs:
+  `scaffold_training` (config.json + generated train.py + job.json),
+  `run_training` (detached subprocess, pid returned, optional wait),
+  `job_status` (state, liveness, log tail, stale-job finalization) and
+  `import_fit_result` (checkpoint -> portable `neural_operator` package).
+  `plan_training(route="D")` now returns a ready `scaffold_training` call;
+  `fit_surrogate(route="D")` defers to it instead of stopping at the plan.
+- `scripts/import_neural_operator.py` and
+  `scripts/neural_operator_inference/` (`load_model.py`, `predict.py`): a
+  torch+numpy runtime with `applicability` and `ood_policy`, plus a
+  `builder_file` path so a project-local model factory is copied into the
+  package as `builder.py`.
+- `scripts/build_field_dataset.py`: VTP series + per-sample parameters ->
+  snapshot dataset with `ports.json`, using the same normalization and
+  reference-set resampling as the geometry-varying G1 (bit for bit).
+- The MCP server now registers eleven tools. The MCP process still never
+  imports torch; training and import always run in subprocesses.
+
+### Fixed (CRM field-data feedback)
+
+- `loads_json` accepts both `key` (dotted path) and `keys` (list of dotted
+  paths); the module docstring example matches the implementation.
+- Route B field layout is documented, and a mismatch between
+  `outputs.json` names and the matrix width now falls back to the
+  `ports.json` field declaration with a printed note instead of failing.
+- JSON config reads use `utf-8-sig`, so PowerShell-written BOM configs load.
+- A missing VTP array name reports the available names and a `difflib`
+  "did you mean" suggestion.
+- Route B validation adds a `per_field` block (relative_l2 / max_abs / RMSE per
+  declared field); pointwise `rel_l2` is labelled sensitive to near-zero
+  field values.
+- The geometry G1 verdict adds `spectrum_rank_limited: true` when fewer than
+  30 snapshots are available, and prints a rank-limitation warning.
+- The geometry G1 verdict and basis store `match_distance_per_case` and
+  `match_distance_exceeding` so contaminated cases can be located.
+- S9 (SHIFT-Wing CRM surface fields) is recorded in
+  `references/CASE_STUDIES_EXTENDED.md`, including the 8 -> 80 sample
+  comparison (4.8% -> 2.98% global relL2) and the Route B -> D handoff.
+
+### Verified
+
+- Full synthetic regression: **134/134 PASS**, including the Route D chain
+  (scaffold -> async run -> status -> import -> torch inference -> OOD
+  rejection) and the missing-torch error path.
+- `ruff`, `mypy` (50 source files) and `pyflakes` pass.
+- A wheel built from a clean `git archive` contains the Route D importer and
+  `neural_operator_inference/` runtime.
+
 ## v0.18.0 - 2026-12-18（task-intent gate, CRM schema fixes）
 
 ### Added

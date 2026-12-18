@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.18.0
+  version: 0.19.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -37,6 +37,10 @@ tools instead of recreating commands:
 | `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
 | `plan_training` | route-specific open-source implementation plan |
+| `scaffold_training` | write a Route D job directory; never start training |
+| `run_training` | explicitly start a scaffolded Route D job (asynchronous) |
+| `job_status` | poll a Route D job and read its log tail |
+| `import_fit_result` | package a finished Route D checkpoint as `neural_operator` |
 | `fit_surrogate` | fit routes A/B/C/E from a dataset directory and export |
 | `export_surrogate` | package an existing fit result; optional ONNX/PyTorch graphs |
 
@@ -45,11 +49,13 @@ All MCP tools default to **compact output** for token efficiency. Pass
 asks for raw evidence.
 
 For routes A/B/C/E, `plan_training` returns `commands.mcp`, a ready
-`fit_surrogate` call, plus `executable: true` and `reference_tutorials`. Route
-D keeps `commands.docker_argv` / `commands.native_argv` (argument lists, never
-shell strings) only when `training_entrypoint` resolves to an existing file;
-without one, `commands` is `{}`. Route F is plan-only with
-`executable: false`. `env_probe` performs network access only when
+`fit_surrogate` call, plus `executable: true` and `reference_tutorials`.
+Route D returns `commands.mcp`, a ready `scaffold_training` call, and keeps
+`commands.docker_argv` / `commands.native_argv` (argument lists, never shell
+strings) only when `training_entrypoint` resolves to an existing file;
+without one the job can be scaffolded but `run_training` refuses it and
+`gaps` says so. Route F is plan-only with `executable: false`.
+`env_probe` performs network access only when
 `check_discover=True`.
 
 ## Gate order
@@ -94,10 +100,11 @@ without one, `commands` is `{}`. Route F is plan-only with
 - Vendor headers: `loaders/official_rom_header.py`.
 - Embedded AEDT datasets: `loaders/twin_builder_exports.py`.
 - Unified MCP dispatch: `fit_surrogate`. Routes A/B/C/E run a per-route
-  subprocess fitter and export immediately; Route D training is deferred and
-  Route F has no fitter. Without `output`, a successful fit is kept in a
-  temp directory and flagged `cleanup: "caller"`; the caller decides whether
-  to keep or remove it.
+  subprocess fitter and export immediately. Route D is an explicit
+  asynchronous job: `scaffold_training` -> `run_training` -> `job_status` ->
+  `import_fit_result`; Route F has no fitter. Without `output`, a successful
+  fit is kept in a temp directory and flagged `cleanup: "caller"`; the caller
+  decides whether to keep or remove it.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).
 - Portable deliverable: `export_surrogate_package.py` (model, inference,
   metadata, validation and reports). LTI additionally retains a Modelica block.
@@ -136,8 +143,9 @@ vendor metric names (`relErr`, `maxAbs`) separately from open-source metrics
   both); when ambiguous, ask the user. `recommended_route` from `g0_audit` is
   a data-shape hint, not a task decision.
 - Never re-split producer data randomly.
-- Never launch production training, GPU jobs, or commercial solvers unless the
-  user explicitly requests a local lightweight fit.
+- Never call `run_training` unless the user explicitly asked to train;
+  planning and scaffolding never start a process. Never launch commercial
+  solvers.
 - Model selection must not tune on the final validation split.
 - Do not report rank-deficient or diverged fits as measurements.
 - For Dynamic model selection, use learning scenarios only; if the final

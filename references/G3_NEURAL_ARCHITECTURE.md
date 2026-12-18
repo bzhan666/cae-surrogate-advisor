@@ -80,3 +80,37 @@ Required checklist before endorsing or debugging such runs:
    burning GPU-days.
 6. Track per-field-group metrics separately (see G4); a single combined
    score hides a collapsed head.
+
+## 6. Route D delivery contract
+
+Route D is executed as an explicit asynchronous job, never started by the
+advisor on its own. Model and example discovery still prefers the
+`physicsnemo-discover` skill; this section only fixes what a finished job
+must deliver.
+
+1. `scaffold_training(data_dir, output, architecture=...)` writes
+   `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
+   `architecture` selects guidance text only; `custom` requires a
+   `training_entrypoint`.
+2. The entrypoint implements `run(config)` or `main(config)` and writes into
+   the job directory:
+   - `checkpoint.pt`: torch `state_dict`
+   - `architecture.json`: `architecture`, `builder: "module:factory"` (or a
+     `builder_file` copied into the package as `builder.py`), `input_schema`,
+     `output_schema`, optional `input_ranges`, `example_input` and
+     `builder_kwargs`
+   - `metrics.json`: an object; `"deployable": false` marks the model
+     non-deployable
+3. `run_training(job_dir)` starts `train.py` as a detached subprocess;
+   `job_status(job_dir)` polls liveness and a log tail; the generated runner
+   writes `result.json` with `completed`, `not_deployable` or `error`.
+4. `import_fit_result(job_dir, output)` packages the checkpoint as a
+   `neural_operator` package: `model/checkpoint.pt`,
+   `model/architecture.json`, `model/selected_model.json`, and
+   `inference/load_model.py` + `inference/predict.py`, which depend only on
+   torch and numpy and carry the same `applicability` / `ood_policy` guard
+   as every other package.
+
+The MCP process never imports torch; training and import run in subprocesses.
+Real MGN/DoMINO training needs the PhysicsNeMo environment and its official
+examples; a torch stub only verifies the execution chain, not model accuracy.

@@ -21,7 +21,8 @@ subprocesses and checks the current end-to-end contract:
   compare     Dynamic vendor/open-source missing-metric status
   geometry    NOT linear + match-distance gate (SKIPPED without scipy)
   mcp         RouteSpec, diagnostics, compact/export guards, format dispatch,
-              planning argv arrays and six-tool registration
+              planning argv arrays and eleven-tool registration
+  route d     scaffold -> async run -> status -> import (torch subprocess)
 
 Exits 0 when every check passes, 1 otherwise. Needs numpy + pyvista; scipy
 for the geometry, LTI ZOH and LPV inference cases.
@@ -35,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1319,7 +1321,10 @@ def main():
     script_module_names = sorted(
         ".".join(path.relative_to(SCRIPTS).with_suffix("").parts)
         for path in SCRIPTS.rglob("*.py")
-        if path.stem != "__init__" and "tests" not in path.parts
+        if path.stem != "__init__"
+        and "tests" not in path.parts
+        # standalone torch runtime copied into delivered packages
+        and "neural_operator_inference" not in path.parts
     )
     script_modules = [
         importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
@@ -1363,7 +1368,9 @@ def main():
           and plan["data"]["n_test"] == 5
           and plan["data"]["n_params"] == 3
           and plan["data"]["samples_per_parameter"] == 4.0
-          and plan["commands"] == {}
+          and plan["executable"] is True
+          and plan["commands"].get("mcp", {}).get("tool") == "scaffold_training"
+          and plan["commands"]["mcp"]["arguments"].get("data_dir")
           and plan["primary_library"]
           and plan["normalization"]
           and plan["gaps"])
@@ -1433,10 +1440,199 @@ def main():
     )
     guarded_commands = plan_with_entry["commands"]
     check("mcp training command guard",
-          {"docker_argv", "native_argv"} <= set(guarded_commands)
+          {"docker_argv", "native_argv", "mcp"} <= set(guarded_commands)
+          and guarded_commands["mcp"].get("tool") == "scaffold_training"
+          and guarded_commands["mcp"]["arguments"].get("training_entrypoint")
+              == str(entrypoint)
           and isinstance(guarded_commands["docker_argv"], list)
           and isinstance(guarded_commands["native_argv"], list)
           and str(entrypoint) in guarded_commands["native_argv"])
+
+    route_d_entry_text = '''import json
+from pathlib import Path
+
+
+def build_model():
+    import torch
+    return torch.nn.Linear(2, 1)
+
+
+def run(config):
+    import torch
+    job = Path(config["job_dir"])
+    model = build_model()
+    with torch.no_grad():
+        model.weight.copy_(torch.tensor([[1.0, -2.0]]))
+        model.bias.copy_(torch.tensor([0.5]))
+    torch.save(model.state_dict(), job / "checkpoint.pt")
+    architecture = {
+        "schema_version": "1.0",
+        "architecture": "custom",
+        "builder": "train_entry:build_model",
+        "builder_file": str(Path(__file__).resolve()),
+        "input_schema": {"x": {"shape": [1, 2], "dtype": "float32"}},
+        "output_schema": {"y": {"shape": [1, 1], "dtype": "float32"}},
+        "input_ranges": {"x": [-10.0, 10.0]},
+        "example_input": {"x": [[0.0, 0.0]]},
+    }
+    (job / "architecture.json").write_text(
+        json.dumps(architecture), encoding="utf8"
+    )
+    (job / "metrics.json").write_text(
+        json.dumps({"deployable": True, "max_rel_l2": 0.01}), encoding="utf8"
+    )
+'''
+    route_d_placeholder = '''import json
+from pathlib import Path
+
+
+def run(config):
+    job = Path(config["job_dir"])
+    (job / "checkpoint.pt").write_bytes(b"stub")
+    architecture = {
+        "schema_version": "1.0",
+        "architecture": "custom",
+        "builder": "placeholder:build_model",
+        "builder_file": str(Path(__file__).resolve()),
+        "input_schema": {"x": {"shape": [1, 2], "dtype": "float32"}},
+        "output_schema": {"y": {"shape": [1, 1], "dtype": "float32"}},
+        "input_ranges": {"x": [-10.0, 10.0]},
+        "example_input": {"x": [[0.0, 0.0]]},
+    }
+    (job / "architecture.json").write_text(
+        json.dumps(architecture), encoding="utf8"
+    )
+    (job / "metrics.json").write_text(
+        json.dumps({"deployable": True, "max_rel_l2": 0.01}), encoding="utf8"
+    )
+'''
+    route_d_entry = work / "train_entry.py"
+    route_d_entry.write_text(
+        route_d_entry_text if cae_runtime.installed("torch")
+        else route_d_placeholder,
+        encoding="utf8",
+    )
+    torch_before_route_d = "torch" in sys.modules
+    route_d_dir = work / "route_d_job"
+    scaffold = mcp_mod.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(route_d_dir),
+        architecture="custom", training_entrypoint=str(route_d_entry),
+    )
+    scaffold_job = (
+        json.loads((route_d_dir / "job.json").read_text(encoding="utf-8-sig"))
+        if (route_d_dir / "job.json").is_file() else {}
+    )
+    check("route d scaffold writes a runnable job",
+          scaffold.get("status") == "scaffolded"
+          and scaffold.get("executable") is True
+          and scaffold_job.get("status") == "scaffolded"
+          and (route_d_dir / "config.json").is_file()
+          and (route_d_dir / "train.py").is_file())
+    launched = mcp_mod.run_training(str(route_d_dir))
+    check("route d run_training starts asynchronously",
+          launched.get("status") == "running"
+          and isinstance(launched.get("pid"), int)
+          and ("torch" in sys.modules) == torch_before_route_d)
+    deadline = time.time() + 30
+    state = mcp_mod.job_status(str(route_d_dir))
+    while state.get("status") == "running" and time.time() < deadline:
+        time.sleep(0.2)
+        state = mcp_mod.job_status(str(route_d_dir))
+    check("route d job completes and reports a result",
+          state.get("status") in ("completed", "not_deployable")
+          and state.get("returncode") == 0
+          and state.get("result", {}).get("deployable") is True,
+          json.dumps(state.get("result", {}))[:200])
+    route_d_package = work / "surrogate_package_route_d"
+    imported = mcp_mod.import_fit_result(
+        str(route_d_dir), output=str(route_d_package)
+    )
+    if cae_runtime.installed("torch"):
+        request = work / "route_d_request.json"
+        response = work / "route_d_response.json"
+        request.write_text(json.dumps({
+            "inputs": {"x": [[1.0, 2.0]]}, "ood_policy": "error",
+        }), encoding="utf8")
+        predict_rc, predict_out = run([
+            str(route_d_package / "inference" / "predict.py"),
+            "--package", str(route_d_package),
+            "--request", str(request),
+            "--out", str(response),
+        ])
+        prediction = (
+            json.loads(response.read_text(encoding="utf-8-sig"))
+            if response.exists() else {}
+        )
+        predicted = prediction.get("outputs", {}).get("y", [[0.0]])[0][0]
+        check("route d import + torch inference end to end",
+              imported.get("status") == "ok"
+              and imported.get("model_type") == "neural_operator"
+              and imported.get("load_verified") is True
+              and imported.get("parameter_count") == 3
+              and (route_d_package / "model" / "checkpoint.pt").is_file()
+              and (route_d_package / "inference" / "predict.py").is_file()
+              and predict_rc == 0
+              and abs(predicted + 2.5) < 1e-5
+              and prediction.get("applicability", {}).get("status")
+                  == "in_domain",
+              json.dumps(prediction)[:300])
+        route_d_ood_request = work / "route_d_ood.json"
+        route_d_ood_request.write_text(json.dumps({
+            "inputs": {"x": [[20.0, 0.0]]}, "ood_policy": "error",
+        }), encoding="utf8")
+        ood_rc, ood_out = run([
+            str(route_d_package / "inference" / "predict.py"),
+            "--package", str(route_d_package),
+            "--request", str(route_d_ood_request),
+            "--out", str(work / "route_d_ood_response.json"),
+        ])
+        check("route d inference rejects out-of-domain inputs",
+              ood_rc != 0 and "outside" in ood_out)
+    else:
+        check("route d import reports the missing torch runtime",
+              imported.get("status") == "error"
+              and "torch" in imported.get("missing_libraries", []))
+    check("route d keeps torch out of the MCP process",
+          ("torch" in sys.modules) == torch_before_route_d)
+    try:
+        mcp_mod.import_fit_result(
+            str(work / "not_a_job"), output=str(work / "unused_package")
+        )
+        import_error = ""
+    except Exception as exc:
+        import_error = str(exc)
+    check("route d import rejects a missing job",
+          "job not found" in import_error and "returncode" not in import_error)
+    no_entry_job = work / "route_d_no_entry"
+    scaffold_none = mcp_mod.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(no_entry_job)
+    )
+    try:
+        mcp_mod.run_training(str(no_entry_job))
+        run_error = ""
+    except Exception as exc:
+        run_error = str(exc)
+    check("route d run_training refuses a job without entrypoint",
+          scaffold_none.get("executable") is False
+          and "no training entrypoint" in run_error)
+    try:
+        mcp_mod.scaffold_training(
+            data_dir=str(fx["route_b_lowrank"]),
+            output=str(work / "route_d_bad_entry"),
+            training_entrypoint=str(work / "missing_entry.py"),
+        )
+        entry_error = ""
+    except Exception as exc:
+        entry_error = str(exc)
+    check("route d scaffold rejects a missing entrypoint file",
+          "entrypoint not found" in entry_error)
+    try:
+        mcp_mod.job_status(str(work / "not_a_job"))
+        status_error = ""
+    except Exception as exc:
+        status_error = str(exc)
+    check("route d job_status rejects a missing job",
+          "job not found" in status_error)
     routes = mcp_mod.route_feasibility()
     check("mcp route install guidance",
           all("install_commands" in route for route in routes.values())
@@ -1572,11 +1768,12 @@ def main():
         registered = [
             tool.name for tool in asyncio.run(mcp_mod.mcp.list_tools())
         ]
-        check("mcp server registers seven tools",
+        check("mcp server registers eleven tools",
               registered == [
                   "env_probe", "g0_audit", "g1_linearity",
-                  "convert_format", "plan_training", "fit_surrogate",
-                 "export_surrogate",
+                  "convert_format", "plan_training", "scaffold_training",
+                  "run_training", "job_status", "import_fit_result",
+                  "fit_surrogate", "export_surrogate",
               ])
 
     if not have_scipy:
