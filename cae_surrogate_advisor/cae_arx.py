@@ -367,6 +367,7 @@ def fit_arx(
         "report_tail": diagnostic[-4000:],
     }
     if not scenario["deployable"]:
+        result["status"] = "not_deployable"
         result["export_skipped_reason"] = (
             "ARX rollout is unstable, non-finite, or above deployable_rel_l2"
         )

@@ -272,6 +272,7 @@ def run_fitter(
         "report_tail": diagnostic[-4000:],
     }
     if deployable is False:
+        result["status"] = "not_deployable"
         result["export_skipped_reason"] = (
             "selected model is not deployable (unstable rollout or validation "
             "error above the route threshold)"

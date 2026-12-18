@@ -22,7 +22,7 @@ from .cae_fit_common import (
     resolve_method,
     run_fitter,
 )
-from .cae_legacy import legacy_args, run_legacy
+from .cae_route_c import route_c_args, run_route_c
 from .cae_runtime import (
     LIBRARY_SPECS,
     compact,
@@ -90,7 +90,7 @@ def fit_surrogate(
         method = resolve_method(source, parsed) if route == "C" else ""
         check_params(route, method, parsed)
         if route == "C" and method in ("auto", "dynamic", "lti", "lpv"):
-            legacy_args(parsed)
+            route_c_args(parsed)
     except ValueError as exc:
         return cae_runtime.cae_runtime_validation_error(str(exc))
     missing = missing_libraries(route, method)
@@ -116,7 +116,7 @@ def fit_surrogate(
                 source, parsed, fit_dir, package_dir, normalized_formats, timeout,
             )
         elif route == "C" and method in ("auto", "dynamic", "lti", "lpv"):
-            result = run_legacy(
+            result = run_route_c(
                 source, method, parsed, fit_dir, package_dir,
                 normalized_formats, timeout,
             )
@@ -152,7 +152,14 @@ def fit_surrogate(
         result["fit_dir"] = None
         result["package_dir"] = None
         result["cleanup"] = "server"
-    if result.get("status") != "ok":
+    status = str(result.get("status"))
+    if status == "not_deployable":
+        if response_format == "compact":
+            result.pop("report_tail", None)
+        result["warning"] = result.get("export_skipped_reason") or (
+            "fit completed but the selected model is not deployable"
+        )
+    elif status != "ok":
         tail = str(result.pop("report_tail", "") or "")
         if tail:
             if response_format == "compact":

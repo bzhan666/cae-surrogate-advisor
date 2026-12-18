@@ -82,7 +82,7 @@ The server layer is intentionally small and layered:
 | `cae_surrogate_advisor/cae_fitting.py` | `fit_surrogate` entry: validation, library probe, output ownership |
 | `cae_surrogate_advisor/cae_fit_common.py` | shared fitter parameters, subprocess runner, export and metrics contract |
 | `cae_surrogate_advisor/cae_arx.py` | Route C ARX in-process fit and rollout validation |
-| `cae_surrogate_advisor/cae_legacy.py` | Dynamic/LTI/LPV dispatch through `run_rom_case.py` |
+| `cae_surrogate_advisor/cae_route_c.py` | Dynamic/LTI/LPV dispatch through `run_rom_case.py` |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 | `scripts/route_fits/` | per-route subprocess fitters (numpy/EZyRB/PyDMD/SMT) |
@@ -111,9 +111,10 @@ cae-advisor-mcp
 ```
 
 The package install includes the executable scripts used by the MCP server.
-Setuptools never prunes `build/`: after a release that renamed or removed
-modules, delete a stale `build/` directory before building a wheel from the
-same checkout, or the old modules are packaged next to the new ones.
+Setuptools never prunes `build/`: before cutting a release, delete stale
+`build/`, `dist/` and `*.egg-info/` directories (or build from a clean
+checkout). Otherwise modules removed or renamed in an earlier build are
+packaged next to the current ones.
 
 ## Test
 

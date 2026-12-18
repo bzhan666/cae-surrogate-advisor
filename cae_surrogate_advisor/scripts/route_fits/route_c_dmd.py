@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -134,14 +135,20 @@ def fit(dataset: Dataset, params: dict) -> dict:
         and validation["max_rel_l2"] <= threshold
     )
 
-    model = {
+    model: dict[str, Any] = {
         "model_type": "dmd_operator",
         "input_names": dataset.input_names,
         "output_names": dataset.output_names,
         "sample_period": dataset.sample_period,
         "order": int(a_tilde.shape[0]),
-        "rank": rank,
+        # ``rank`` is the integer number of retained modes so downstream
+        # consumers can safely do ``int(model["rank"])``. The energy
+        # threshold that produced it lives in its own key.
+        "rank": int(a_tilde.shape[0]),
         "rank_selection": rank_selection,
+        "energy_threshold": (
+            float(rank) if rank_selection == "energy" else None
+        ),
         "spectral_radius": spectral_radius,
         "stable": stable,
         "eigenvalues": [

@@ -1,7 +1,8 @@
-"""Dynamic/LTI/LPV baseline dispatch through ``run_rom_case.py``.
+"""Route C Dynamic/LTI/LPV baseline dispatch through ``run_rom_case.py``.
 
-This is the Ansys-export pipeline kept for the G-series Twin Builder
-packages.  It is reached only through ``fit_surrogate(route="C")``.
+This is the long-standing Dynamic/LTI/LPV path for Twin Builder packages,
+reached only through ``fit_surrogate(route="C")``. It is a regular route
+dispatcher, not a compatibility alias.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ def validate_amplitudes(value: str) -> str:
     return ",".join(format(item, ".17g") for item in parsed)
 
 
-def legacy_args(params: dict) -> list[str]:
+def route_c_args(params: dict) -> list[str]:
     args: list[str] = []
     for key, flag in LEGACY_FLAGS.items():
         if key not in params:
@@ -69,7 +70,7 @@ def legacy_args(params: dict) -> list[str]:
     return args
 
 
-def run_legacy(
+def run_route_c(
     source: Path,
     method: str,
     params: dict,
@@ -78,8 +79,8 @@ def run_legacy(
     normalized_formats: str,
     timeout: int,
 ) -> dict:
-    """Run the legacy Dynamic/LTI/LPV baseline through run_rom_case.py."""
-    out_path = fit_dir / "legacy_result.json"
+    """Run the Dynamic/LTI/LPV baseline through run_rom_case.py."""
+    out_path = fit_dir / "route_c_result.json"
     args = [
         sys.executable, str(scripts_dir() / "run_rom_case.py"),
         "--root", str(source),
@@ -88,7 +89,7 @@ def run_legacy(
         "--timeout", str(timeout),
         "--export-dir", str(package_dir),
         "--export-formats", normalized_formats,
-        *legacy_args(params),
+        *route_c_args(params),
     ]
     returncode, stdout, stderr = cae_runtime.cae_runtime_run(
         args, timeout=2 * timeout + 60,
@@ -105,10 +106,13 @@ def run_legacy(
     missing = [row for row in comparison if row.get("status") != "compared"]
     metrics_payload = read_json_if_exists(package_dir / "validation" / "metrics.json")
     detail = manifest_payload.get("model_detail") or {}
+    status = "ok" if returncode == 0 else "error"
+    if returncode == 0 and metrics_payload.get("selected_deployable") is False:
+        status = "not_deployable"
     return {
         "route": "C",
         "method": method,
-        "status": "ok" if returncode == 0 else "error",
+        "status": status,
         "model_type": detail.get("model_type") or manifest_payload.get("model_kind"),
         "fit_dir": str(fit_dir),
         "package_dir": str(package_dir) if package_dir.is_dir() else None,

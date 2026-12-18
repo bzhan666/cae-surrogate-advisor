@@ -585,6 +585,20 @@ def main():
           and fit_arx.get("metrics", {}).get("arx_test_relL2_mean", 1.0) < 1e-9
           and fit_onnx_ok(fit_arx),
           json.dumps(fit_arx.get("exports") or {})[:180])
+    fit_arx_nd = mcp_mod.fit_surrogate(
+        route="C", data_dir=str(fx["route_c_arx"]),
+        params=(
+            "method=arx;input_cols=1,2;output_cols=3;"
+            "deployable_rel_l2=1e-12"
+        ),
+        output=str(work / "fit_arx_not_deployable"),
+    )
+    check("mcp non-deployable fit reports not_deployable",
+          fit_arx_nd.get("status") == "not_deployable"
+          and fit_arx_nd.get("deployable") is False
+          and bool(fit_arx_nd.get("export_skipped_reason"))
+          and bool(fit_arx_nd.get("warning"))
+          and (Path(str(fit_arx_nd.get("fit_dir"))) / "fit_model.json").is_file())
 
     if have_pydmd:
         fit_dmd = mcp_mod.fit_surrogate(
@@ -630,9 +644,13 @@ def main():
             )
         check("fit_surrogate route C DMD rank default is energy, explicit rank honoured",
               eig_model.get("rank_selection") == "energy"
+              and isinstance(eig_model.get("rank"), int)
+              and eig_model.get("rank") == eig_model.get("order")
+              and eig_model.get("energy_threshold") == 0.999
               and explicit_model.get("rank_selection") == "explicit"
               and explicit_model.get("order") == 2
-              and explicit_model.get("rank") == 2,
+              and explicit_model.get("rank") == 2
+              and explicit_model.get("energy_threshold") is None,
               f"default={eig_model.get('rank_selection')} "
               f"explicit={explicit_model.get('rank_selection')}/"
               f"{explicit_model.get('order')}")
@@ -1400,6 +1418,11 @@ def main():
     check("mcp export_surrogate format guard",
           "unsupported export format" in bad_format_error
           and "returncode" not in bad_format_error)
+    import cae_surrogate_advisor.cae_route_c as route_c_module
+    check("route C dispatcher module is named cae_route_c",
+          route_c_module.__name__.endswith("cae_route_c")
+          and not (REPOSITORY_ROOT / "cae_surrogate_advisor"
+                   / "cae_legacy.py").exists())
     if mcp_mod.mcp is None:
         print("SKIP  mcp server registration (mcp SDK not installed)", flush=True)
     else:
