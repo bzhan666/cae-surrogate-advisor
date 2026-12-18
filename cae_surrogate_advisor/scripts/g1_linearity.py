@@ -443,7 +443,11 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
     fi = root / cfg.get("inputs_file", "inputs.dat")
     fo = root / cfg.get("outputs_file", "outputs.dat")
     if not (fi.is_file() and fo.is_file()):
-        raise SystemExit(f"Response Surface files not found under {root}")
+        raise SystemExit(
+            f"Response Surface files not found under {root} "
+            f"(expected {fi.name} and {fo.name}); for CSV/TSV scalar tables "
+            "omit package_type so the scalar G1 branch is used"
+        )
 
     in_names, X = read_table(fi)
     out_names, Y = read_table(fo)

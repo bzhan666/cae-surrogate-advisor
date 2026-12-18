@@ -24,6 +24,36 @@ from .cae_runtime import LIBRARY_SPECS, installed, route_feasibility, scripts_di
 SCRIPTS = scripts_dir()
 PROJECT_ROOT = SCRIPTS.parent
 
+TASK_INTENTS = ("scalar", "field", "both")
+# A route serves an intent when its output can be that deliverable. The
+# per-kind ``scalar_routes`` override handles datasets whose default route
+# is field-only but which also carry scalar QOI (CRM-style sample folders).
+SCALAR_ROUTES = frozenset({"A", "B", "C", "E"})
+FIELD_ROUTES = frozenset({"A", "B", "C", "D", "F"})
+INTENT_GATES = {
+    "scalar": (
+        "scalar G1 (scalar_linearity_check) -> Route E/B; A when the map "
+        "is affine"
+    ),
+    "field": (
+        "geometry-varying G1 (VTP resample + affine + POD spectrum) -> "
+        "Route B when the spectrum decays fast, else G3 (physicsnemo-discover, "
+        "unverified fallback) -> Route D"
+    ),
+    "both": (
+        "run both chains; scalar first (cheap, and its nonlinearity verdict "
+        "is a prior for the field chain)"
+    ),
+}
+
+
+def routes_for_intent(task_intent: str) -> frozenset[str] | None:
+    if task_intent == "scalar":
+        return SCALAR_ROUTES
+    if task_intent == "field":
+        return FIELD_ROUTES
+    return None
+
 
 def resolve_config(config: str) -> Path:
     cfg_path = Path(config).expanduser()
@@ -63,7 +93,11 @@ def count_numeric_rows(path: Path) -> int | None:
             if not header_seen:
                 header_seen = True
                 continue
-            return None
+            # Tolerate a leading identifier column such as sample_id.
+            try:
+                [float(value) for value in tokens[1:] if value]
+            except ValueError:
+                return None
         header_seen = True
         count += 1
     return count
@@ -96,6 +130,21 @@ def manifest_rows(cfg_path: Path, cfg: dict) -> tuple[Path, list[dict]] | None:
 
 def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
     pkg = str(cfg.get("package_type", "")).strip().lower()
+    if cfg_path.is_dir():
+        kind, ev = detect(cfg_path)
+        if kind == "parametric_mesh_series":
+            return {
+                "n_train": ev.get("n_cases"),
+                "n_test": None,
+                "source": "parametric sample folders (no producer split)",
+            }
+        if kind == "parametric_vtk_series":
+            return {
+                "n_train": ev.get("n_files"),
+                "n_test": None,
+                "source": "VTK series (no producer split)",
+            }
+        return {"n_train": None, "n_test": None, "source": "unknown directory layout"}
     if pkg == "response_surface":
         root = resolve_data_root(cfg_path, cfg)
         total = count_numeric_rows(root / cfg.get("inputs_file", "inputs.dat"))
@@ -279,6 +328,8 @@ def first_training_case(cfg_path: Path, cfg: dict) -> Path | None:
 
 def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
     pkg = str(cfg.get("package_type", "")).strip().lower()
+    if cfg_path.is_dir():
+        return _directory_parameter_count(cfg_path)
     if pkg == "response_surface":
         root = resolve_data_root(cfg_path, cfg)
         inputs_file = root / cfg.get("inputs_file", "inputs.dat")
@@ -335,6 +386,30 @@ def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
                 value = data.get(inputs["key"])
                 if value is not None:
                     return len(value) if hasattr(value, "__len__") else 1
+    return None
+
+
+def _directory_parameter_count(root: Path) -> int | None:
+    """Count scalar parameters in the first per-sample params JSON."""
+    for sample_dir in sorted(root.iterdir()):
+        if not sample_dir.is_dir():
+            continue
+        for json_name in ("params.json", "parameters.json", "inputs.json"):
+            candidate = sample_dir / json_name
+            if not candidate.is_file():
+                continue
+            try:
+                data = json.loads(candidate.read_text(encoding="utf8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            count = sum(
+                len(value) if isinstance(value, list) else 1
+                for value in data.values()
+                if isinstance(value, (int, float, list))
+            )
+            return count or None
     return None
 
 
@@ -412,7 +487,21 @@ def acceptance_checklist(route: str) -> list[str]:
     ]
 
 
-def auto_route(g1_config: str) -> dict:
+def _kind_routes(kind: str, task_intent: str) -> list[str]:
+    """Routes a detected kind may use for the requested deliverable."""
+    entry = KIND_ROUTE_TABLE.get(kind)
+    if not entry:
+        return []
+    if task_intent == "scalar" and entry.get("scalar_routes"):
+        return list(entry["scalar_routes"])
+    routes = list(entry["routes"])
+    allowed = routes_for_intent(task_intent)
+    if allowed is not None:
+        routes = [route for route in routes if route in allowed]
+    return routes
+
+
+def auto_route(g1_config: str, task_intent: str = "") -> dict:
     feasibility = route_feasibility()
     raw_path = Path(g1_config).expanduser()
     discover_hint = (
@@ -424,10 +513,13 @@ def auto_route(g1_config: str) -> dict:
         entry: dict[str, Any] | None = KIND_ROUTE_TABLE.get(kind)
         if not entry:
             return None
-        routes_for_kind = list(entry["routes"])
+        routes_for_kind = _kind_routes(kind, task_intent)
         route_reason = str(entry["reason"])
         if not routes_for_kind:
-            return {"route": None, "reason": route_reason}
+            reason = route_reason
+            if task_intent:
+                reason = f"{route_reason}; no route serves task_intent={task_intent!r}"
+            return {"route": None, "kind": kind, "reason": reason}
         for route in routes_for_kind:
             if feasibility[route]["feasible"]:
                 reason = (
@@ -435,9 +527,16 @@ def auto_route(g1_config: str) -> dict:
                     if route == "D"
                     else route_reason
                 )
-                return {"route": route, "reason": reason}
+                return {
+                    "route": route,
+                    "kind": kind,
+                    "candidate_routes": routes_for_kind,
+                    "reason": reason,
+                }
         return {
             "route": None,
+            "kind": kind,
+            "candidate_routes": routes_for_kind,
             "reason": f"{kind} detected but no matching route is feasible",
         }
 
@@ -477,9 +576,21 @@ def plan_training_impl(
     gpu: str = "",
     max_epochs: int = 300,
     training_entrypoint: str = "",
+    task_intent: str = "",
 ) -> dict:
     """Generate the full open-source implementation plan."""
     route = route.upper()
+    task_intent = str(task_intent or "").strip().lower()
+    intent_assumed = not task_intent
+    if intent_assumed:
+        task_intent = "scalar"
+    if task_intent not in TASK_INTENTS:
+        return {
+            "error": (
+                f"unknown task_intent {task_intent!r}; "
+                "use scalar, field or both"
+            )
+        }
     auto_route_info = None
     if not route:
         return {
@@ -490,7 +601,7 @@ def plan_training_impl(
             )
         }
     if route == "AUTO":
-        auto_route_info = auto_route(g1_config)
+        auto_route_info = auto_route(g1_config, task_intent)
         if not auto_route_info.get("route"):
             return {"error": auto_route_info.get("reason", "cannot auto-route")}
         route = auto_route_info["route"]
@@ -500,10 +611,37 @@ def plan_training_impl(
     cfg_path = resolve_config(g1_config)
     if not cfg_path.exists():
         return {"error": f"config not found: {g1_config}"}
-    try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf8"))
-    except Exception as exc:
-        return {"error": f"config not valid JSON: {exc}"}
+    if cfg_path.is_dir():
+        cfg = {"data_root": str(cfg_path)}
+    else:
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+        except Exception as exc:
+            return {"error": f"config not valid JSON: {exc}"}
+
+    allowed_routes = routes_for_intent(task_intent)
+    detected_kind = (
+        detect(cfg_path)[0] if cfg_path.is_dir() else config_to_kind(cfg)
+    )
+    candidate_routes = (
+        list(auto_route_info.get("candidate_routes") or [])
+        if auto_route_info
+        else _kind_routes(detected_kind, task_intent)
+    )
+    serves_intent = (
+        route in candidate_routes
+        if candidate_routes
+        else (allowed_routes is None or route in allowed_routes)
+    )
+    intent_routing = {
+        "task_intent": task_intent,
+        "intent_assumed": intent_assumed,
+        "gate": INTENT_GATES[task_intent],
+        "candidate_routes": candidate_routes or (
+            sorted(allowed_routes) if allowed_routes else None
+        ),
+        "route_serves_intent": serves_intent,
+    }
 
     availability = route_feasibility()[route]
     open_source_toolchain = {
@@ -618,6 +756,12 @@ def plan_training_impl(
         gaps.append("training sample count could not be established")
     if n_params is None:
         gaps.append("input-parameter dimension could not be established")
+    if data_sufficient is False:
+        gaps.append(
+            f"thin data: {n_train} samples for {n_params} parameters "
+            f"({ratio} per parameter); the heuristic wants >= 10 - reduce "
+            "inputs, add cases or expect overfitting"
+        )
     if route == "D" and not commands:
         gaps.append(
             "training entrypoint was not provided or does not exist; "
@@ -628,9 +772,22 @@ def plan_training_impl(
             "route F is plan-only: projection ROM needs the pyMOR solver "
             "environment; no MCP fitter is provided"
         )
+    if intent_assumed:
+        gaps.append(
+            "task_intent was not provided; assumed 'scalar' - confirm the "
+            "deliverable (field/scalar/both) with the user before training"
+        )
+    if not serves_intent:
+        gaps.append(
+            f"route {route} does not serve task_intent {task_intent!r}; "
+            f"candidate routes: {intent_routing['candidate_routes']}"
+        )
     return {
         "route": route,
         "auto_route_info": auto_route_info,
+        "task_intent": task_intent,
+        "intent_assumed": intent_assumed,
+        "intent_routing": intent_routing,
         "goal": goal,
         "goal_guidance": goal_guidance,
         "architecture": ROUTE_ARCHITECTURE[route],

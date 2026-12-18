@@ -159,6 +159,28 @@ def build_scalar(root, nonlinear=False, constant=False, zero_row=False,
     return root
 
 
+def build_parametric_series(root, n_cases=3, seed=14):
+    """CRM-style layout: per-sample params/QOI JSON plus a surface VTP."""
+    root = Path(root)
+    rng = np.random.default_rng(seed)
+    for index in range(n_cases):
+        sample = root / f"sample_{index:06d}"
+        sample.mkdir(parents=True, exist_ok=True)
+        mu = rng.normal(size=2)
+        n = int(rng.integers(40, 80))
+        pts = rng.random((n, 3)) * np.array([1.0, 0.2, 0.1])
+        g = pv.PolyData(pts)
+        g.point_data["Cp"] = (mu[0] + 0.5 * mu[1]) * rng.normal(size=n)
+        g.save(str(sample / "merged_surfaces.vtp"))
+        (sample / "params.json").write_text(json.dumps(
+            {"alpha": float(mu[0]), "AR": float(mu[1])}), encoding="utf8")
+        (sample / "forces.json").write_text(json.dumps({
+            "Cd": float(0.01 + 0.002 * mu[0] ** 2),
+            "Cl": float(0.1 + 0.05 * mu[1]),
+        }), encoding="utf8")
+    return root
+
+
 def build_scalar_csv(root, n=60, seed=12):
     """UTF-8 BOM CSV with a config-relative path and fixed row split."""
     root = Path(root)
@@ -179,6 +201,31 @@ def build_scalar_csv(root, n=60, seed=12):
         "split": {"method": "fraction", "train_fraction": 0.75},
         "input_columns": ["x1", "x2", "x3"],
         "output_columns": ["y1", "y2"],
+        "affine": True,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
+    return root
+
+
+def build_scalar_csv_id(root, n=40, seed=13):
+    """CSV whose first column is a non-numeric sample identifier."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n, 2))
+    y = 0.7 + x @ np.array([1.3, -0.6])
+    lines = ["sample_id,x1,x2,y"]
+    for index, row in enumerate(np.column_stack([x, y])):
+        lines.append(
+            f"case_{index:03d}," + ",".join(f"{value:.12e}" for value in row)
+        )
+    (root / "scalar_id.csv").write_text(
+        "\n".join(lines) + "\n", encoding="utf8")
+    cfg = {
+        "file": "scalar_id.csv",
+        "split": {"method": "fraction", "train_fraction": 0.75},
+        "input_columns": ["x1", "x2"],
+        "output_columns": ["y"],
         "affine": True,
     }
     (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf8")
@@ -590,6 +637,10 @@ def build_all(workdir):
         "scalar_zero": build_scalar(workdir / "scalar_zero",
                                     zero_row=True, seed=10),
         "scalar_csv": build_scalar_csv(workdir / "scalar_csv"),
+        "scalar_csv_id": build_scalar_csv_id(workdir / "scalar_csv_id"),
+        "parametric_series": build_parametric_series(
+            workdir / "parametric_series"
+        ),
         "route_c_arx": build_route_c_arx(workdir / "route_c_arx"),
         "route_a_affine": build_route_a_affine(workdir / "route_a_affine"),
         "route_b_lowrank": build_route_b_lowrank(workdir / "route_b_lowrank"),

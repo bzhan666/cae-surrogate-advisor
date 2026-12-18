@@ -65,10 +65,22 @@ def _split_row(line, delim=","):
     return line.split()
 
 
+def _is_number(value):
+    try:
+        float(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def load_table(path):
-    """Return (names, data[n, cols], source note)."""
+    """Return (names, data[n, cols], source note).
+
+    A leading identifier column (for example ``sample_id``) is dropped
+    automatically; any other non-numeric column is a hard error naming it.
+    """
     text = Path(path).read_text(encoding="utf-8-sig")
-    comments, rows, header = [], [], None
+    comments, token_rows, header = [], [], None
     delim = ","
     for line in text.splitlines():
         s = line.strip()
@@ -93,15 +105,34 @@ def load_table(path):
             delim = ","
         elif "\t" in s and delim != ",":
             delim = "\t"
-        rows.append([float(v) for v in _split_row(s, delim)])
-    if not rows:
+        token_rows.append(_split_row(s, delim))
+    if not token_rows:
         raise SystemExit(f"{path}: no numeric rows found")
-    ncols = {len(r) for r in rows}
+    ncols = {len(r) for r in token_rows}
     if len(ncols) != 1:
         raise SystemExit(f"{path}: ragged rows {sorted(ncols)}")
     n = ncols.pop()
     if header is not None and len(header) != n:
         raise SystemExit(f"{path}: header has {len(header)} names, rows have {n}")
+    bad_cols = [
+        col for col in range(n)
+        if not all(_is_number(row[col]) for row in token_rows)
+    ]
+    if bad_cols:
+        labels = header if header is not None else [f"col{i}" for i in range(n)]
+        if bad_cols == [0]:
+            print(f"{path}: dropped non-numeric leading column {labels[0]!r}")
+            token_rows = [row[1:] for row in token_rows]
+            if header is not None:
+                header = header[1:]
+            n -= 1
+        else:
+            bad_names = ", ".join(repr(labels[col]) for col in bad_cols)
+            raise SystemExit(
+                f"{path}: non-numeric column(s) {bad_names}; drop them or "
+                "provide numeric data"
+            )
+    rows = [[float(v) for v in row] for row in token_rows]
     names = header
     if names is None:
         named = [c for c in comments

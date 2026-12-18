@@ -14,8 +14,12 @@ KIND_ROUTE_TABLE = {
         "reason": "geometry-varying parametric VTK series -> Route D",
     },
     "parametric_mesh_series": {
-        "routes": ["D"],
-        "reason": "geometry-varying parametric mesh series -> Route D",
+        "routes": ["D", "B"],
+        "scalar_routes": ["E", "B"],
+        "reason": (
+            "geometry-varying parametric mesh series; field -> Route D "
+            "(Route B after resampling), scalar QOI -> Route E/B"
+        ),
     },
     "training_package": {
         "routes": [],
@@ -189,14 +193,27 @@ def detect(path: Path) -> tuple[str, dict]:
                 "n_tfrecords": tf_count,
             }
     mesh_subdirs = []
+    mesh_formats: set[str] = set()
+    json_files = []
+    n_json_cases = 0
     for child in sorted(path.iterdir()):
-        if child.is_dir() and (list(child.glob("*.vtu")) or list(child.glob("*.vtp"))):
+        if not child.is_dir():
+            continue
+        meshes = list(child.glob("*.vtu")) + list(child.glob("*.vtp"))
+        if meshes:
             mesh_subdirs.append(child.name)
+            mesh_formats.update(item.suffix.lower().lstrip(".") for item in meshes)
+            sample_json = sorted(item.name for item in child.glob("*.json"))
+            if sample_json:
+                n_json_cases += 1
+                json_files.extend(sample_json)
     if len(mesh_subdirs) >= 2:
         return "parametric_mesh_series", {
             "n_cases": len(mesh_subdirs),
             "sample_dirs": sorted(mesh_subdirs)[:6],
-            "formats": ["vtu", "vtp"],
+            "formats": sorted(mesh_formats) or ["vtu", "vtp"],
+            "json_files": sorted(set(json_files))[:12],
+            "n_json_cases": n_json_cases,
         }
     vtk_files = sorted(path.glob("*.vtk"))
     if len(vtk_files) >= 2:

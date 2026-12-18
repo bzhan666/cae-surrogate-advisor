@@ -191,14 +191,46 @@ def _audit_mesh_dir(path: Path, kind: str) -> dict:
             info["n_cases"] = len(rows)
         except Exception as exc:
             info["manifest_error"] = str(exc)
+    split_files: dict[str, int] = {}
+    formats: set[str] = set()
     for split in ("train", "validation", "test"):
         d = path / split
         if d.is_dir():
             files = list(d.glob("*.vt*"))
-            info.setdefault("split_files", {})[split] = len(files)
+            split_files[split] = len(files)
+            formats.update(item.suffix.lower().lstrip(".") for item in files)
+    top_level = list(path.glob("*.vt*"))
+    formats.update(item.suffix.lower().lstrip(".") for item in top_level)
+    if split_files:
+        info["split_files"] = split_files
+    info["capabilities"] = {
+        "field_surfaces": {
+            "formats": sorted(formats),
+            "n_cases": (
+                info.get("n_cases")
+                if info.get("n_cases") is not None
+                else (sum(split_files.values()) or len(top_level) or None)
+            ),
+        },
+        "scalar_qoi": {"sources": [], "n_cases": 0},
+    }
     info["next_step"] = ("write a config for linearity_check.py or "
                          "geometry_varying_linearity_check.py and call g1_linearity")
     return info
+
+
+def _task_intent_hint(capabilities: dict) -> dict:
+    field = capabilities.get("field_surfaces", {})
+    scalar = capabilities.get("scalar_qoi", {})
+    hint: dict[str, Any] = {}
+    if field.get("n_cases") and scalar.get("n_cases"):
+        hint["task_intent_required"] = True
+        hint["task_intent_options"] = ["field", "scalar", "both"]
+        hint["task_intent_question"] = (
+            "this dataset supports both a field surrogate and a scalar-QOI "
+            "surrogate; which deliverable is required?"
+        )
+    return hint
 
 
 def _g0_audit_impl(path: str) -> dict:
@@ -218,6 +250,7 @@ def _g0_audit_impl(path: str) -> dict:
     if kind in ("mesh_dataset_manifest", "mesh_dataset_split_dirs", "mesh_files_dir"):
         out = _audit_mesh_dir(p, kind)
         out["evidence"] = ev
+        out.update(_task_intent_hint(out.get("capabilities", {})))
         return out
     if kind == "twin_builder_package":
         rc, txt, stderr = cae_runtime.cae_runtime_run(
@@ -311,23 +344,42 @@ def _g0_audit_impl(path: str) -> dict:
             "n_files": n_files,
             "geometry_varying": varying,
             "sample_point_counts": counts,
+            "capabilities": {
+                "field_surfaces": {"formats": ["vtk"], "n_cases": n_files},
+                "scalar_qoi": {"sources": [], "n_cases": 0},
+            },
             "verdict_hint": hint,
             "recommended_route": "D" if varying else None,
             "recommended_model": "PhysicsNeMo MeshGraphNet (MGN) or BSMS-MGN" if varying else None,
         }
     if kind == "parametric_mesh_series":
         n_cases = ev.get("n_cases", "?")
-        return {
+        capabilities = {
+            "field_surfaces": {
+                "formats": ev.get("formats", []),
+                "n_cases": n_cases,
+            },
+            "scalar_qoi": {
+                "sources": ev.get("json_files", []),
+                "n_cases": ev.get("n_json_cases", 0),
+            },
+        }
+        out = {
             "kind": kind,
             "n_cases": n_cases,
             "sample_dirs": ev.get("sample_dirs", []),
             "formats": ev.get("formats", []),
+            "capabilities": capabilities,
             "verdict_hint": (
                 f"geometry-varying parametric mesh dataset ({n_cases} cases); "
-                "Route D (neural operator) recommended"
+                "Route D (neural operator) for field delivery, Route E/B for "
+                "scalar QOI"
             ),
             "recommended_route": "D",
         }
+        out.update(_task_intent_hint(capabilities))
+        out["evidence"] = ev
+        return out
     if kind == "tfrecord_mgn_dataset":
         return {
             "kind": kind,
@@ -369,6 +421,15 @@ def g0_audit(
 # --------------------------------------------------------------------------
 # tool 3: G1 linearity gate (runs the gate script as subprocess)
 # --------------------------------------------------------------------------
+def _has_response_surface_files(cfg: dict, cfg_path: Path) -> bool:
+    root = Path(cfg.get("data_root", cfg_path.parent)).expanduser()
+    if not root.is_absolute():
+        root = (cfg_path.parent / root).resolve()
+    inputs_file = root / cfg.get("inputs_file", "inputs.dat")
+    outputs_file = root / cfg.get("outputs_file", "outputs.dat")
+    return inputs_file.is_file() and outputs_file.is_file()
+
+
 def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
                  output: str = "",
                  response_format: Literal["compact", "report"] = "compact") -> dict:
@@ -384,6 +445,17 @@ def g1_linearity(config: str, svd_max: int = 6, timeout: int = 3600,
         return cae_runtime.cae_runtime_validation_error(f"config not valid JSON: {exc}")
     pkg = str(cfg.get("package_type", "")).strip().lower()
     if pkg in ("static_rom", "response_surface"):
+        if pkg == "response_surface" and not _has_response_surface_files(cfg, cfg_path):
+            table_key = next(
+                (key for key in ("file", "files") if cfg.get(key)), None
+            )
+            if table_key:
+                return cae_runtime.cae_runtime_validation_error(
+                    "config sets package_type='response_surface' but points at "
+                    f"a CSV/TSV table via {table_key!r}; omit package_type so "
+                    "the scalar G1 branch is selected, or provide "
+                    "inputs.dat/outputs.dat for the response-surface branch"
+                )
         script, kind = "g1_linearity.py", pkg
     elif "splits" in cfg:
         script, kind = "geometry_varying_linearity_check.py", "geometry_varying"
@@ -566,24 +638,32 @@ def convert_format(
 # --------------------------------------------------------------------------
 def plan_training(
     g1_config: str,
-    route: Literal["", "A", "B", "C", "D", "E", "F"] = "",
+    route: Literal["", "A", "B", "C", "D", "E", "F", "AUTO"] = "",
     goal: Literal["stress", "displacement", "both"] = "both",
     gpu: str = "",
     max_epochs: int = 300,
     training_entrypoint: str = "",
     response_format: Literal["compact", "report"] = "compact",
+    task_intent: Literal["", "scalar", "field", "both"] = "",
 ) -> dict:
     """Compact open-source route and implementation plan."""
     result = _plan_training_impl(g1_config, route, goal, gpu, max_epochs,
-                                 training_entrypoint)
+                                 training_entrypoint, task_intent)
     if response_format == "report":
         return result
     if result.get("error"):
-        return {"error": result["error"]}
+        return {
+            "error": result["error"],
+            "task_intent": result.get("task_intent", task_intent or "scalar"),
+            "intent_assumed": result.get("intent_assumed", not task_intent),
+        }
     availability = result.get("route_availability", {})
     return _compact({
         "route": result.get("route"),
         "auto_route_info": result.get("auto_route_info"),
+        "task_intent": result.get("task_intent"),
+        "intent_assumed": result.get("intent_assumed"),
+        "intent_routing": result.get("intent_routing"),
         "goal": result.get("goal"),
         "goal_guidance": result.get("goal_guidance"),
         "architecture": result.get("architecture"),

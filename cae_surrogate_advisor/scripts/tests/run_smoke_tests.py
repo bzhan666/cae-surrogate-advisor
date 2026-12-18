@@ -238,6 +238,35 @@ def main():
           mcp_scalar_csv.get("kind") == "simcenter_scalar_table"
           and mcp_scalar_csv.get("tables", [{}])[0].get("n_rows") == 60
           and mcp_scalar_csv.get("tables", [{}])[0].get("n_columns") == 5)
+    rc, out = run([scal, "--config", str(fx["scalar_csv_id"] / "config.json")])
+    check("scalar CSV drops leading id column",
+          rc == 0 and "EXACT affine/linear map" in out
+          and "dropped non-numeric leading column" in out)
+    mcp_scalar_id = mcp_mod.g1_linearity(
+        str(fx["scalar_csv_id"] / "config.json"), timeout=120
+    )
+    check("mcp scalar gate tolerates leading id column",
+          mcp_scalar_id.get("verdict") == "EXACT"
+          and mcp_scalar_id.get("max_test_relL2") is not None)
+    plan_scalar_id = mcp_mod.plan_training(
+        str(fx["scalar_csv_id"] / "config.json"), route="AUTO"
+    )
+    check("mcp plan counts rows behind a leading id column",
+          plan_scalar_id.get("data", {}).get("n_train") == 30)
+    rs_csv_cfg = fx["scalar_csv"] / "response_surface_csv.json"
+    rs_csv_cfg.write_text(json.dumps({
+        "package_type": "response_surface",
+        "file": "scalar.csv",
+        "input_columns": ["x1", "x2", "x3"],
+        "output_columns": ["y1", "y2"],
+    }), encoding="utf8")
+    try:
+        mcp_rs_csv = mcp_mod.g1_linearity(str(rs_csv_cfg), timeout=120)
+        rs_csv_error = str(mcp_rs_csv.get("error", ""))
+    except Exception as exc:
+        rs_csv_error = str(exc)
+    check("mcp response_surface + CSV gives actionable error",
+          "omit package_type" in rs_csv_error)
     rc, out = run([scal, "--config", str(fx["scalar_nonlinear"] / "config.json")])
     check("scalar nonlinear", rc == 0 and "NOT linear" in out)
     rc, out = run([scal, "--config", str(fx["scalar_constant"] / "config.json")])
@@ -726,6 +755,18 @@ def main():
           mcp_dynamic.get("kind") == "twin_builder_package"
           and mcp_dynamic.get("returncode") == 0
           and "report_head" not in mcp_dynamic)
+    series_audit = mcp_mod.g0_audit(str(fx["parametric_series"]))
+    series_caps = series_audit.get("capabilities", {})
+    check("mcp g0 reports task-intent capabilities",
+          series_audit.get("kind") == "parametric_mesh_series"
+          and series_caps.get("field_surfaces", {}).get("n_cases") == 3
+          and series_caps.get("field_surfaces", {}).get("formats") == ["vtp"]
+          and series_caps.get("scalar_qoi", {}).get("n_cases") == 3
+          and sorted(series_caps.get("scalar_qoi", {}).get("sources", []))
+          == ["forces.json", "params.json"]
+          and series_audit.get("task_intent_required") is True
+          and series_audit.get("task_intent_options")
+          == ["field", "scalar", "both"])
 
     rc, out = run([g0_script, "--dir", str(fx["static_rom"])])
     m = re.search(r"affine LOO relL2: max ([0-9.eE+-]+)", out)
@@ -1283,6 +1324,48 @@ def main():
           and plan_f["commands"] == {}
           and plan_f.get("reference_tutorials")
           and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
+    series_dir = str(fx["parametric_series"])
+    plan_field = mcp_mod.plan_training(
+        series_dir, route="AUTO", task_intent="field"
+    )
+    check("mcp plan field intent routes parametric series to D",
+          plan_field.get("route") == "D"
+          and plan_field.get("task_intent") == "field"
+          and plan_field.get("intent_assumed") is False
+          and plan_field.get("intent_routing", {}).get("route_serves_intent") is True
+          and "physicsnemo-discover" in plan_field.get("intent_routing", {}).get("gate", ""))
+    plan_scalar = mcp_mod.plan_training(
+        series_dir, route="AUTO", task_intent="scalar"
+    )
+    check("mcp plan scalar intent routes parametric series to E",
+          plan_scalar.get("route") == "E"
+          and plan_scalar.get("intent_routing", {}).get("candidate_routes")
+          == ["E", "B"])
+    plan_assumed = mcp_mod.plan_training(series_dir, route="AUTO")
+    check("mcp plan default intent is scalar and flagged assumed",
+          plan_assumed.get("task_intent") == "scalar"
+          and plan_assumed.get("intent_assumed") is True
+          and plan_assumed.get("route") == "E")
+    plan_bad_intent = mcp_mod.plan_training(
+        series_dir, route="AUTO",
+        task_intent="tensor",  # type: ignore[arg-type]
+    )
+    check("mcp plan rejects unknown task intent",
+          "unknown task_intent" in str(plan_bad_intent.get("error", "")))
+    plan_field_table = mcp_mod.plan_training(
+        cfg["scalar_csv"], route="AUTO", task_intent="field"
+    )
+    check("mcp plan field intent rejects a scalar-only table",
+          "no route serves task_intent='field'"
+          in str(plan_field_table.get("error", "")))
+    plan_mismatch = mcp_mod.plan_training(
+        series_dir, route="E", task_intent="field"
+    )
+    check("mcp plan flags an explicit route that cannot serve the intent",
+          plan_mismatch.get("route") == "E"
+          and plan_mismatch.get("intent_routing", {}).get("route_serves_intent") is False
+          and any("does not serve task_intent" in gap
+                  for gap in plan_mismatch.get("gaps", [])))
     entrypoint = work / "train & echo unsafe.py"
     entrypoint.write_text("# test-only training entrypoint\n", encoding="utf8")
     plan_with_entry = mcp_mod.plan_training(
