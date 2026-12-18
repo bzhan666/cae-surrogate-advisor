@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.20.3 - 2026-12-18（Route D 无 torch 冒烟补丁）
+
+### Fixed
+
+- The smoke suite no longer fails on CI machines without torch. The Route D
+  module now finishes its job with a placeholder checkpoint plus a valid
+  architecture and metrics pair, so `import_fit_result` reaches the importer and
+  really reports `missing_libraries: ["torch"]` instead of the misleading
+  "cannot import a job with status 'running'" error. The two assertions that
+  genuinely need torch (manifest provenance and the `not_deployable` import)
+  are recorded as SKIP with `torch not installed`; previously the 60-second
+  slow entry timed out and the missing `metrics.json` aborted the whole suite.
+- The no-torch path no longer leaves a 60-second sleeping training process
+  behind after the checks complete.
+
+### Verified
+
+- Windows full regression with torch: **142/142 PASS**; simulated no-torch
+  Route D: **14 PASS / 2 SKIP / 0 FAIL**; simulated no-MCP SDK:
+  **140 PASS / 1 SKIP / 0 FAIL**.
+- ruff, pyflakes and compileall clean; mypy 1.20.2 with numpy 2.2.6 and with
+  numpy 2.4.6: **61 source files, no issues**.
+
 ## v0.20.2 - 2026-12-18（CI 兼容性补丁）
 
 ### Fixed

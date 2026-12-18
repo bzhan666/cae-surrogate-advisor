@@ -60,6 +60,35 @@ def run(config):
     time.sleep(60)
 '''
 
+# Without torch the job still has to finish: import_fit_result refuses a job
+# whose status is still "running" before it can report the missing runtime.
+# The placeholder checkpoint is never loaded because the importer raises
+# MissingTorchError before touching it.
+NO_TORCH_ENTRY = '''import json
+from pathlib import Path
+
+
+def run(config):
+    job = Path(config["job_dir"])
+    (job / "checkpoint.pt").write_bytes(b"placeholder: torch unavailable")
+    architecture = {
+        "schema_version": "1.0",
+        "architecture": "custom",
+        "builder": "train_entry:build_model",
+        "builder_file": str(Path(__file__).resolve()),
+        "input_schema": {"x": {"shape": [1, 2], "dtype": "float32"}},
+        "output_schema": {"y": {"shape": [1, 1], "dtype": "float32"}},
+        "input_ranges": {"x": [-10.0, 10.0]},
+        "example_input": {"x": [[0.0, 0.0]]},
+    }
+    (job / "architecture.json").write_text(
+        json.dumps(architecture), encoding="utf8"
+    )
+    (job / "metrics.json").write_text(
+        json.dumps({"deployable": True, "max_rel_l2": 0.01}), encoding="utf8"
+    )
+'''
+
 
 def _wait_until(predicate, timeout=30.0, interval=0.2):
     deadline = time.time() + timeout
@@ -76,7 +105,7 @@ def run(ctx):
     check = ctx.check
 
     have_torch = cae_runtime.installed("torch")
-    entry_text = ROUTE_D_ENTRY if have_torch else SLOW_ENTRY
+    entry_text = ROUTE_D_ENTRY if have_torch else NO_TORCH_ENTRY
     route_d_entry = work / "train_entry.py"
     route_d_entry.write_text(entry_text, encoding="utf8")
 
@@ -136,16 +165,19 @@ def run(ctx):
         if checkpoint.is_file() else ""
     )
     pt_export = manifest.get("exports", {}).get("pt", {})
+    manifest_ok = (
+        pt_export.get("status") == "source"
+        and pt_export.get("path") == "model/checkpoint.pt"
+        and bool(pt_export.get("sha256"))
+        and pt_export.get("sha256") == checkpoint_sha
+        and bool(pt_export.get("dtype"))
+        and pt_export.get("runtime") == "torch"
+        and pt_export.get("validation", {}).get("status") == "reported"
+        and pt_export.get("validation", {}).get("max_rel_l2") == 0.01
+    ) if have_torch else None
     check("route d manifest exports.pt carries provenance",
-          pt_export.get("status") == "source"
-          and pt_export.get("path") == "model/checkpoint.pt"
-          and bool(pt_export.get("sha256"))
-          and pt_export.get("sha256") == checkpoint_sha
-          and bool(pt_export.get("dtype"))
-          and pt_export.get("runtime") == "torch"
-          and pt_export.get("validation", {}).get("status") == "reported"
-          and pt_export.get("validation", {}).get("max_rel_l2") == 0.01,
-          json.dumps(pt_export)[:300])
+          manifest_ok,
+          json.dumps(pt_export)[:300] if have_torch else "torch not installed")
 
     if have_torch:
         request = work / "route_d_request.json"
@@ -301,36 +333,40 @@ def run(ctx):
           and cancelled.get("alive") is False,
           json.dumps(cancelled)[:200])
 
-    not_deployable = work / "route_d_not_deployable"
-    shutil.copytree(route_d_dir, not_deployable)
-    nd_metrics = json.loads(
-        (not_deployable / "metrics.json").read_text(encoding="utf-8-sig")
-    )
-    nd_metrics["deployable"] = False
-    (not_deployable / "metrics.json").write_text(
-        json.dumps(nd_metrics), encoding="utf8"
-    )
-    nd_result = json.loads(
-        (not_deployable / "result.json").read_text(encoding="utf-8-sig")
-    )
-    nd_result.setdefault("metrics", {})["deployable"] = False
-    (not_deployable / "result.json").write_text(
-        json.dumps(nd_result), encoding="utf8"
-    )
-    nd_job_path = not_deployable / "job.json"
-    nd_job = json.loads(nd_job_path.read_text(encoding="utf-8-sig"))
-    nd_job.setdefault("result", {})["deployable"] = False
-    nd_job_path.write_text(json.dumps(nd_job), encoding="utf8")
-    nd_imported = route_d.import_fit_result(
-        str(not_deployable), output=str(work / "surrogate_package_nd")
-    )
-    check("route d import preserves not_deployable",
-          nd_imported.get("status") == "not_deployable"
-          and nd_imported.get("deployable") is False,
-          json.dumps({
-              "status": nd_imported.get("status"),
-              "deployable": nd_imported.get("deployable"),
-          }))
+    if have_torch:
+        not_deployable = work / "route_d_not_deployable"
+        shutil.copytree(route_d_dir, not_deployable)
+        nd_metrics = json.loads(
+            (not_deployable / "metrics.json").read_text(encoding="utf-8-sig")
+        )
+        nd_metrics["deployable"] = False
+        (not_deployable / "metrics.json").write_text(
+            json.dumps(nd_metrics), encoding="utf8"
+        )
+        nd_result = json.loads(
+            (not_deployable / "result.json").read_text(encoding="utf-8-sig")
+        )
+        nd_result.setdefault("metrics", {})["deployable"] = False
+        (not_deployable / "result.json").write_text(
+            json.dumps(nd_result), encoding="utf8"
+        )
+        nd_job_path = not_deployable / "job.json"
+        nd_job = json.loads(nd_job_path.read_text(encoding="utf-8-sig"))
+        nd_job.setdefault("result", {})["deployable"] = False
+        nd_job_path.write_text(json.dumps(nd_job), encoding="utf8")
+        nd_imported = route_d.import_fit_result(
+            str(not_deployable), output=str(work / "surrogate_package_nd")
+        )
+        check("route d import preserves not_deployable",
+              nd_imported.get("status") == "not_deployable"
+              and nd_imported.get("deployable") is False,
+              json.dumps({
+                  "status": nd_imported.get("status"),
+                  "deployable": nd_imported.get("deployable"),
+              }))
+    else:
+        check("route d import preserves not_deployable",
+              None, "torch not installed")
 
     routes = mcp_mod.route_feasibility()
     check("mcp route install guidance",
