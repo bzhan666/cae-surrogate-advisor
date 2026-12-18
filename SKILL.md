@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.17.0
+  version: 0.18.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -57,6 +57,13 @@ without one, `commands` is `{}`. Route F is plan-only with
 1. **G0 audit**: format, layout, units, channels, time grid, producer split,
    input coverage, missing data, and extrapolation risk. See
    `references/G0_DATA_AUDIT.md`.
+   **Task intent (required answer, not a numbered gate)**: between G0 and G1,
+   fix `task_intent` to `field`, `scalar` or `both`. When `g0_audit` returns
+   `task_intent_required: true` (the data carries both field files and
+   per-sample QOI), ask the user which deliverable is required instead of
+   assuming. Default to `scalar` only when the data has no field files or the
+   user asked for metrics, and pass `task_intent` explicitly to
+   `plan_training` so the route serves the deliverable.
 2. **G1 linearity/superposition**: fit on train only, evaluate on the producer
    validation split, report max per-field/per-output error and train-mean
    baseline. See `references/G1_LINEARITY_ROM.md`.
@@ -116,13 +123,18 @@ unless the user asks for diagnosis or method selection.
 ## Report contract
 
 End with: data audit, gate numbers, route, implementation, risks, and next
-action. Include units and evaluation region. For vendor comparisons, retain
+action. State `task_intent` (field/scalar/both) next to the route and, when
+it was assumed rather than confirmed, say so. Include units and evaluation
+region. For vendor comparisons, retain
 vendor metric names (`relErr`, `maxAbs`) separately from open-source metrics
 (`relL2`, `RMSE`, `max_abs`); do not imply identical definitions.
 
 ## Hard rules
 
 - Never skip G1 for a new surrogate route.
+- Never select a route before `task_intent` is recorded (field, scalar or
+  both); when ambiguous, ask the user. `recommended_route` from `g0_audit` is
+  a data-shape hint, not a task decision.
 - Never re-split producer data randomly.
 - Never launch production training, GPU jobs, or commercial solvers unless the
   user explicitly requests a local lightweight fit.

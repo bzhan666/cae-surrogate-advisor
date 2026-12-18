@@ -48,8 +48,22 @@ matches its strengths:
 
 ## Cross-cutting decisions
 
-1. **Field vs scalar outputs.** Scalar outputs -> Route E first (cheap,
-   interpretable, UQ for free with GPR). Fields -> A/B/C/D.
+1. **Field vs scalar outputs (task intent).** The same package can carry
+   both deliverables (for example per-sample `params.json` + `forces.json`
+   next to surface VTPs). `g0_audit` reports `capabilities` and sets
+   `task_intent_required` when both are present; record the intent before
+   G1 and pass it to `plan_training(task_intent=...)`.
+
+   | `task_intent` | Gate chain | Candidate routes |
+   |---|---|---|
+   | `scalar` | scalar G1 (`scalar_linearity_check`) | E, B (A when affine) |
+   | `field` | geometry-varying G1 (resample + affine + POD spectrum) | B when the spectrum decays fast; otherwise G3 -> D |
+   | `both` | scalar chain first (cheap; its nonlinearity verdict is a prior for the field chain), then the field chain | both lists |
+
+   Scalar outputs -> Route E first (cheap, interpretable, UQ for free with
+   GPR). Fields -> A/B/C/D. When the intent is not given, `plan_training`
+   assumes `scalar` and flags `intent_assumed: true`; confirm it with the
+   user rather than training on an assumption.
 2. **Geometry fixed or varying?** Fixed mesh keeps one basis/graph for all
    cases (cheap). Varying geometry pushes toward geometry-aware operators
    (DoMINO-style) or mesh-graph approaches.

@@ -111,6 +111,9 @@ Identification, Response Surface) and prints the same G0 facts.
 Dataset: <path>
 Mesh:    <type>, <nodes> nodes, <elements> <elemtype>
 Fields:  <name> [shape] <unit>   (per array)
+Capabilities: field_surfaces {formats, n_cases} / scalar_qoi {sources, n_cases}
+         (from g0_audit; both present -> task_intent_required)
+Task intent: <field | scalar | both>  (confirmed by user / assumed)
 IDs:     <native id array>, mapping rules: ...
 Masks:   <name> (definition)
 Splits:  train/val/test = a/b/c (source: manifest)
