@@ -60,6 +60,11 @@ matches its strengths:
    | `field` | geometry-varying G1 (resample + affine + POD spectrum) | B when the spectrum decays fast; otherwise G3 -> D |
    | `both` | scalar chain first (cheap; its nonlinearity verdict is a prior for the field chain), then the field chain | both lists |
 
+   Under `field` intent the geometry-varying G1 is the gate. The scalar G1
+   is not required for that deliverable, so skipping it is not a gate
+   violation; when a scalar chain was run (`both`, or an earlier scalar
+   pass), carry its nonlinearity verdict into the field report as a prior.
+
    Scalar outputs -> Route E first (cheap, interpretable, UQ for free with
    GPR). Fields -> A/B/C/D. When the intent is not given, `plan_training`
    assumes `scalar` and flags `intent_assumed: true`; confirm it with the
