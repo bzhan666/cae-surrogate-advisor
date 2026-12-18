@@ -1,16 +1,33 @@
-"""Route D training-job lifecycle: scaffold, run, status, import.
+"""Route D training-job lifecycle: scaffold, run, status, cancel, import.
 
 The MCP process stays free of torch: this module only writes job files and
 starts ``train.py`` / ``import_neural_operator.py`` as subprocesses.
 Training never starts implicitly; ``run_training`` is the only entry point.
+
+Calling contracts
+-----------------
+Direct module call (Linux training containers, tests, scripts): every
+public function returns a dict; failures are ``{"error": ...}`` values.
+MCP tool call (``cae_server``): the same dict contract is adapted to the
+SDK's ``ToolError`` channel, so agents see errors as tool errors.
+
+Platform process model
+----------------------
+POSIX jobs start with ``start_new_session=True`` and survive agent exit.
+Windows jobs try ``DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`` first and
+fall back to ``CREATE_NEW_PROCESS_GROUP``; ``job.json`` records the mode
+that was actually used and whether the child survives agent exit.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -186,6 +203,17 @@ instead of editing config.json or train.py.
     python train.py --config config.json
 
 or through MCP: run_training -> job_status -> import_fit_result.
+Use cancel_training to stop a running job.
+
+## Process model
+
+POSIX starts the job in a new session, so it survives the agent process.
+Windows tries DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB and falls back to
+CREATE_NEW_PROCESS_GROUP; job.json records the mode that was used. A
+process_group child is terminated when the agent console closes.
+
+job.json records the process id and its creation time. job_status treats a
+running job whose process is gone (or whose pid was reused) as finished.
 
 ## Delivery contract
 
@@ -207,7 +235,8 @@ def _now() -> str:
 
 
 def _error(message: str, **details: Any) -> dict:
-    return cae_runtime.cae_runtime_validation_error(message, **details)
+    """Return a plain error dict; the MCP layer adapts it to ToolError."""
+    return {"error": message, **details}
 
 
 def _read_json(path: Path, label: str) -> dict:
@@ -241,7 +270,7 @@ def _read_job(job_dir: str | Path) -> tuple[Path, dict]:
     return path, job
 
 
-def _pid_alive(pid: int) -> bool:
+def _pid_exists(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
@@ -267,6 +296,99 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _process_create_time(pid: int) -> int | None:
+    """Return a platform-specific process creation stamp, or None."""
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = (
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+        )
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = (
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        )
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            creation = wintypes.FILETIME()
+            exit_time = wintypes.FILETIME()
+            kernel_time = wintypes.FILETIME()
+            user_time = wintypes.FILETIME()
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(creation),
+                ctypes.byref(exit_time),
+                ctypes.byref(kernel_time),
+                ctypes.byref(user_time),
+            ):
+                return None
+            return (int(creation.dwHighDateTime) << 32) | int(
+                creation.dwLowDateTime
+            )
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return None
+    # comm may contain spaces or parentheses; starttime is field 22.
+    tail = stat.rpartition(")")[2].split()
+    return int(tail[19]) if len(tail) > 19 else None
+
+
+def _pid_alive(pid: int, create_time: int | None = None) -> bool:
+    """Check liveness and, when known, the process creation time."""
+    if not _pid_exists(pid):
+        return False
+    if create_time is None or int(create_time) <= 0:
+        return True
+    return _process_create_time(pid) == int(create_time)
+
+
+def _terminate_process(pid: int, timeout: int) -> None:
+    """Terminate a job process, escalating from graceful to forced."""
+    if sys.platform == "win32":
+        for args in (
+            ["taskkill", "/PID", str(pid), "/T"],
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+        ):
+            try:
+                subprocess.run(args, capture_output=True, timeout=timeout)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            deadline = time.time() + timeout
+            while time.time() < deadline and _pid_exists(pid):
+                time.sleep(0.1)
+            if not _pid_exists(pid):
+                return
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            return
+        deadline = time.time() + timeout
+        while time.time() < deadline and _pid_exists(pid):
+            time.sleep(0.1)
+        if not _pid_exists(pid):
+            return
 
 
 def _tail(path: Path, lines: int) -> str:
@@ -440,12 +562,16 @@ def _status_payload(path: Path, job: dict, note: str = "") -> dict:
         "status": status,
         "job_dir": str(path),
         "pid": job.get("pid"),
-        "alive": status == "running" and _pid_alive(int(job.get("pid") or 0)),
+        "pid_create_time": job.get("pid_create_time"),
+        "alive": status == "running" and _pid_alive(
+            int(job.get("pid") or 0), job.get("pid_create_time")
+        ),
         "attempt": job.get("attempt"),
         "started_at": job.get("started_at"),
         "finished_at": job.get("finished_at"),
         "returncode": job.get("returncode"),
         "imported_to": job.get("imported_to"),
+        "detach": job.get("detach"),
     }
     if note:
         payload["note"] = note
@@ -467,7 +593,7 @@ def run_training(
     status = str(job.get("status"))
     if status == "running":
         pid = int(job.get("pid") or 0)
-        if pid and _pid_alive(pid):
+        if pid and _pid_alive(pid, job.get("pid_create_time")):
             return _error(f"training is already running (pid {pid})")
         result_path = path / RESULT_FILE
         path, job = _finalize(
@@ -484,37 +610,64 @@ def run_training(
     config_path = path / "config.json"
     if not config_path.is_file():
         return _error(f"config.json not found: {config_path}")
+    # A stale result must never make a failed retry look completed.
+    (path / RESULT_FILE).unlink(missing_ok=True)
 
     command = [
         sys.executable, str(path / "train.py"), "--config", str(config_path)
     ]
     log_path = path / LOG_FILE
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(path),
-        "stdout": log_path.open("ab"),
-        "stderr": subprocess.STDOUT,
-    }
     if sys.platform == "win32":
-        popen_kwargs["creationflags"] = getattr(
-            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-        )
+        group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        attempts = [
+            ("detached_breakaway", group | detached | breakaway),
+            ("detached", group | detached),
+            ("process_group", group),
+        ]
     else:
-        popen_kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(command, **popen_kwargs)
-    except OSError as exc:
-        popen_kwargs["stdout"].close()
-        return _error(f"could not start training process: {exc}")
+        attempts = [("new_session", 0)]
+    proc = None
+    popen_kwargs: dict[str, Any] = {}
+    detach_mode = ""
+    detach_error = ""
+    for detach_mode, flags in attempts:
+        popen_kwargs = {
+            "cwd": str(path),
+            "stdout": log_path.open("ab"),
+            "stderr": subprocess.STDOUT,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = flags
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            proc = subprocess.Popen(command, **popen_kwargs)
+            break
+        except OSError as exc:
+            popen_kwargs["stdout"].close()
+            detach_error = str(exc)
+    if proc is None:
+        return _error(f"could not start training process: {detach_error}")
     popen_kwargs["stdout"].close()
     job.update({
         "status": "running",
         "pid": proc.pid,
+        "pid_create_time": _process_create_time(proc.pid),
         "attempt": int(job.get("attempt") or 0) + 1,
         "started_at": _now(),
         "finished_at": None,
         "returncode": None,
         "log": LOG_FILE,
         "train_command": command,
+        "detach": {
+            "mode": detach_mode,
+            "survives_agent_exit": (
+                detach_mode != "process_group"
+                if sys.platform == "win32" else True
+            ),
+        },
     })
     _write_job(path / JOB_FILE, job)
     if not wait:
@@ -541,7 +694,7 @@ def job_status(
         return _error(str(exc))
     if str(job.get("status")) == "running":
         pid = int(job.get("pid") or 0)
-        if not pid or not _pid_alive(pid):
+        if not pid or not _pid_alive(pid, job.get("pid_create_time")):
             result_path = path / RESULT_FILE
             path, job = _finalize(
                 path, job, 0 if result_path.is_file() else 1
@@ -608,6 +761,9 @@ def import_fit_result(
         "job_dir": str(path),
         "output_dir": str(output_path),
     })
+    job_result = dict(job.get("result") or {})
+    if job_result.get("deployable") is not None:
+        payload["deployable"] = job_result.get("deployable")
     if returncode != 0 or not structured:
         payload["status"] = "error"
         payload["error_tail"] = diagnostic[-4000:]
@@ -623,10 +779,45 @@ def import_fit_result(
     return payload
 
 
+def cancel_training(job_dir: str, timeout: int = 10) -> dict:
+    """Stop a running job; exited jobs are finalized instead."""
+    if timeout < 1:
+        return _error("timeout must be at least 1 second")
+    try:
+        path, job = _read_job(job_dir)
+    except ValueError as exc:
+        return _error(str(exc))
+    if str(job.get("status")) != "running":
+        return _status_payload(path, job, note="job is not running")
+    pid = int(job.get("pid") or 0)
+    create_time = job.get("pid_create_time")
+    if pid and _pid_alive(pid, create_time):
+        _terminate_process(pid, int(timeout))
+        if _pid_alive(pid, create_time):
+            return _status_payload(
+                path, job, note="process did not stop within the timeout"
+            )
+        job["status"] = "cancelled"
+        job["finished_at"] = _now()
+        job["cancelled_at"] = job["finished_at"]
+        job["result"] = {
+            "status": "cancelled",
+            "deployable": None,
+            "architecture": None,
+            "error": None,
+        }
+        _write_job(path / JOB_FILE, job)
+        return _status_payload(path, job)
+    result_path = path / RESULT_FILE
+    path, job = _finalize(path, job, 0 if result_path.is_file() else 1)
+    return _status_payload(path, job, note="process already exited")
+
+
 __all__ = [
     "ARCHITECTURE_GUIDANCE",
     "Architecture",
     "SCHEMA_VERSION",
+    "cancel_training",
     "import_fit_result",
     "job_status",
     "run_training",

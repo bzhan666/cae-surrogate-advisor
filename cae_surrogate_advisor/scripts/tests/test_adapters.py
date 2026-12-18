@@ -1,0 +1,126 @@
+"""Format adapter and package-member export checks."""
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+from typing import Any
+
+from smoke_lib import (
+    SCRIPTS,
+    cae_runtime,
+    mcp_mod,
+)
+
+
+def run(ctx):
+    work = ctx.work
+    fx = ctx.fx
+    fmt = ctx.fmt
+    run = ctx.run
+    check = ctx.check
+    dynamic_run = ctx.shared['dynamic_run']
+    lti_run = ctx.shared['lti_run']
+
+    import pyvista as pv
+    fa_path = SCRIPTS / "format_adapters.py"
+    fa_spec = importlib.util.spec_from_file_location("format_adapters_smoke", fa_path)
+    if fa_spec is None or fa_spec.loader is None:
+        raise RuntimeError("could not load format adapters for smoke tests")
+    fa_mod: Any = importlib.util.module_from_spec(fa_spec)
+    fa_spec.loader.exec_module(fa_mod)
+    leaf_a = pv.ImageData(dimensions=(2, 2, 2)).cast_to_unstructured_grid()
+    leaf_b = pv.ImageData(dimensions=(3, 2, 2)).cast_to_unstructured_grid()
+    nested = pv.MultiBlock([pv.MultiBlock([leaf_a]), leaf_b])
+    leaves = fa_mod._collect_leaves(nested)
+    check("CGNS MultiBlock flatten", len(leaves) == 2)
+    target = work / "multiblock_export.vtu"
+    written = fa_mod._save_leaf_export(leaves, target)
+    check("CGNS MultiBlock VTU split export",
+          len(written) == 2
+          and all(Path(item).is_file() for item in written)
+          and written[0].name == "leaf_0000.vtu")
+
+    if fx.get("tfrecord") is None:
+        print("SKIP  tfrecord adapter (tensorflow not installed)", flush=True)
+    else:
+        rc, out = run([fmt, "--file", str(fx["tfrecord"] / "train.tfrecord"),
+                       "--max-records", "1"])
+        check("tfrecord adapter", rc == 0 and "TFRecord:" in out
+              and "velocity:" in out and "pressure:" in out)
+        kind, evidence = mcp_mod._detect(fx["tfrecord"] / "train.tfrecord")
+        check("mcp tfrecord dispatch",
+              kind == "format_adapter" and evidence["format"] == "tfrecord")
+        mcp_tfrecord = mcp_mod.g0_audit(str(fx["tfrecord"] / "train.tfrecord"))
+        check("mcp tfrecord g0 chain",
+              mcp_tfrecord["returncode"] == 0
+              and "report_head" not in mcp_tfrecord)
+        converted = work / "mcp_tfrecord.npz"
+        mcp_convert = mcp_mod.convert_format(
+            str(fx["tfrecord"] / "train.tfrecord"),
+            output=str(converted),
+        )
+        check("mcp format conversion",
+              mcp_convert["returncode"] == 0
+              and converted.exists()
+              and not converted.with_suffix(".result.json").exists()
+              and mcp_convert.get("structured", {}).get("format") == "tfrecord")
+
+    fake_d3plot = work / "d3plot"
+    fake_d3plot.write_bytes(b"")
+    kind, evidence = mcp_mod._detect(fake_d3plot)
+    check("mcp d3plot dispatch",
+          kind == "format_adapter" and evidence["format"] == "d3plot")
+    mcp_d3plot = mcp_mod.g0_audit(str(fake_d3plot))
+    if not cae_runtime.installed("lasso-python"):
+        check("mcp d3plot dependency message",
+              mcp_d3plot["returncode"] != 0
+              and "lasso-python" in mcp_d3plot.get("report_head", ""))
+    else:
+        check("mcp d3plot structured read failure",
+              mcp_d3plot["returncode"] != 0
+              and bool(mcp_d3plot.get("report_head", "")))
+
+    script_module_names = sorted(
+        ".".join(path.relative_to(SCRIPTS).with_suffix("").parts)
+        for path in SCRIPTS.rglob("*.py")
+        if path.stem != "__init__"
+        and "tests" not in path.parts
+        # standalone torch runtime copied into delivered packages
+        and "neural_operator_inference" not in path.parts
+    )
+    script_modules = [
+        importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
+        for name in script_module_names
+    ]
+    check(
+        "scripts import as package members",
+        len(script_modules) >= 18
+        and all(
+            (module.__package__ or "").startswith("cae_surrogate_advisor.scripts")
+            for module in script_modules
+        ),
+        f"imported={len(script_modules)}",
+    )
+    package_exporter = importlib.import_module(
+        "cae_surrogate_advisor.scripts.export_surrogate_package"
+    )
+    package_lti = package_exporter.export_package(
+        Path(lti_run["result_path"]), work / "export_lti_package_mode",
+        export_formats="onnx",
+    )
+    package_dynamic = package_exporter.export_package(
+        Path(dynamic_run["result_path"]), work / "export_dynamic_package_mode",
+        export_formats="onnx",
+    )
+    check(
+        "package-member exporter is callable, not import-only",
+        package_lti.get("kind") == "lti"
+        and (work / "export_lti_package_mode/model/selected_model.npz").is_file()
+        and package_dynamic.get("kind") == "dynamic"
+        and (work / "export_dynamic_package_mode/model/selected_model.npz").is_file(),
+        json.dumps({
+            "lti": package_lti.get("exports", {}).get("onnx", {}).get("status"),
+            "dynamic": package_dynamic.get("exports", {}).get("onnx", {}).get("status"),
+        }),
+    )

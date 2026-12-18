@@ -1,0 +1,99 @@
+"""Training plan and command guard checks."""
+from __future__ import annotations
+
+from smoke_lib import (
+    mcp_mod,
+)
+
+
+def run(ctx):
+    work = ctx.work
+    fx = ctx.fx
+    cfg = ctx.cfg
+    check = ctx.check
+
+    plan = mcp_mod.plan_training(cfg["linear"], route="D")
+    check("mcp training plan counts",
+          plan["data"]["n_train"] == 12
+          and plan["data"]["n_test"] == 5
+          and plan["data"]["n_params"] == 3
+          and plan["data"]["samples_per_parameter"] == 4.0
+          and plan["executable"] is True
+          and plan["commands"].get("mcp", {}).get("tool") == "scaffold_training"
+          and plan["commands"]["mcp"]["arguments"].get("data_dir")
+          and plan["primary_library"]
+          and plan["normalization"]
+          and plan["gaps"])
+    plan_stress = mcp_mod.plan_training(cfg["linear"], route="D", goal="stress")
+    check("mcp plan goal schema matches G3 model routing",
+          plan_stress.get("goal") == "stress"
+          and "MGN local message passing" in plan_stress.get("goal_guidance", ""))
+    plan_b = mcp_mod.plan_training(cfg["linear"], route="B")
+    check("mcp plan B is executable without entrypoint",
+          plan_b.get("executable") is True
+          and plan_b["commands"].get("mcp", {}).get("tool") == "fit_surrogate"
+          and plan_b["commands"]["mcp"]["arguments"].get("route") == "B"
+          and plan_b["commands"]["mcp"]["arguments"].get("data_dir")
+          and plan_b.get("reference_tutorials"))
+    plan_f = mcp_mod.plan_training(cfg["linear"], route="F")
+    check("mcp plan F is plan-only",
+          plan_f.get("executable") is False
+          and plan_f["commands"] == {}
+          and plan_f.get("reference_tutorials")
+          and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
+    series_dir = str(fx["parametric_series"])
+    plan_field = mcp_mod.plan_training(
+        series_dir, route="AUTO", task_intent="field"
+    )
+    check("mcp plan field intent routes parametric series to D",
+          plan_field.get("route") == "D"
+          and plan_field.get("task_intent") == "field"
+          and plan_field.get("intent_assumed") is False
+          and plan_field.get("intent_routing", {}).get("route_serves_intent") is True
+          and "physicsnemo-discover" in plan_field.get("intent_routing", {}).get("gate", ""))
+    plan_scalar = mcp_mod.plan_training(
+        series_dir, route="AUTO", task_intent="scalar"
+    )
+    check("mcp plan scalar intent routes parametric series to E",
+          plan_scalar.get("route") == "E"
+          and plan_scalar.get("intent_routing", {}).get("candidate_routes")
+          == ["E", "B"])
+    plan_assumed = mcp_mod.plan_training(series_dir, route="AUTO")
+    check("mcp plan default intent is scalar and flagged assumed",
+          plan_assumed.get("task_intent") == "scalar"
+          and plan_assumed.get("intent_assumed") is True
+          and plan_assumed.get("route") == "E")
+    plan_bad_intent = mcp_mod.plan_training(
+        series_dir, route="AUTO",
+        task_intent="tensor",  # type: ignore[arg-type]
+    )
+    check("mcp plan rejects unknown task intent",
+          "unknown task_intent" in str(plan_bad_intent.get("error", "")))
+    plan_field_table = mcp_mod.plan_training(
+        cfg["scalar_csv"], route="AUTO", task_intent="field"
+    )
+    check("mcp plan field intent rejects a scalar-only table",
+          "no route serves task_intent='field'"
+          in str(plan_field_table.get("error", "")))
+    plan_mismatch = mcp_mod.plan_training(
+        series_dir, route="E", task_intent="field"
+    )
+    check("mcp plan flags an explicit route that cannot serve the intent",
+          plan_mismatch.get("route") == "E"
+          and plan_mismatch.get("intent_routing", {}).get("route_serves_intent") is False
+          and any("does not serve task_intent" in gap
+                  for gap in plan_mismatch.get("gaps", [])))
+    entrypoint = work / "train & echo unsafe.py"
+    entrypoint.write_text("# test-only training entrypoint\n", encoding="utf8")
+    plan_with_entry = mcp_mod.plan_training(
+        cfg["linear"], route="D", training_entrypoint=str(entrypoint),
+    )
+    guarded_commands = plan_with_entry["commands"]
+    check("mcp training command guard",
+          {"docker_argv", "native_argv", "mcp"} <= set(guarded_commands)
+          and guarded_commands["mcp"].get("tool") == "scaffold_training"
+          and guarded_commands["mcp"]["arguments"].get("training_entrypoint")
+              == str(entrypoint)
+          and isinstance(guarded_commands["docker_argv"], list)
+          and isinstance(guarded_commands["native_argv"], list)
+          and str(entrypoint) in guarded_commands["native_argv"])

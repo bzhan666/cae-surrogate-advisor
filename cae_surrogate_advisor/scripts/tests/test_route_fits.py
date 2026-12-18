@@ -1,0 +1,491 @@
+"""Static field, ONNX and Route A/B/C/E fit checks."""
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+
+from smoke_lib import (
+    cae_runtime,
+    mcp_mod,
+    surrogate_inf,
+)
+
+
+def run(ctx):
+    work = ctx.work
+    fx = ctx.fx
+    scal = ctx.scal
+    arx = ctx.arx
+    pred = ctx.pred
+    run = ctx.run
+    check = ctx.check
+    combine = ctx.combine
+
+    import numpy as np
+    have_scipy = importlib.util.find_spec("scipy") is not None
+
+    def onnx_accepted(entry):
+        if importlib.util.find_spec("onnx") is None:
+            return (entry.get("status") == "skipped"
+                    and "onnx unavailable" in str(entry.get("reason", "")))
+        if importlib.util.find_spec("onnxruntime") is None:
+            return entry.get("status") in {"ok", "unverified"}
+        return (entry.get("status") == "ok"
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    def torch_accepted(entry):
+        if importlib.util.find_spec("torch") is None:
+            return None
+        return (entry.get("status") == "ok"
+                and bool(entry.get("sha256"))
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    def lpv_export_accepted(entry):
+        """LPV is legitimately unverified when the linear graph drifts from PCHIP."""
+        status = entry.get("status")
+        if status == "skipped":
+            return True
+        if status == "unverified":
+            reason = str(
+                entry.get("reason")
+                or entry.get("validation", {}).get("reason", "")
+            )
+            return ("linear interpolation deviates" in reason
+                    or "onnxruntime unavailable" in reason)
+        return (status == "ok"
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    def lpv_torch_accepted(entry):
+        if importlib.util.find_spec("torch") is None:
+            return None if entry.get("status") == "skipped" else False
+        return lpv_export_accepted(entry)
+
+    poly2 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 2)
+    poly3 = surrogate_inf._poly_features(np.asarray([[2.0, 3.0]]), 3)
+    check(
+        "portable NARX polynomial feature order",
+        np.allclose(poly2, [[2.0, 3.0, 4.0, 6.0, 9.0]])
+        and np.allclose(poly3, [[2.0, 3.0, 4.0, 6.0, 9.0, 8.0, 12.0, 18.0, 27.0]]),
+    )
+
+    static_pkg = work / "static_inference_pkg"
+    static_model_dir = static_pkg / "model"
+    static_model_dir.mkdir(parents=True, exist_ok=True)
+    (static_model_dir / "selected_model.json").write_text(json.dumps({
+        "model_type": "affine_field_basis",
+        "input_names": ["x1", "x2"],
+        "field_name": "legacy_field",
+        "n_points": 2,
+        "affine": True,
+        "active_inputs": [True, True],
+    }), encoding="utf8")
+    np.savez_compressed(
+        static_model_dir / "selected_model.npz",
+        mu_mean=np.zeros(2),
+        mu_std=np.ones(2),
+        B=np.asarray([[1.0, 2.0, 3.0, 4.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]),
+    )
+    static_prediction = surrogate_inf.predict(
+        static_pkg, {"inputs": {"x1": [2.0], "x2": [3.0]}},
+    )
+    check(
+        "portable static inference legacy field fallback",
+        static_prediction.get("finite") is True
+        and static_prediction.get("shape") == [1, 4]
+        and static_prediction.get("outputs", {}).get("legacy_field")
+        == [[1.0, 2.0], [3.0, 4.0]],
+    )
+    from export_formats.onnx_export import export as export_onnx
+
+    static_onnx = {
+        dtype_name: export_onnx(
+            static_pkg / "model" / "selected_model.json",
+            static_pkg / "model" / "selected_model.npz",
+            work / f"static_onnx_{dtype_name}",
+            onnx_dtype=dtype_name,
+        )
+        for dtype_name in ("float32", "float64")
+    }
+    check("static ONNX contract float32/float64",
+          all(onnx_accepted(item) for item in static_onnx.values()),
+          json.dumps({
+              name: item.get("validation", {}).get("max_rel_L2", item.get("status"))
+              for name, item in static_onnx.items()
+          }))
+    from export_formats.torch_export import export as export_torch
+
+    static_torch = export_torch(
+        static_pkg / "model" / "selected_model.json",
+        static_pkg / "model" / "selected_model.npz",
+        work / "static_torch",
+    )
+    check("static torch contract",
+          torch_accepted(static_torch),
+          json.dumps(static_torch.get("validation", static_torch))[:400])
+
+    from export_formats.contract import write_fit_result
+    from export_surrogate_package import export_fit_result
+
+    fit_rng = np.random.default_rng(0)
+    fit_cases = {
+        "pod_rbf": {
+            "model": {
+                "model_type": "pod_rbf",
+                "input_names": ["p", "q"],
+                "output_names": ["field"],
+                "length_scale": 0.8,
+                "input_ranges": {"p": [-1.0, 1.0], "q": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "basis": fit_rng.standard_normal((8, 3)),
+                "pod_mean": fit_rng.standard_normal(8),
+                "centers": fit_rng.standard_normal((4, 2)),
+                "weights": fit_rng.standard_normal((4, 3)),
+                "mu_mean": np.zeros(2),
+                "mu_std": np.ones(2),
+            },
+            "request": {"inputs": {"p": [0.3], "q": [-0.2]}},
+        },
+        "dmd_operator": {
+            "model": {
+                "model_type": "dmd_operator",
+                "input_names": ["u"],
+                "output_names": ["y0", "y1", "y2", "y3"],
+                "input_ranges": {"u": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "A_tilde": np.asarray([[0.9, 0.0], [0.0, 0.5]]),
+                "modes": fit_rng.standard_normal((4, 2)),
+                "eigvals": np.asarray([0.9, 0.5]),
+                "B": np.asarray([[0.1], [0.2]]),
+            },
+            "request": {"inputs": {"u": [0.0, 1.0, 0.5]}},
+        },
+        "scalar_response_surface": {
+            "model": {
+                "model_type": "scalar_response_surface",
+                "input_names": ["a", "b"],
+                "output_names": ["value"],
+                "input_ranges": {"a": [-1.0, 1.0], "b": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "coefficients": np.asarray([1.5, -0.5, 0.25]),
+                "exponents": np.asarray([[1.0, 0.0], [0.0, 1.0], [2.0, 1.0]]),
+                "mu_mean": np.zeros(2),
+                "mu_std": np.ones(2),
+            },
+            "request": {"inputs": {"a": [0.7], "b": [-0.3]}},
+        },
+    }
+    for fit_name, fit_case in fit_cases.items():
+        fit_dir = work / f"fit_{fit_name}"
+        write_fit_result(
+            fit_case["model"], fit_case["arrays"],
+            fit_dir / "fit_model.json", fit_dir / "fit_model.npz",
+        )
+        fit_export = export_fit_result(
+            fit_dir / "fit_model.json", fit_dir / "fit_model.npz",
+            fit_dir / "package", export_formats="onnx",
+        )
+        fit_onnx = fit_export.get("exports", {}).get("onnx", {})
+        fit_request = fit_dir / "request.json"
+        fit_request.write_text(json.dumps(fit_case["request"]), encoding="utf8")
+        fit_rc, fit_out = run([
+            str(fit_dir / "package" / "inference" / "predict.py"),
+            "--package", str(fit_dir / "package"),
+            "--request", str(fit_request),
+        ])
+        try:
+            fit_portable = json.loads(fit_out)
+        except Exception:
+            fit_portable = {}
+        fit_expected = surrogate_inf.predict(
+            str(fit_dir / "package"), fit_case["request"],
+        ).get("outputs", {})
+        fit_portable_outputs = fit_portable.get("outputs", {})
+        fit_outputs_match = bool(fit_expected) and all(
+            np.allclose(
+                np.asarray(fit_expected[key], dtype=float),
+                np.asarray(fit_portable_outputs.get(key, []), dtype=float),
+                atol=1e-6,
+            )
+            for key in fit_expected
+        )
+        check(
+            f"fit-result {fit_name} -> ONNX + portable inference",
+            combine(
+                fit_rc == 0 and fit_portable.get("finite") is True
+                and fit_outputs_match,
+                onnx_accepted(fit_onnx),
+            ),
+            json.dumps({
+                "onnx": fit_onnx.get("validation", fit_onnx),
+                "portable": str(fit_portable)[:120],
+            })[:400],
+        )
+
+    if have_scipy:
+        from scipy.linalg import expm
+
+        zoh_a = np.asarray([[-2.0, 1.0], [0.0, -0.5]])
+        zoh_b = np.asarray([[1.0], [2.0]])
+        zoh_dt = 0.15
+        zoh_ad, zoh_bd = surrogate_inf.discretize_zoh(zoh_a, zoh_b, zoh_dt)
+        zoh_block = np.zeros((3, 3))
+        zoh_block[:2, :2] = zoh_a * zoh_dt
+        zoh_block[:2, 2:] = zoh_b * zoh_dt
+        zoh_reference = expm(zoh_block)
+        zoh_error = max(
+            float(np.max(np.abs(zoh_ad - zoh_reference[:2, :2]))),
+            float(np.max(np.abs(zoh_bd - zoh_reference[:2, 2:]))),
+        )
+        check("portable LTI exact ZOH", zoh_error < 1e-12, f"max {zoh_error:.2e}")
+    else:
+        print("SKIP  portable LTI exact ZOH (scipy not installed)", flush=True)
+
+    rows = [
+        line.split()
+        for line in (fx["scalar_linear"] / "scalar_V.data")
+        .read_text(encoding="utf-8-sig")
+        .splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    mu_s = [float(v) for v in rows[0][:3]]
+    y_true = np.asarray([float(v) for v in rows[0][3:]])
+    out_npz = fx["scalar_linear"] / "pred_scalar.npz"
+    rc, out = run([pred, "--basis", str(fx["scalar_linear"] / "scalar_basis.npz"),
+                   "--mu", ",".join(repr(v) for v in mu_s),
+                   "--out", str(out_npz)])
+    err = float(np.max(np.abs(np.load(out_npz)["fields"].ravel() - y_true))
+                / max(np.max(np.abs(y_true)), 1e-30))
+    check("scalar predict roundtrip", rc == 0 and err < 1e-6, f"max rel {err:.2e}")
+
+    rc, out = run([scal, "--config", str(fx["scalar_zero"] / "config.json")])
+    check("scalar zero-output row", rc == 0
+          and "zero-output validation rows: 1" in out
+          and "EXACT affine/linear map" in out)
+
+    arx_json = work / "route_c_arx.json"
+    rc, out = run([
+        arx,
+        "--csv", str(fx["route_c_arx"] / "arx.csv"),
+        "--time-col", "0",
+        "--input-cols", "1,2",
+        "--output-cols", "3",
+        "--train-frac", "0.7",
+        "--out", str(arx_json),
+    ])
+    arx_result = json.loads(arx_json.read_text(encoding="utf-8-sig")) if arx_json.exists() else {}
+    check("route C ARX multi-input",
+          rc == 0
+          and arx_result.get("test_relL2_mean", 1.0) < 1e-9
+          and np.asarray(arx_result.get("b_input_gain", [])).shape == (1, 2),
+          f"mean {arx_result.get('test_relL2_mean')}")
+
+    have_ezyrb = importlib.util.find_spec("ezyrb") is not None
+    have_pydmd = importlib.util.find_spec("pydmd") is not None
+    have_smt = importlib.util.find_spec("smt") is not None
+
+    def fit_onnx_ok(result):
+        entry = (result.get("exports") or {}).get("onnx") or {}
+        return (entry.get("status") == "ok"
+                and entry.get("validation", {}).get("threshold_pass") is True)
+
+    original_installed = cae_runtime.installed
+
+    def fake_installed(package: str) -> bool:
+        return False if package == "EZyRB" else original_installed(package)
+
+    try:
+        cae_runtime.installed = fake_installed
+        try:
+            missing_fit = mcp_mod.fit_surrogate(
+                route="B", data_dir=str(fx["route_b_lowrank"]),
+            )
+            # Direct calls return the structured dict; MCP calls raise
+            # ToolError whose message is the same JSON payload.
+            missing_fit_error = json.dumps(missing_fit)
+        except Exception as exc:
+            missing_fit_error = str(exc)
+    finally:
+        cae_runtime.installed = original_installed
+    check("fit_surrogate missing EZyRB is structured",
+          "missing required libraries" in missing_fit_error
+          and "pip install ezyrb" in missing_fit_error
+          and "returncode" not in missing_fit_error,
+          missing_fit_error[:180])
+
+    fit_a = mcp_mod.fit_surrogate(
+        route="A", data_dir=str(fx["route_a_affine"]),
+        output=str(work / "fit_a"),
+    )
+    check("fit_surrogate route A affine + ONNX",
+          fit_a.get("status") == "ok"
+          and fit_a.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-12
+          and fit_onnx_ok(fit_a),
+          json.dumps(fit_a.get("exports") or {})[:180])
+
+    if have_ezyrb:
+        fit_b = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["route_b_lowrank"]),
+            params="rank=3", output=str(work / "fit_b"),
+        )
+        check("fit_surrogate route B low-rank + ONNX",
+              fit_b.get("status") == "ok"
+              and fit_b.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-3
+              and fit_b.get("metrics", {}).get(
+                  "library_vs_contract_rel_l2", 1.0) <= 1e-8
+              and fit_onnx_ok(fit_b),
+              json.dumps(fit_b.get("exports") or {})[:180])
+        b_model: dict = {}
+        if fit_b.get("status") == "ok":
+            b_model = json.loads(
+                (Path(str(fit_b["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        check("fit_surrogate route B records adaptive ridge",
+              b_model.get("ridge_selection") in (
+                  "auto", "auto_ill_conditioned", "provided")
+              and isinstance(b_model.get("ridge"), (int, float)),
+              f"ridge={b_model.get('ridge')} "
+              f"selection={b_model.get('ridge_selection')}")
+        fit_b_field = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["route_b_field"]),
+            params="rank=3", output=str(work / "fit_b_field"),
+        )
+        b_field_validation = (
+            (fit_b_field.get("metrics") or {}).get("validation") or {})
+        b_field_per_field = b_field_validation.get("per_field") or {}
+        check("fit_surrogate route B field layout per_field",
+              fit_b_field.get("status") == "ok"
+              and set(b_field_per_field)
+              == {"Pressure (Pa)", "Wall Shear Stress (N/m2)"}
+              and all({"relative_l2", "max_abs", "rmse"} <= set(value)
+                      for value in b_field_per_field.values())
+              and b_field_validation.get("relative_l2", 1.0) < 1e-2
+              and fit_onnx_ok(fit_b_field),
+              json.dumps(b_field_per_field)[:220])
+    else:
+        check("fit_surrogate route B low-rank + ONNX", None, "EZyRB not installed")
+        check("fit_surrogate route B records adaptive ridge", None, "EZyRB not installed")
+        check("fit_surrogate route B field layout per_field", None,
+              "EZyRB not installed")
+
+    fit_arx = mcp_mod.fit_surrogate(
+        route="C", data_dir=str(fx["route_c_arx"]),
+        params="method=arx;input_cols=1,2;output_cols=3",
+        output=str(work / "fit_arx"),
+    )
+    check("fit_surrogate route C ARX + ONNX",
+          fit_arx.get("status") == "ok"
+          and fit_arx.get("method") == "arx"
+          and fit_arx.get("deployable") is True
+          and fit_arx.get("metrics", {}).get("arx_test_relL2_mean", 1.0) < 1e-9
+          and fit_onnx_ok(fit_arx),
+          json.dumps(fit_arx.get("exports") or {})[:180])
+    fit_arx_nd = mcp_mod.fit_surrogate(
+        route="C", data_dir=str(fx["route_c_arx"]),
+        params=(
+            "method=arx;input_cols=1,2;output_cols=3;"
+            "deployable_rel_l2=1e-12"
+        ),
+        output=str(work / "fit_arx_not_deployable"),
+    )
+    check("mcp non-deployable fit reports not_deployable",
+          fit_arx_nd.get("status") == "not_deployable"
+          and fit_arx_nd.get("deployable") is False
+          and bool(fit_arx_nd.get("export_skipped_reason"))
+          and bool(fit_arx_nd.get("warning"))
+          and (Path(str(fit_arx_nd.get("fit_dir"))) / "fit_model.json").is_file())
+
+    if have_pydmd:
+        fit_dmd = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["route_c_lti"]), params="method=dmd",
+            output=str(work / "fit_dmd"),
+        )
+        eig_model: dict = {}
+        if fit_dmd.get("status") == "ok":
+            eig_model = json.loads(
+                (Path(str(fit_dmd["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        truth_eig = np.linalg.eigvals(np.array([[0.8, 0.1], [-0.05, 0.9]]))
+        got_eig = np.asarray(
+            [complex(row[0], row[1]) for row in eig_model.get("eigenvalues", [])]
+        )
+
+        def eig_key(value):
+            return (round(value.real, 9), round(value.imag, 9))
+
+        eig_error = (
+            float(np.abs(
+                np.asarray(sorted(truth_eig, key=eig_key))
+                - np.asarray(sorted(got_eig, key=eig_key))
+            ).max())
+            if got_eig.size == truth_eig.size else 1.0
+        )
+        check("fit_surrogate route C DMD eigenvalues + ONNX",
+              fit_dmd.get("status") == "ok"
+              and eig_error <= 1e-8
+              and fit_dmd.get("deployable") is True
+              and fit_onnx_ok(fit_dmd),
+              f"eig_err {eig_error:.2e}")
+        fit_dmd_explicit = mcp_mod.fit_surrogate(
+            route="C", data_dir=str(fx["route_c_lti"]),
+            params="method=dmd;rank=2", output=str(work / "fit_dmd_rank2"),
+        )
+        explicit_model: dict = {}
+        if fit_dmd_explicit.get("status") == "ok":
+            explicit_model = json.loads(
+                (Path(str(fit_dmd_explicit["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        check("fit_surrogate route C DMD rank default is energy, explicit rank honoured",
+              eig_model.get("rank_selection") == "energy"
+              and isinstance(eig_model.get("rank"), int)
+              and eig_model.get("rank") == eig_model.get("order")
+              and eig_model.get("energy_threshold") == 0.999
+              and explicit_model.get("rank_selection") == "explicit"
+              and explicit_model.get("order") == 2
+              and explicit_model.get("rank") == 2
+              and explicit_model.get("energy_threshold") is None,
+              f"default={eig_model.get('rank_selection')} "
+              f"explicit={explicit_model.get('rank_selection')}/"
+              f"{explicit_model.get('order')}")
+    else:
+        check("fit_surrogate route C DMD eigenvalues + ONNX", None,
+              "PyDMD not installed")
+        check("fit_surrogate route C DMD rank default is energy, explicit rank honoured",
+              None, "PyDMD not installed")
+
+    if have_smt:
+        fit_e = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(fx["route_e_quadratic"]),
+            output=str(work / "fit_e"),
+        )
+        check("fit_surrogate route E quadratic + ONNX",
+              fit_e.get("status") == "ok"
+              and fit_e.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-6
+              and fit_onnx_ok(fit_e),
+              json.dumps(fit_e.get("exports") or {})[:180])
+    else:
+        check("fit_surrogate route E quadratic + ONNX", None, "SMT not installed")
+
+    canonical_keys = {"max_rel_l2", "mean_rel_l2", "max_abs"}
+    canonical_results = {"A": fit_a, "C/arx": fit_arx}
+    if have_pydmd:
+        canonical_results["C/dmd"] = fit_dmd
+    if have_ezyrb:
+        canonical_results["B"] = fit_b
+    if have_smt:
+        canonical_results["E"] = fit_e
+    missing_keys = {
+        name: sorted(canonical_keys - set(item.get("metrics", {}).get("validation") or {}))
+        for name, item in canonical_results.items()
+        if item.get("status") == "ok"
+    }
+    check("route validation blocks share canonical keys",
+          bool(missing_keys) and all(not keys for keys in missing_keys.values()),
+          json.dumps(missing_keys))
+    ctx.shared['have_scipy'] = have_scipy

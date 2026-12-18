@@ -1,0 +1,88 @@
+# Handoff: v0.20 Route D lifecycle
+
+This note records the operational contract that code comments and tests rely
+on. Read it before changing `cae_route_d.py` or packaging a release.
+
+## Two calling contracts
+
+Route D has exactly one implementation, `cae_surrogate_advisor/cae_route_d.py`.
+It is reachable in two ways:
+
+| Caller | Error behaviour | Typical environment |
+|---|---|---|
+| Direct module call (`import cae_surrogate_advisor.cae_route_d`) | every public function returns a dict; failures are `{"error": ..., ...details}` | Linux training containers, CLI scripts, smoke tests |
+| MCP tool call (`cae_server` tool) | the same dict is adapted to the SDK's `ToolError` channel | agent sessions with the `mcp` SDK installed |
+
+The direct path is a production path, not a test-only shortcut: a PhysicsNeMo
+training container needs torch but not the MCP SDK. Tests therefore assert the
+dict contract against the module, and assert the `ToolError` adaptation only
+when the SDK is importable. CI has a dedicated `smoke-no-mcp` Ubuntu job that
+installs `requirements-core.txt` + torch CPU, installs the package with
+`--no-deps`, asserts `importlib.util.find_spec("mcp") is None`, and runs the
+full smoke suite.
+
+## Process model
+
+`run_training` is the only entry point that starts a process. Planning and
+scaffolding never start one.
+
+| Platform | Launch | Survives agent exit? |
+|---|---|---|
+| POSIX | `start_new_session=True` | yes |
+| Windows | try `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`, then `DETACHED_PROCESS`, then `CREATE_NEW_PROCESS_GROUP` | first two: yes; process group: no, console close terminates it |
+
+`job.json` records the mode actually used in `detach.mode` and the answer in
+`detach.survives_agent_exit`. Do not assume a Windows job outlives the agent
+when the mode is `process_group`.
+
+## Process identity and cancellation
+
+`job.json` stores `pid` and `pid_create_time` (Windows `GetProcessTimes`,
+Linux `/proc/<pid>/stat` starttime). `job_status` treats a `running` job as
+finished when the pid is gone or the creation time no longer matches, which
+closes the pid-reuse hole that used to leave jobs `running` forever. Old job
+files without `pid_create_time` still work: the check is skipped.
+
+`cancel_training(job_dir, timeout=10)` terminates a live job (SIGTERM then
+SIGKILL on POSIX, `taskkill` escalation on Windows), marks it `cancelled`, and
+finalizes an already-exited job instead. `run_training` removes a stale
+`result.json` before starting, so a failed retry can never look completed.
+
+## Training entrypoint contract
+
+The entrypoint implements `run(config)` or `main(config)` and writes into the
+job directory:
+
+```text
+checkpoint.pt      torch state_dict
+architecture.json  builder, input/output schema, input ranges, example input
+metrics.json       deployable (bool), max_rel_l2
+result.json        written by the generated runner: completed / not_deployable / error
+```
+
+`metrics.deployable: false` propagates to `import_fit_result` as
+`status: "not_deployable"` and `deployable: false`; the checkpoint is still
+importable for inspection. A fit that fails validation never becomes an
+`ok` package.
+
+## Portable package
+
+`import_fit_result` writes a `neural_operator` package:
+`model/checkpoint.pt`, `model/architecture.json`, `model/selected_model.json`,
+`inference/load_model.py`, `inference/predict.py`, metadata and validation.
+`metadata/manifest.json` records `exports.pt` with `status: "source"`, the
+checkpoint SHA-256, tensor dtype, reported validation and
+`runtime: "torch"`. The importer verifies checkpoint load and a forward smoke
+test, but the reported `max_rel_l2` is the training entrypoint's number.
+
+## Release hygiene
+
+Setuptools never prunes `build/`. Before cutting a release, delete `build/`,
+`dist/` and `*.egg-info/`, or build from a clean `git archive`; otherwise
+modules removed in an earlier version are packaged next to the current ones.
+
+## Not in scope
+
+DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are
+planned for a later version. Route D today requires a project-local training
+entrypoint.

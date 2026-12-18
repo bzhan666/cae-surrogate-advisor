@@ -35,11 +35,11 @@ G1 and pass it to `plan_training(task_intent=...)`, which then only proposes
 routes able to produce that artifact. A missing intent is assumed `scalar`
 and flagged `intent_assumed: true`.
 
-## MCP tools (11)
+## MCP tools (12)
 
 `env_probe`, `g0_audit`, `g1_linearity`, `convert_format`, `plan_training`,
 `scaffold_training`, `run_training`, `job_status`, `import_fit_result`,
-`fit_surrogate`, `export_surrogate`
+`cancel_training`, `fit_surrogate`, `export_surrogate`
 
 ## Fitting
 
@@ -70,8 +70,11 @@ start a process.
    subprocess and returns its pid. `wait=True` blocks up to `timeout`
    seconds and does not kill the job on expiry.
 3. `job_status(job_dir)` reports state, process liveness and a log tail, and
-   finalizes a stale job whose process is gone.
-4. `import_fit_result(job_dir, output)` runs the importer in a subprocess and
+   finalizes a stale job whose process is gone. Liveness compares the pid
+   creation time, so a reused pid cannot keep a dead job `running`.
+4. `cancel_training(job_dir, timeout=10)` stops a live job and marks it
+   `cancelled`; an already-exited job is finalized instead.
+5. `import_fit_result(job_dir, output)` runs the importer in a subprocess and
    writes a `neural_operator` package: `model/checkpoint.pt`,
    `model/architecture.json`, `model/selected_model.json`, plus a standalone
    `inference/load_model.py` and `inference/predict.py` that depend only on
@@ -82,7 +85,17 @@ The training entrypoint implements `run(config)` or `main(config)` and writes
 output schemas, optional input ranges and example input) and `metrics.json`
 (`deployable: false` marks a non-deployable model) into the job directory.
 The generated runner records `completed`, `not_deployable` or `error` in
-`result.json`. The MCP process itself never imports torch.
+`result.json`. `run_training` removes a stale `result.json` before starting,
+so a failed retry cannot look completed. The MCP process itself never imports
+torch.
+
+Route D has one implementation with two calling contracts: direct module
+calls return `{"error": ...}` dicts (Linux training containers, scripts and
+tests), while MCP tool calls adapt the same dict to `ToolError`. A PhysicsNeMo
+container needs torch but not the MCP SDK, so the direct path is a production
+path; `HANDOFF.md` records the contract and the per-platform process model
+(POSIX new session; Windows `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`
+with fallbacks, recorded in `job.json`).
 
 A fit that completes but fails its validation gate returns
 `status: "not_deployable"` with `export_skipped_reason`; only `status: "ok"`
@@ -116,7 +129,7 @@ The server layer is intentionally small and layered:
 
 | Module | Responsibility |
 |-------|----------------|
-| `cae_surrogate_advisor/cae_server.py` | eleven-tool registration, tool schemas and response shaping |
+| `cae_surrogate_advisor/cae_server.py` | twelve-tool registration, tool schemas and response shaping |
 | `cae_surrogate_advisor/cae_detection.py` | bounded, exception-safe dataset and format detection |
 | `cae_surrogate_advisor/cae_route_specs.py` | frozen RouteSpec single source of truth |
 | `cae_surrogate_advisor/cae_planning.py` | data-driven route resolution and training plans |
@@ -124,7 +137,7 @@ The server layer is intentionally small and layered:
 | `cae_surrogate_advisor/cae_fit_common.py` | shared fitter parameters, subprocess runner, export and metrics contract |
 | `cae_surrogate_advisor/cae_arx.py` | Route C ARX in-process fit and rollout validation |
 | `cae_surrogate_advisor/cae_route_c.py` | Dynamic/LTI/LPV dispatch through `run_rom_case.py` |
-| `cae_surrogate_advisor/cae_route_d.py` | Route D job lifecycle: scaffold, run, status, import |
+| `cae_surrogate_advisor/cae_route_d.py` | Route D job lifecycle: scaffold, run, status, cancel, import |
 | `cae_surrogate_advisor/cae_runtime.py` | subprocess, library probe, compact and validation helpers |
 | `cae_surrogate_advisor/cae_discovery.py` | configurable PhysicsNeMo skill-version lookup |
 | `scripts/route_fits/` | per-route subprocess fitters (numpy/EZyRB/PyDMD/SMT) |
@@ -143,6 +156,12 @@ For a repository checkout:
 ```bash
 pip install -r cae_surrogate_advisor/requirements.txt
 python -m cae_surrogate_advisor.cae_server
+```
+
+For a training container that does not need the MCP server:
+
+```bash
+pip install -r cae_surrogate_advisor/requirements-core.txt
 ```
 
 For a package install:
@@ -166,7 +185,9 @@ python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py
 
 CI runs compile, pyflakes, ruff and mypy over the whole package on Python
 3.10-3.13 for Linux and Windows. A separate Ubuntu adapter job installs
-TensorFlow so TFRecord coverage is not skipped.
+TensorFlow so TFRecord coverage is not skipped, and an Ubuntu `no mcp` job
+installs only the core requirements plus CPU torch, asserts the MCP SDK is
+absent, and runs the full suite to cover the Route D direct-call contract.
 
 ## License
 

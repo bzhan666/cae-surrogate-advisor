@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.19.0
+  version: 0.20.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -40,6 +40,7 @@ tools instead of recreating commands:
 | `scaffold_training` | write a Route D job directory; never start training |
 | `run_training` | explicitly start a scaffolded Route D job (asynchronous) |
 | `job_status` | poll a Route D job and read its log tail |
+| `cancel_training` | stop a running Route D job and mark it cancelled |
 | `import_fit_result` | package a finished Route D checkpoint as `neural_operator` |
 | `fit_surrogate` | fit routes A/B/C/E from a dataset directory and export |
 | `export_surrogate` | package an existing fit result; optional ONNX/PyTorch graphs |
@@ -47,6 +48,11 @@ tools instead of recreating commands:
 All MCP tools default to **compact output** for token efficiency. Pass
 `response_format="report"` only when a failure needs diagnosis or the user
 asks for raw evidence.
+
+The same Route D functions are importable without the MCP SDK for training
+containers and scripts: direct module calls return `{"error": ...}` dicts,
+while MCP calls adapt them to `ToolError`. See `HANDOFF.md` for the contract
+and the per-platform detach behaviour.
 
 For routes A/B/C/E, `plan_training` returns `commands.mcp`, a ready
 `fit_surrogate` call, plus `executable: true` and `reference_tutorials`.

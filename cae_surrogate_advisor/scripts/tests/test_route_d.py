@@ -1,0 +1,314 @@
+"""Route D job lifecycle checks.
+
+The module-level contract is a plain dict (``{"error": ...}`` on failure);
+the MCP wrapper turns that into ``ToolError``.  Both paths are exercised.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import time
+
+from smoke_lib import cae_runtime, mcp_mod
+
+from cae_surrogate_advisor import cae_route_d as route_d
+
+ROUTE_D_ENTRY = '''import json
+from pathlib import Path
+
+
+def build_model():
+    import torch
+    return torch.nn.Linear(2, 1)
+
+
+def run(config):
+    import torch
+    job = Path(config["job_dir"])
+    model = build_model()
+    with torch.no_grad():
+        model.weight.copy_(torch.tensor([[1.0, -2.0]]))
+        model.bias.copy_(torch.tensor([0.5]))
+    torch.save(model.state_dict(), job / "checkpoint.pt")
+    architecture = {
+        "schema_version": "1.0",
+        "architecture": "custom",
+        "builder": "train_entry:build_model",
+        "builder_file": str(Path(__file__).resolve()),
+        "input_schema": {"x": {"shape": [1, 2], "dtype": "float32"}},
+        "output_schema": {"y": {"shape": [1, 1], "dtype": "float32"}},
+        "input_ranges": {"x": [-10.0, 10.0]},
+        "example_input": {"x": [[0.0, 0.0]]},
+    }
+    (job / "architecture.json").write_text(
+        json.dumps(architecture), encoding="utf8"
+    )
+    (job / "metrics.json").write_text(
+        json.dumps({"deployable": True, "max_rel_l2": 0.01}), encoding="utf8"
+    )
+'''
+
+SLOW_ENTRY = '''import time
+from pathlib import Path
+
+
+def run(config):
+    Path(config["job_dir"], "started.txt").write_text("started", encoding="utf8")
+    time.sleep(60)
+'''
+
+
+def _wait_until(predicate, timeout=30.0, interval=0.2):
+    deadline = time.time() + timeout
+    value = predicate()
+    while not value and time.time() < deadline:
+        time.sleep(interval)
+        value = predicate()
+    return value
+
+
+def run(ctx):
+    work = ctx.work
+    fx = ctx.fx
+    check = ctx.check
+
+    have_torch = cae_runtime.installed("torch")
+    entry_text = ROUTE_D_ENTRY if have_torch else SLOW_ENTRY
+    route_d_entry = work / "train_entry.py"
+    route_d_entry.write_text(entry_text, encoding="utf8")
+
+    torch_before_route_d = "torch" in sys.modules
+    route_d_dir = work / "route_d_job"
+    scaffold = route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(route_d_dir),
+        architecture="custom", training_entrypoint=str(route_d_entry),
+    )
+    scaffold_job = (
+        json.loads((route_d_dir / "job.json").read_text(encoding="utf-8-sig"))
+        if (route_d_dir / "job.json").is_file() else {}
+    )
+    check("route d scaffold writes a runnable job",
+          scaffold.get("status") == "scaffolded"
+          and scaffold.get("executable") is True
+          and scaffold_job.get("status") == "scaffolded"
+          and (route_d_dir / "config.json").is_file()
+          and (route_d_dir / "train.py").is_file())
+
+    stale_result = route_d_dir / "result.json"
+    stale_result.write_text(json.dumps({"status": "stale"}), encoding="utf8")
+    launched = route_d.run_training(str(route_d_dir))
+    launched_job = json.loads(
+        (route_d_dir / "job.json").read_text(encoding="utf-8-sig")
+    )
+    check("route d run_training starts asynchronously",
+          launched.get("status") == "running"
+          and isinstance(launched.get("pid"), int)
+          and launched.get("pid_create_time")
+          and ("torch" in sys.modules) == torch_before_route_d
+          and not stale_result.exists()
+          and launched_job.get("detach", {}).get("mode"))
+    state = _wait_until(
+        lambda: (lambda s: s if s.get("status") != "running" else None)(
+            route_d.job_status(str(route_d_dir))
+        )
+    ) or route_d.job_status(str(route_d_dir))
+    check("route d job completes and reports a result",
+          state.get("status") in ("completed", "not_deployable")
+          and state.get("returncode") == 0
+          and state.get("result", {}).get("deployable") is True,
+          json.dumps(state.get("result", {}))[:200])
+
+    route_d_package = work / "surrogate_package_route_d"
+    imported = route_d.import_fit_result(
+        str(route_d_dir), output=str(route_d_package)
+    )
+    manifest = json.loads(
+        (route_d_package / "metadata" / "manifest.json").read_text(
+            encoding="utf-8-sig"
+        )
+    ) if (route_d_package / "metadata" / "manifest.json").is_file() else {}
+    checkpoint = route_d_package / "model" / "checkpoint.pt"
+    checkpoint_sha = (
+        hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+        if checkpoint.is_file() else ""
+    )
+    pt_export = manifest.get("exports", {}).get("pt", {})
+    check("route d manifest exports.pt carries provenance",
+          pt_export.get("status") == "source"
+          and pt_export.get("path") == "model/checkpoint.pt"
+          and bool(pt_export.get("sha256"))
+          and pt_export.get("sha256") == checkpoint_sha
+          and bool(pt_export.get("dtype"))
+          and pt_export.get("runtime") == "torch"
+          and pt_export.get("validation", {}).get("status") == "reported"
+          and pt_export.get("validation", {}).get("max_rel_l2") == 0.01,
+          json.dumps(pt_export)[:300])
+
+    if have_torch:
+        request = work / "route_d_request.json"
+        response = work / "route_d_response.json"
+        request.write_text(json.dumps({
+            "inputs": {"x": [[1.0, 2.0]]}, "ood_policy": "error",
+        }), encoding="utf8")
+        predict_rc, predict_out = ctx.run([
+            str(route_d_package / "inference" / "predict.py"),
+            "--package", str(route_d_package),
+            "--request", str(request),
+            "--out", str(response),
+        ])
+        prediction = (
+            json.loads(response.read_text(encoding="utf-8-sig"))
+            if response.exists() else {}
+        )
+        predicted = prediction.get("outputs", {}).get("y", [[0.0]])[0][0]
+        check("route d import + torch inference end to end",
+              imported.get("status") == "ok"
+              and imported.get("model_type") == "neural_operator"
+              and imported.get("load_verified") is True
+              and imported.get("parameter_count") == 3
+              and checkpoint.is_file()
+              and (route_d_package / "inference" / "predict.py").is_file()
+              and predict_rc == 0
+              and abs(predicted + 2.5) < 1e-5
+              and prediction.get("applicability", {}).get("status")
+                  == "in_domain",
+              json.dumps(prediction)[:300])
+        route_d_ood_request = work / "route_d_ood.json"
+        route_d_ood_request.write_text(json.dumps({
+            "inputs": {"x": [[20.0, 0.0]]}, "ood_policy": "error",
+        }), encoding="utf8")
+        ood_rc, ood_out = ctx.run([
+            str(route_d_package / "inference" / "predict.py"),
+            "--package", str(route_d_package),
+            "--request", str(route_d_ood_request),
+            "--out", str(work / "route_d_ood_response.json"),
+        ])
+        check("route d inference rejects out-of-domain inputs",
+              ood_rc != 0 and "outside" in ood_out)
+    else:
+        check("route d import reports the missing torch runtime",
+              imported.get("status") == "error"
+              and "torch" in imported.get("missing_libraries", []))
+    check("route d keeps torch out of the MCP process",
+          ("torch" in sys.modules) == torch_before_route_d)
+
+    missing_job = route_d.import_fit_result(
+        str(work / "not_a_job"), output=str(work / "unused_package")
+    )
+    check("route d import rejects a missing job",
+          "job not found" in str(missing_job.get("error", ""))
+          and "returncode" not in missing_job)
+
+    no_entry_job = work / "route_d_no_entry"
+    scaffold_none = route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(no_entry_job)
+    )
+    run_error = route_d.run_training(str(no_entry_job))
+    check("route d run_training refuses a job without entrypoint",
+          scaffold_none.get("executable") is False
+          and "no training entrypoint" in str(run_error.get("error", "")))
+    entry_error = route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]),
+        output=str(work / "route_d_bad_entry"),
+        training_entrypoint=str(work / "missing_entry.py"),
+    )
+    check("route d scaffold rejects a missing entrypoint file",
+          "entrypoint not found" in str(entry_error.get("error", "")))
+    status_error = route_d.job_status(str(work / "not_a_job"))
+    check("route d job_status rejects a missing job",
+          "job not found" in str(status_error.get("error", "")))
+
+    if mcp_mod.mcp is not None:
+        tool_error = ""
+        try:
+            mcp_mod.scaffold_training(
+                data_dir=str(fx["route_b_lowrank"]),
+                output=str(work / "route_d_tool_error"),
+                training_entrypoint=str(work / "missing_entry.py"),
+            )
+        except Exception as exc:
+            tool_error = str(exc)
+        check("route d MCP wrapper turns contract errors into ToolError",
+              "entrypoint not found" in tool_error)
+
+    reused = work / "route_d_pid_reuse"
+    shutil.copytree(route_d_dir, reused)
+    (reused / "result.json").unlink(missing_ok=True)
+    job_path = reused / "job.json"
+    job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    job.update({
+        "status": "running",
+        "pid": os.getpid(),
+        "pid_create_time": 12345,
+        "returncode": None,
+        "finished_at": None,
+    })
+    job_path.write_text(json.dumps(job), encoding="utf8")
+    reused_state = route_d.job_status(str(reused))
+    check("route d job_status rejects a reused pid",
+          reused_state.get("status") == "failed"
+          and reused_state.get("alive") is False,
+          json.dumps(reused_state)[:200])
+
+    slow_entry = work / "train_entry_slow.py"
+    slow_entry.write_text(SLOW_ENTRY, encoding="utf8")
+    cancel_dir = work / "route_d_cancel"
+    route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(cancel_dir),
+        architecture="custom", training_entrypoint=str(slow_entry),
+    )
+    (cancel_dir / "result.json").write_text(
+        json.dumps({"status": "stale"}), encoding="utf8"
+    )
+    route_d.run_training(str(cancel_dir))
+    started = _wait_until(
+        lambda: (cancel_dir / "started.txt").is_file()
+        and route_d.job_status(str(cancel_dir)).get("alive") is True
+    )
+    cancelled = route_d.cancel_training(str(cancel_dir), timeout=15)
+    check("route d cancel_training stops a running job",
+          bool(started)
+          and cancelled.get("status") == "cancelled"
+          and cancelled.get("alive") is False,
+          json.dumps(cancelled)[:200])
+
+    not_deployable = work / "route_d_not_deployable"
+    shutil.copytree(route_d_dir, not_deployable)
+    nd_metrics = json.loads(
+        (not_deployable / "metrics.json").read_text(encoding="utf-8-sig")
+    )
+    nd_metrics["deployable"] = False
+    (not_deployable / "metrics.json").write_text(
+        json.dumps(nd_metrics), encoding="utf8"
+    )
+    nd_result = json.loads(
+        (not_deployable / "result.json").read_text(encoding="utf-8-sig")
+    )
+    nd_result.setdefault("metrics", {})["deployable"] = False
+    (not_deployable / "result.json").write_text(
+        json.dumps(nd_result), encoding="utf8"
+    )
+    nd_job_path = not_deployable / "job.json"
+    nd_job = json.loads(nd_job_path.read_text(encoding="utf-8-sig"))
+    nd_job.setdefault("result", {})["deployable"] = False
+    nd_job_path.write_text(json.dumps(nd_job), encoding="utf8")
+    nd_imported = route_d.import_fit_result(
+        str(not_deployable), output=str(work / "surrogate_package_nd")
+    )
+    check("route d import preserves not_deployable",
+          nd_imported.get("status") == "not_deployable"
+          and nd_imported.get("deployable") is False,
+          json.dumps({
+              "status": nd_imported.get("status"),
+              "deployable": nd_imported.get("deployable"),
+          }))
+
+    routes = mcp_mod.route_feasibility()
+    check("mcp route install guidance",
+          all("install_commands" in route for route in routes.values())
+          and all("primary_packages" in route for route in routes.values())
+          and "PhysicsNeMo" in routes["D"]["primary_packages"])
+    ctx.shared["routes"] = routes

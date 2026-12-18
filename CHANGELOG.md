@@ -1,5 +1,76 @@
 # Changelog
 
+## v0.20.0 - 2026-12-18（Route D lifecycle hardening + no-mcp production path）
+
+### Added
+
+- `cancel_training(job_dir, timeout=10)`: stops a live Route D job with a
+  graceful-to-forced escalation and marks it `cancelled`; an already-exited
+  job is finalized instead of raising. The MCP server now registers twelve
+  tools.
+- Process identity for Route D jobs: `job.json` stores `pid_create_time`
+  (Windows `GetProcessTimes`, Linux `/proc/<pid>/stat` starttime), and
+  `job_status` compares it before treating a job as alive. A reused pid can
+  no longer keep a dead job `running` forever.
+- `HANDOFF.md`: the two calling contracts (direct dict vs MCP `ToolError`),
+  per-platform detach behaviour, PID/cancel semantics, the training
+  entrypoint contract and release hygiene.
+- `cae_surrogate_advisor/requirements-core.txt`: the training-container
+  dependency set (numpy/scipy/pyvista/pandas/scikit-learn) without the MCP
+  SDK. `requirements.txt` now includes it and adds `mcp`.
+- CI job `smoke-no-mcp` (Ubuntu, Python 3.11): installs the core set plus CPU
+  torch, installs the package with `--no-deps`, asserts the MCP SDK is
+  absent, and runs the full smoke suite. This mirrors the real PhysicsNeMo
+  training container, which needs torch but not the MCP SDK.
+
+### Fixed
+
+- `import_neural_operator.py` no longer writes an empty `manifest.exports`:
+  the `pt` entry records `status: "source"`, the checkpoint SHA-256, tensor
+  dtype, the reported validation (`max_rel_l2` from `metrics.json`) and
+  `runtime: "torch"`. The importer still verifies checkpoint load and a
+  forward smoke test.
+- `run_training` removes a stale `result.json` before starting, so a failed
+  retry cannot inherit a previous success.
+- `import_fit_result` propagates `deployable: false` from the job result;
+  `status: "not_deployable"` now arrives with `deployable: false` instead of
+  an ambiguous payload.
+- `env_probe` probes torch in a subprocess. The MCP process no longer pays
+  the torch/CUDA load cost (GB-scale in a training container) just to report
+  GPU availability.
+- Windows Route D jobs try `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`
+  first and fall back to `DETACHED_PROCESS`, then
+  `CREATE_NEW_PROCESS_GROUP`; `job.json` records the mode that was actually
+  used and whether the child survives agent exit.
+- Route D contract tests no longer assume the MCP SDK: direct module calls
+  assert the dict contract, and the `ToolError` adaptation has its own
+  SDK-conditional check. One missing-library assertion read only the error
+  text; it now serializes the structured payload so the direct path is
+  covered too.
+
+### Changed
+
+- The single ~1900-line smoke suite is split into per-area modules
+  (`test_g0`, `test_route_fits`, `test_g1_geometry`, `test_route_fits_dynamic`,
+  `test_g1_mcp`, `test_adapters`, `test_planning`, `test_route_d`,
+  `test_mcp_contracts`, `test_geometry`) with shared setup in `smoke_lib.py`.
+  `run_smoke_tests.py` is now a thin orchestrator.
+- `cae_route_d.py` documents the two calling contracts and the platform
+  process model in its module docstring.
+
+### Verified
+
+- Windows full regression: **140/140 PASS**, no skips (Route D scaffold ->
+  async run -> status -> import -> torch inference, stale-result removal,
+  pid reuse, cancel, `not_deployable` propagation, manifest `exports.pt`,
+  `env_probe` subprocess contract).
+- Local no-mcp simulation (MCP SDK shadowed with an `ImportError` package):
+  **138/138 PASS**, one expected skip for server registration. Direct calls
+  return error dicts and the MCP process stays torch-free.
+- G1 and the linearity gate are untouched in this version; the synthetic G1
+  gates pass. The historical real-data box-boom baseline (max per-field
+  relL2 `1.983e-06`, EXACT) is unchanged by construction.
+
 ## v0.19.0 - 2026-12-18（CRM field-data feedback + Route D execution layer）
 
 ### Added

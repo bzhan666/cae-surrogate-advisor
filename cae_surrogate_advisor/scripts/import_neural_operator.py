@@ -209,6 +209,13 @@ def _describe(value: Any) -> Any:
     return {"type": type(value).__name__}
 
 
+def _checkpoint_dtype(torch, state: dict) -> str | None:
+    for value in state.values():
+        if isinstance(value, torch.Tensor):
+            return str(value.dtype).replace("torch.", "")
+    return None
+
+
 def _forward_smoke(torch, model, arch: dict) -> dict:
     example = arch.get("example_input")
     if not isinstance(example, dict) or not example:
@@ -252,6 +259,7 @@ def _write_metadata(
     selected: dict,
     metrics: dict,
     result: dict,
+    exports: dict,
 ) -> None:
     metadata = package_dir / "metadata"
     metadata.mkdir(parents=True, exist_ok=True)
@@ -325,7 +333,7 @@ def _write_metadata(
             "input_format": "JSON: {inputs:{name:[values]}, ood_policy?:\"clamp\"|\"error\"}",
             "output_format": "JSON",
         },
-        "exports": {},
+        "exports": exports,
     }
     _json(metadata / "manifest.json", manifest)
     validation = package_dir / "validation"
@@ -385,6 +393,23 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     _load_state(model, state)
     parameter_count = int(sum(parameter.numel() for parameter in model.parameters()))
     forward = _forward_smoke(torch, model, arch)
+    exports = {
+        "pt": {
+            "status": "source",
+            "path": "model/checkpoint.pt",
+            "sha256": _sha256(checkpoint),
+            "dtype": _checkpoint_dtype(torch, state),
+            "validation": {
+                "status": "reported",
+                "max_rel_l2": metrics.get("max_rel_l2"),
+                "note": (
+                    "metrics reported by the training entrypoint; the "
+                    "importer verifies checkpoint load and forward smoke"
+                ),
+            },
+            "runtime": "torch",
+        }
+    }
 
     package_dir = output_dir.expanduser().resolve()
     model_dir = package_dir / "model"
@@ -421,7 +446,10 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     }
     _json(model_dir / "selected_model.json", selected)
     _write_inference(package_dir)
-    _write_metadata(package_dir, job_dir, config, normalized_arch, selected, metrics, result)
+    _write_metadata(
+        package_dir, job_dir, config, normalized_arch, selected, metrics,
+        result, exports,
+    )
     status = "not_deployable" if metrics.get("deployable") is False else "ok"
     return {
         "status": status,
@@ -432,9 +460,7 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
         "parameter_count": parameter_count,
         "forward_smoke": forward,
         "validation": _finite(metrics),
-        "exports": {
-            "pt": {"status": "ok", "path": "model/checkpoint.pt"},
-        },
+        "exports": exports,
         "builder": normalized_arch["builder"],
         "builder_file": bool(builder_file),
         "torch_version": str(torch.__version__),

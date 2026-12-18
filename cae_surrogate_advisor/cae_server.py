@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import csv
-import importlib.util
+import functools
 import json
 import platform
 import re
@@ -13,18 +13,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import __version__ as package_version
+from . import cae_route_d as _route_d
 from . import cae_runtime
 from .cae_detection import adapter_format as _adapter_format
 from .cae_detection import detect as _detect
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
 from .cae_fitting import fit_surrogate
 from .cae_planning import plan_training_impl as _plan_training_impl
-from .cae_route_d import (
-    import_fit_result,
-    job_status,
-    run_training,
-    scaffold_training,
-)
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_ARCHITECTURE,
@@ -75,6 +70,29 @@ except ImportError:
 mcp = _ServerClass("cae-surrogate-advisor", version=__version__) if _ServerClass else None
 
 
+def _route_d_tool(fn):
+    """Adapt Route D's plain dict contract to the MCP ToolError channel."""
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict:
+        result = fn(*args, **kwargs)
+        if isinstance(result, dict) and result.get("error"):
+            details = {
+                key: value for key, value in result.items() if key != "error"
+            }
+            return cae_runtime.cae_runtime_validation_error(
+                str(result["error"]), **details
+            )
+        return result
+    return wrapper
+
+
+scaffold_training = _route_d_tool(_route_d.scaffold_training)
+run_training = _route_d_tool(_route_d.run_training)
+job_status = _route_d_tool(_route_d.job_status)
+import_fit_result = _route_d_tool(_route_d.import_fit_result)
+cancel_training = _route_d_tool(_route_d.cancel_training)
+
+
 # --------------------------------------------------------------------------
 def env_probe(
     response_format: Literal["compact", "report"] = "compact",
@@ -86,23 +104,40 @@ def env_probe(
     routes = route_feasibility()
 
     gpu = None
-    spec = importlib.util.find_spec("torch")
-    if spec:
+    probe = (
+        "import importlib.util, json\n"
+        "spec = importlib.util.find_spec('torch')\n"
+        "if spec is None:\n"
+        "    print(json.dumps({'status': 'missing'}))\n"
+        "else:\n"
+        "    import torch\n"
+        "    cuda = bool(torch.cuda.is_available())\n"
+        "    print(json.dumps({'status': 'ok', 'cuda': cuda, "
+        "'device': (torch.cuda.get_device_name(0) if cuda else None), "
+        "'vram_gb': (round(torch.cuda.get_device_properties(0).total_memory "
+        "/ 1e9, 1) if cuda else None)}))\n"
+    )
+    returncode, stdout, stderr = cae_runtime.cae_runtime_run(
+        [sys.executable, "-c", probe], timeout=120
+    )
+    parsed: dict[str, Any] = {}
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if lines:
         try:
-            import torch
-            gpu = {
-                "cuda": torch.cuda.is_available(),
-                "device": (
-                    torch.cuda.get_device_name(0)
-                    if torch.cuda.is_available() else None
-                ),
-                "vram_gb": (
-                    round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
-                    if torch.cuda.is_available() else None
-                ),
-            }
-        except Exception as exc:
-            gpu = {"error": str(exc)}
+            value = json.loads(lines[-1])
+            if isinstance(value, dict):
+                parsed = value
+        except json.JSONDecodeError:
+            parsed = {}
+    if parsed.get("status") == "missing":
+        gpu = None
+    elif parsed.get("status") == "ok":
+        gpu = {key: value for key, value in parsed.items() if key != "status"}
+    else:
+        gpu = {
+            "error": cae_runtime.combine_output(stdout, stderr)[-1000:]
+            or f"torch probe exited with {returncode}"
+        }
 
     solvers = {}
     for label, bins in {
@@ -772,7 +807,7 @@ def export_surrogate(
 TOOLS = [
     env_probe, g0_audit, g1_linearity, convert_format,
     plan_training, scaffold_training, run_training, job_status,
-    import_fit_result, fit_surrogate, export_surrogate,
+    import_fit_result, cancel_training, fit_surrogate, export_surrogate,
 ]
 
 if mcp is not None:
