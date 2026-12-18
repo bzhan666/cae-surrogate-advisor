@@ -68,7 +68,7 @@ def export_lti(result: dict, output_dir: Path) -> dict:
     # Verify that the continuous state-space reproduces the identified step basis.
     dt = 0.01 * min(row["tau"] for row in rows)
     steps = int(4.0 * max(row["tau"] for row in rows) / dt) + 1
-    x = np.zeros(n_state)
+    x: np.ndarray = np.zeros(n_state)
     simulated = np.zeros((steps, n_output))
     times = np.arange(steps) * dt
     u = np.ones(n_input)

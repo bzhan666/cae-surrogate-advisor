@@ -61,6 +61,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r cae_surrogate_advisor/requirements.txt
           python -m pip install "tensorflow-cpu>=2.16,<3.0"
+          python -m pip install "onnx>=1.16,<2.0" "onnxruntime>=1.17,<2.0"
 
       - name: Full adapter smoke suite
         run: python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py --workdir "${{ runner.temp }}/cae_smoke_adapters"

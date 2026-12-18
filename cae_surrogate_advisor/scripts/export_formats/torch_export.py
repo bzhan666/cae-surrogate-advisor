@@ -83,7 +83,7 @@ def _lti_arrays(model: dict, npz: np.lib.npyio.NpzFile) -> dict[str, np.ndarray]
 
 
 def _lpv_arrays(model: dict, npz: np.lib.npyio.NpzFile) -> dict[str, np.ndarray]:
-    arrays = {
+    arrays: dict[str, np.ndarray] = {
         "time": np.asarray(npz["time"], dtype=float).reshape(-1),
         "schedule_time": np.asarray(npz["schedule_time"], dtype=float).reshape(-1),
         "schedule_value": np.asarray(npz["schedule_value"], dtype=float).reshape(-1),

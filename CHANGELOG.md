@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.20.2 - 2026-12-18（CI 兼容性补丁）
+
+### Fixed
+
+- `export_formats/torch_model.py` is skipped by the package-member import
+  sweep when torch is absent. It is the standalone `predict.py` copied into
+  torch exports and intentionally exits at import with a clear
+  `torch unavailable` message; importing it inside the smoke runner aborted
+  the whole suite on CI machines without torch. With torch installed it is
+  still imported and checked.
+- numpy 2.2 / Python 3.10 typing: `export_rom_model.py` annotates the LTI
+  state as a broad `np.ndarray`, and `torch_export._lpv_arrays` annotates
+  its accumulator as `dict[str, np.ndarray]`, so assigning a generic ndarray
+  no longer fails the type check under the numpy 2.2 stubs.
+- The adapters CI job installs `onnx` and `onnxruntime`; the ONNX contract
+  checks are part of that job's full adapter coverage.
+
+### Verified
+
+- mypy 1.20.2 with numpy 2.2.6 and with numpy 2.4.6: **61 source files, no
+  issues**; ruff, pyflakes and compileall clean.
+- Windows full regression: **142/142 PASS**.
+
 ## v0.20.1 - 2026-12-18（CI 修复补丁）
 
 ### Fixed

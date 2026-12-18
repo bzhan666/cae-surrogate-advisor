@@ -89,6 +89,11 @@ def run(ctx):
         and "tests" not in path.parts
         # standalone torch runtime copied into delivered packages
         and "neural_operator_inference" not in path.parts
+        # same role: predict.py requires torch by design and exits at import
+        and (
+            path.name != "torch_model.py"
+            or importlib.util.find_spec("torch") is not None
+        )
     )
     script_modules = [
         importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
