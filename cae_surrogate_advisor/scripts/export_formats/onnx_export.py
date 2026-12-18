@@ -52,7 +52,13 @@ except ImportError:
     from contract import load_fit_result  # type: ignore[no-redef]
 
 
-_DTYPES = {"float32": TensorProto.FLOAT, "float64": TensorProto.DOUBLE}
+# Built lazily-safe: the module must import without onnx (export() reports
+# "onnx unavailable" instead of the import crashing).
+_DTYPES: dict[str, Any] = (
+    {"float32": TensorProto.FLOAT, "float64": TensorProto.DOUBLE}
+    if TensorProto is not None
+    else {}
+)
 _THRESHOLDS = {"float64": 1.0e-8, "float32": 1.0e-4}
 
 
@@ -112,10 +118,10 @@ def _static_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     active_std = np.asarray(npz["mu_std"], dtype=float).reshape(1, -1)[0, active].reshape(1, -1)
     nodes: list = []
     reshaped = []
-    for index in active:
-        input_name, node_name = input_names[index], f"active_{index}_2d"
-        nodes.append(_constant(f"active_{index}_shape", np.asarray([-1, 1]), "int64"))
-        nodes.append(helper.make_node("Reshape", [input_name, f"active_{index}_shape"], [node_name]))
+    for position in active:
+        input_name, node_name = input_names[position], f"active_{position}_2d"
+        nodes.append(_constant(f"active_{position}_shape", np.asarray([-1, 1]), "int64"))
+        nodes.append(helper.make_node("Reshape", [input_name, f"active_{position}_shape"], [node_name]))
         reshaped.append(node_name)
     nodes.append(helper.make_node("Concat", reshaped, ["active_raw"], axis=1))
     nodes.append(helper.make_node("Sub", ["active_raw", "active_mean"], ["centered"]))

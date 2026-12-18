@@ -89,14 +89,16 @@ def rollout_arx(
             (values[:, known] < lower[known]) | (values[:, known] > upper[known]),
             axis=1,
         )
-        for index in np.flatnonzero(known):
-            values[:, index] = np.clip(values[:, index], lower[index], upper[index])
+        for known_index in np.flatnonzero(known):
+            values[:, known_index] = np.clip(
+                values[:, known_index], lower[known_index], upper[known_index]
+            )
     applicability = {
         "status": "in_domain" if not np.any(outside) else "out_of_domain",
         "policy": "clamp_and_flag",
         "input_ranges": {
-            name: [lower[index], upper[index]]
-            for index, name in enumerate(input_names) if known[index]
+            name: [lower[position], upper[position]]
+            for position, name in enumerate(input_names) if known[position]
         },
         "outside_steps": int(np.sum(outside)),
         "outside_fraction": float(np.mean(outside)) if n_steps else 0.0,

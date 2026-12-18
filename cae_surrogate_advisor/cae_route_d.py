@@ -287,15 +287,26 @@ def _pid_exists(pid: int) -> bool:
             return code.value == 259
         finally:
             kernel32.CloseHandle(handle)
-    try:
-        import os
+    return _posix_pid_exists(pid)
 
+
+def _posix_pid_exists(pid: int) -> bool:
+    try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    # A direct child that exited without a wait() is a zombie: kill(pid, 0)
+    # still succeeds, so reap it here and report it as gone. A pid that is
+    # not our child (the server restarted) raises ChildProcessError and keeps
+    # the kill() verdict.
+    try:
+        # typeshed omits WNOHANG on Windows, where this branch never runs.
+        waited, _ = os.waitpid(pid, getattr(os, "WNOHANG", 1))
+    except ChildProcessError:
+        waited = 0
+    return waited != pid
 
 
 def _process_create_time(pid: int) -> int | None:

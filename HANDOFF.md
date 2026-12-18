@@ -81,6 +81,11 @@ Setuptools never prunes `build/`. Before cutting a release, delete `build/`,
 `dist/` and `*.egg-info/`, or build from a clean `git archive`; otherwise
 modules removed in an earlier version are packaged next to the current ones.
 
+CI type-checks with the newest mypy and numpy, not the lower bounds in the
+requirements files. Run the same check in a scratch environment
+(`python -m pip install --upgrade mypy numpy`) before pushing, so a new
+typeshed release does not surface for the first time in CI.
+
 ## Not in scope
 
 DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are

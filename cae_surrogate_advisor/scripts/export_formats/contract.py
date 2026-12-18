@@ -182,4 +182,5 @@ def write_fit_result(
     json_path.parent.mkdir(parents=True, exist_ok=True)
     array_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.write_text(json.dumps(model, indent=2, allow_nan=False), encoding="utf8")
-    np.savez_compressed(array_path, **arrays)
+    payload: dict[str, Any] = dict(arrays)
+    np.savez_compressed(array_path, **payload)

@@ -1,6 +1,8 @@
 """Training plan and command guard checks."""
 from __future__ import annotations
 
+import json
+
 from smoke_lib import (
     mcp_mod,
 )
@@ -43,14 +45,48 @@ def run(ctx):
           and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
     series_dir = str(fx["parametric_series"])
     plan_field = mcp_mod.plan_training(
-        series_dir, route="AUTO", task_intent="field"
+        series_dir, route="AUTO", task_intent="field",
+        response_format="report",
     )
     check("mcp plan field intent routes parametric series to D",
           plan_field.get("route") == "D"
           and plan_field.get("task_intent") == "field"
           and plan_field.get("intent_assumed") is False
           and plan_field.get("intent_routing", {}).get("route_serves_intent") is True
-          and "physicsnemo-discover" in plan_field.get("intent_routing", {}).get("gate", ""))
+          and "physicsnemo-discover" in plan_field.get("intent_routing", {}).get("gate", "")
+          and plan_field.get("auto_route_info", {}).get("feasible")
+          == plan_field.get("route_availability", {}).get("feasible"),
+          json.dumps(plan_field.get("auto_route_info", {}))[:200])
+
+    # The recommendation is a property of the data: with every route reported
+    # infeasible, AUTO still names Route D and the plan carries the install
+    # commands instead of refusing to recommend anything.
+    from unittest import mock
+
+    import cae_surrogate_advisor.cae_planning as planning
+
+    offline = {
+        route: {
+            **info,
+            "feasible": False,
+            "install_commands": [f"pip install stub-{route.lower()}"],
+        }
+        for route, info in planning.route_feasibility().items()
+    }
+    with mock.patch.object(planning, "route_feasibility", lambda: offline):
+        plan_offline = mcp_mod.plan_training(
+            series_dir, route="AUTO", task_intent="field",
+            response_format="report",
+        )
+    check("mcp plan keeps the data-driven route when nothing is installed",
+          plan_offline.get("route") == "D"
+          and plan_offline.get("auto_route_info", {}).get("feasible") is False
+          and plan_offline.get("route_availability", {}).get("feasible") is False
+          and any("pip install stub-d" in gap
+                  for gap in plan_offline.get("gaps", []))
+          and "data-driven" in plan_offline.get("auto_route_info", {}).get(
+              "reason", ""),
+          json.dumps(plan_offline.get("auto_route_info", {}))[:200])
     plan_scalar = mcp_mod.plan_training(
         series_dir, route="AUTO", task_intent="scalar"
     )

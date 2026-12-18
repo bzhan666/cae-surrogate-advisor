@@ -502,6 +502,13 @@ def _kind_routes(kind: str, task_intent: str) -> list[str]:
 
 
 def auto_route(g1_config: str, task_intent: str = "") -> dict:
+    """Recommend a route from the data layout, then by what is runnable here.
+
+    Feasible routes win in kind-priority order. When nothing is runnable on
+    this machine the recommendation still names the data-driven route and
+    reports ``feasible: False``: which algorithm fits the data must not
+    depend on what happens to be installed.
+    """
     feasibility = route_feasibility()
     raw_path = Path(g1_config).expanduser()
     discover_hint = (
@@ -520,8 +527,10 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
             if task_intent:
                 reason = f"{route_reason}; no route serves task_intent={task_intent!r}"
             return {"route": None, "kind": kind, "reason": reason}
+        missing_installs: list[str] = []
         for route in routes_for_kind:
-            if feasibility[route]["feasible"]:
+            availability = feasibility[route]
+            if availability["feasible"]:
                 reason = (
                     route_reason + discover_hint
                     if route == "D"
@@ -531,13 +540,22 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                     "route": route,
                     "kind": kind,
                     "candidate_routes": routes_for_kind,
+                    "feasible": True,
                     "reason": reason,
                 }
+            missing_installs.extend(availability["install_commands"])
+        first = routes_for_kind[0]
         return {
-            "route": None,
+            "route": first,
             "kind": kind,
             "candidate_routes": routes_for_kind,
-            "reason": f"{kind} detected but no matching route is feasible",
+            "feasible": False,
+            "reason": (
+                f"{route_reason}; {first} is the data-driven route but no "
+                f"candidate ({', '.join(routes_for_kind)}) is runnable here "
+                "until installed: "
+                + "; ".join(dict.fromkeys(missing_installs))
+            ),
         }
 
     if raw_path.is_dir() or (

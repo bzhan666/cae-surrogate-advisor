@@ -253,6 +253,32 @@ def run(ctx):
           and reused_state.get("alive") is False,
           json.dumps(reused_state)[:200])
 
+    # The POSIX probe only runs in Linux training containers, so drive it
+    # directly: an exited direct child is a zombie until reaped and must not
+    # count as alive, or job_status would poll "running" forever.
+    from unittest import mock
+
+    def posix_probe(waitpid):
+        def kill_ok(pid, sig):
+            return None
+
+        with (
+            mock.patch.object(route_d.os, "kill", kill_ok),
+            mock.patch.object(route_d.os, "waitpid", waitpid),
+        ):
+            return route_d._posix_pid_exists(4242)
+
+    def not_a_child(pid, flags):
+        raise ChildProcessError
+
+    zombie = posix_probe(lambda pid, flags: (pid, 0))
+    running = posix_probe(lambda pid, flags: (0, 0))
+    foreign = posix_probe(not_a_child)
+    check("route d posix liveness reaps an exited child",
+          zombie is False and running is True and foreign is True,
+          json.dumps({"zombie": zombie, "running": running,
+                      "foreign": foreign}))
+
     slow_entry = work / "train_entry_slow.py"
     slow_entry.write_text(SLOW_ENTRY, encoding="utf8")
     cancel_dir = work / "route_d_cancel"

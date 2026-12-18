@@ -1,5 +1,52 @@
 # Changelog
 
+## v0.20.1 - 2026-12-18（CI 修复补丁）
+
+### Fixed
+
+- Route D POSIX liveness no longer treats a zombie child as alive. On Linux
+  `os.kill(pid, 0)` still succeeds for an exited child that has not been
+  waited on, so `_posix_pid_exists` now reaps it with
+  `os.waitpid(pid, WNOHANG)` before reporting the verdict; a pid that is not
+  our child (server restarted) keeps the `kill()` answer. Jobs therefore
+  finalize after completion or cancellation instead of polling `running`.
+- `export_formats/onnx_export.py` imports when the optional `onnx` package
+  is absent: `_DTYPES` stays empty and `export()` returns
+  `status: "skipped"` with `onnx unavailable`. Previously the module-level
+  `_DTYPES` crashed on `TensorProto.FLOAT`.
+- mypy 1.20 / numpy 2.4 compatibility: `importlib.util` is imported
+  explicitly in `import_neural_operator.py` and two test modules, loop
+  variables narrowed by `np.flatnonzero` are renamed in `cae_arx.py` and
+  `onnx_export.py`, and `contract.py` passes a `dict[str, Any]` to
+  `np.savez_compressed`.
+- Planning contract tests that inspect `route_availability` now request
+  `response_format="report"`; the compact response does not carry that key.
+
+### Changed
+
+- `auto_route` no longer returns `route: None` when every candidate route is
+  unrunnable on the current machine. It returns the data-driven first choice
+  with `feasible: false` and the install commands in `reason`, so a plan can
+  still be produced before PhysicsNeMo (or another optional stack) is
+  installed. Feasible routes still win in the same priority order. Callers
+  that used `route is None` as "cannot route" must check `feasible` instead.
+
+### Added
+
+- Route D contract check `posix liveness reaps an exited child` covering
+  zombie, running and foreign-pid probes.
+- Planning contract check `mcp plan keeps the data-driven route when nothing
+  is installed`.
+
+### Verified
+
+- Windows full regression: **142/142 PASS**; local no-mcp simulation
+  **140/140 PASS** with one expected skip for server registration.
+- CI-version type check (mypy 1.20.2 + numpy 2.4.6): **61 source files, no
+  issues**; ruff, pyflakes and compileall clean.
+- No-onnx import: `export_formats.onnx_export` imports and `export()`
+  returns `skipped / onnx unavailable`.
+
 ## v0.20.0 - 2026-12-18（Route D lifecycle hardening + no-mcp production path）
 
 ### Added
