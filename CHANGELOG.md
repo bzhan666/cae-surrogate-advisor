@@ -55,6 +55,10 @@
   leading-id CSV, response-surface guidance, DMD rank semantics,
   `not_deployable`).
 - `ruff`, `mypy` (45 source files) and `pyflakes` pass.
+- A wheel built from a clean `git archive` installs with all seven tools,
+  imports the exporter as a package member, resolves `scripts_dir()` inside
+  `site-packages`, and answers the CRM-style directory probe
+  (`field -> D`, `scalar -> E`, default `scalar` + `intent_assumed`).
 
 ## v0.17.0 - 2026-12-17（package-member exporters, fitting split, canonical validation）
 
