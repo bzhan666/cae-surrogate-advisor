@@ -152,6 +152,28 @@ def run(ctx):
     finally:
         mcp_mod._GPU_PROBE_CACHE.clear()
 
+    error_calls = {"n": 0}
+
+    def failing_run(args, timeout=None):
+        error_calls["n"] += 1
+        return (1, "", "probe boom")
+
+    try:
+        with mock.patch.object(
+            mcp_mod.cae_runtime, "cae_runtime_run", failing_run
+        ):
+            first_failed = mcp_mod.env_probe("compact")
+            second_failed = mcp_mod.env_probe("compact")
+        check("env_probe does not cache a failed GPU probe",
+              "error" in (first_failed.get("gpu") or {})
+              and "error" in (second_failed.get("gpu") or {})
+              and error_calls["n"] == 2
+              and "value" not in mcp_mod._GPU_PROBE_CACHE,
+              json.dumps({"calls": error_calls,
+                          "cache": mcp_mod._GPU_PROBE_CACHE})[:200])
+    finally:
+        mcp_mod._GPU_PROBE_CACHE.clear()
+
     rc, out = run([lin, "--config", cfg["linear"], "--audit"])
     check("audit", rc == 0 and "audit-only mode" in out and "numeric rank" in out)
 

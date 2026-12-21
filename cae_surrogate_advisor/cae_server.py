@@ -132,7 +132,9 @@ def _probe_gpu() -> dict[str, Any] | None:
     elif parsed.get("status") == "ok":
         gpu = {key: value for key, value in parsed.items() if key != "status"}
     else:
-        gpu = {
+        # A failed probe is exactly the case worth retrying: timeouts and
+        # killed subprocesses must not be cached until the server restarts.
+        return {
             "error": cae_runtime.combine_output(stdout, stderr)[-1000:]
             or f"torch probe exited with {returncode}"
         }

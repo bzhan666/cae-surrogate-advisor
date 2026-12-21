@@ -58,6 +58,11 @@ exited before the stamp could be read) cannot be told from a recycled pid, so
 is never observed by this process, so `job_status` / `cancel_training` report
 `returncode: null` for it rather than inventing 0 or 1.
 
+`run_training` applies the same rule: when a job says `running` but the
+process is gone, it finalizes that attempt with `returncode: null` and starts
+a new one in the same call, returning the new pid with
+`note: "previous process was gone; restarted"`.
+
 ## Training entrypoint contract
 
 The entrypoint implements `run(config)` or `main(config)` and writes into the

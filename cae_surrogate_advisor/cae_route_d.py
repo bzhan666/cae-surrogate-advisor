@@ -417,9 +417,19 @@ def _terminate_process(pid: int, timeout: int) -> None:
                 time.sleep(0.1)
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(pid, sig)
-        except OSError:
+        # Jobs run in their own session, so the process group is the normal
+        # target; a pid that is not a group leader (or whose group is gone)
+        # still deserves a direct signal before the caller is told the job
+        # "did not stop".
+        delivered = False
+        for send in (os.killpg, os.kill):
+            try:
+                send(pid, sig)
+                delivered = True
+                break
+            except OSError:
+                continue
+        if not delivered:
             return
         deadline = time.time() + timeout
         while time.time() < deadline and _pid_exists(pid):
@@ -581,8 +591,9 @@ def _finalize(path: Path, job: dict, returncode: int | None) -> tuple[Path, dict
             architecture = None
     job["status"] = status
     job["finished_at"] = _now()
-    if returncode is not None:
-        job["returncode"] = returncode
+    # None means "not observed"; it must also clear a stale value left by a
+    # damaged job file rather than let it masquerade as the real exit code.
+    job["returncode"] = returncode
     job["result"] = {
         "status": result_status,
         "deployable": metrics.get("deployable"),
@@ -628,16 +639,16 @@ def run_training(
     except ValueError as exc:
         return _error(str(exc))
     status = str(job.get("status"))
+    restarted_stale = False
     if status == "running":
         pid = int(job.get("pid") or 0)
         if pid and _pid_alive(pid, job.get("pid_create_time")):
             return _error(f"training is already running (pid {pid})")
-        result_path = path / RESULT_FILE
-        path, job = _finalize(
-            path, job, 0 if result_path.is_file() else 1
-        )
-        return _status_payload(path, job, note="stale running job finalized")
-    if status in ("completed", "not_deployable"):
+        # The old process is gone: close that attempt and start a new one
+        # instead of making the caller invoke run_training a second time.
+        path, job = _finalize(path, job, None)
+        restarted_stale = True
+    elif status in ("completed", "not_deployable"):
         return _status_payload(path, job, note="training already finished")
     if not job.get("executable"):
         return _error(
@@ -707,16 +718,22 @@ def run_training(
         },
     })
     _write_job(path / JOB_FILE, job)
+    restart_note = (
+        "previous process was gone; restarted" if restarted_stale else ""
+    )
     if not wait:
-        return _status_payload(path, job)
+        return _status_payload(path, job, note=restart_note)
     try:
         returncode = proc.wait(timeout=int(timeout))
     except subprocess.TimeoutExpired:
         return _status_payload(
-            path, job, note=f"still running after {timeout}s"
+            path, job,
+            note=f"still running after {timeout}s" + (
+                f"; {restart_note}" if restart_note else ""
+            ),
         )
     path, job = _finalize(path, job, returncode)
-    return _status_payload(path, job)
+    return _status_payload(path, job, note=restart_note)
 
 
 def job_status(

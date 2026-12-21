@@ -67,8 +67,9 @@ start a process.
    `architecture="custom"` requires `training_entrypoint`; without an
    entrypoint the job is scaffolded but marked non-executable.
 2. `run_training(job_dir, wait=False)` starts `train.py` as a detached
-   subprocess and returns its pid. `wait=True` blocks up to `timeout`
-   seconds and does not kill the job on expiry.
+   subprocess and returns its pid. A job left `running` by a dead process
+   is finalized and restarted in the same call. `wait=True` blocks up to
+   `timeout` seconds and does not kill the job on expiry.
 3. `job_status(job_dir)` reports state, process liveness and a log tail, and
    finalizes a stale job whose process is gone. Liveness compares the pid
    creation time, so a reused pid cannot keep a dead job `running`.

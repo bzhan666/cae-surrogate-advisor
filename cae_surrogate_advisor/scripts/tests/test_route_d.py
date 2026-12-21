@@ -276,7 +276,7 @@ def run(ctx):
         "status": "running",
         "pid": os.getpid(),
         "pid_create_time": 12345,
-        "returncode": None,
+        "returncode": 0,
         "finished_at": None,
     })
     job_path.write_text(json.dumps(job), encoding="utf8")
@@ -286,6 +286,30 @@ def run(ctx):
           and reused_state.get("alive") is False
           and reused_state.get("returncode") is None,
           json.dumps(reused_state)[:200])
+
+    # A stale running job is finalized and restarted in one call, so the
+    # caller does not have to invoke run_training twice.
+    stale_dir = work / "route_d_stale_restart"
+    shutil.copytree(route_d_dir, stale_dir)
+    stale_job_path = stale_dir / "job.json"
+    stale_job = json.loads(stale_job_path.read_text(encoding="utf-8-sig"))
+    stale_job.update({
+        "status": "running",
+        "pid": os.getpid(),
+        "pid_create_time": 12345,
+        "returncode": 0,
+        "finished_at": None,
+    })
+    stale_job_path.write_text(json.dumps(stale_job), encoding="utf8")
+    restarted = route_d.run_training(str(stale_dir))
+    check("route d run_training restarts a stale running job",
+          restarted.get("status") == "running"
+          and restarted.get("pid") not in (None, 0, os.getpid())
+          and "restarted" in restarted.get("note", ""),
+          json.dumps(restarted)[:200])
+    _wait_until(
+        lambda: route_d.job_status(str(stale_dir)).get("status") != "running"
+    )
 
     # The POSIX probe only runs in Linux training containers, so drive it
     # directly: an exited direct child is a zombie until reaped and must not
@@ -312,6 +336,30 @@ def run(ctx):
           zombie is False and running is True and foreign is True,
           json.dumps({"zombie": zombie, "running": running,
                       "foreign": foreign}))
+
+    # POSIX terminate must fall back from killpg to kill; on Windows the
+    # POSIX branch is unreachable and SIGKILL does not exist.
+    if sys.platform != "win32":
+        kill_calls: list = []
+
+        def killpg_esrch(pid, sig):
+            raise OSError("ESRCH")
+
+        def kill_ok(pid, sig):
+            kill_calls.append((pid, sig))
+
+        with (
+            mock.patch.object(route_d.os, "killpg", killpg_esrch),
+            mock.patch.object(route_d.os, "kill", kill_ok),
+            mock.patch.object(route_d, "_pid_exists", return_value=False),
+        ):
+            route_d._terminate_process(4242, 1)
+        check("route d posix terminate falls back to os.kill",
+              kill_calls and kill_calls[0][0] == 4242,
+              json.dumps(kill_calls)[:200])
+    else:
+        check("route d posix terminate falls back to os.kill",
+              None, "posix only")
 
     slow_entry = work / "train_entry_slow.py"
     slow_entry.write_text(SLOW_ENTRY, encoding="utf8")

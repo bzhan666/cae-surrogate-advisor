@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.21.1 - 2026-12-21（v0.21.0 评审补丁）
+
+### Fixed
+
+- `run_training` no longer invents a `returncode` for a stale `running`
+  job. It now finalizes the dead attempt with `returncode: null` and starts
+  a new one in the same call, returning the new pid with
+  `note: "previous process was gone; restarted"`; previously the same job
+  reported `null` through `job_status` and `0`/`1` through `run_training`.
+  Finalizing with an unknown code also clears a stale value from a damaged
+  job file instead of letting it pass as the real exit code.
+- A failed GPU probe is no longer cached for the server's lifetime. A
+  timeout or killed torch subprocess is exactly the case worth retrying, so
+  only the `ok` and `missing` answers are cached.
+- POSIX `_terminate_process` falls back from `os.killpg` to `os.kill` when
+  the process-group signal cannot be delivered, instead of reporting "did
+  not stop" without having signalled anything.
+
+### Verified
+
+- Windows full regression: **151 PASS / 1 SKIP / 0 FAIL (152 checks)**
+  (149 before this patch). The single skip is the POSIX `os.kill` fallback
+  case, which is unreachable on Windows and covered by the Linux CI job.
+- ruff and mypy clean: **61 source files, no issues**.
+
 ## v0.21.0 - 2026-12-21（半安装环境与 Route D 生命周期）
 
 ### Fixed
