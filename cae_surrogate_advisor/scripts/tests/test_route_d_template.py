@@ -275,6 +275,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
     check = ctx.check
     names = (
         "route d template trains and imports",
+        "route d template package declares its runtime requirements",
         "route d template package predicts in domain",
         "route d template package rejects out-of-domain inputs",
         "route d import keeps not_deployable when the builder fails",
@@ -324,6 +325,37 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
           and (package / "model" / "builder.py").is_file(),
           json.dumps(imported)[:300])
 
+    # v0.23.3: the portable package must declare what the builder imports
+    # (physicsnemo for this template), not just torch and numpy.
+    manifest = json.loads(
+        (package / "metadata" / "manifest.json").read_text(encoding="utf-8-sig")
+    )
+    declared = (
+        manifest.get("inference", {}).get("runtime_requirements", {}).get("packages")
+        or []
+    )
+    nemo = [item for item in declared if item.get("module") == "physicsnemo"]
+    requirements_text = (package / "inference" / "requirements.txt").read_text(
+        encoding="utf8"
+    )
+    model_card = (package / "reports" / "model_card.md").read_text(encoding="utf8")
+    nemo_spec = (
+        f"{nemo[0]['distribution']}>={nemo[0]['version']}"
+        if nemo and nemo[0].get("distribution") and nemo[0].get("version") else ""
+    )
+    check(names[1],
+          bool(nemo_spec)
+          and nemo_spec in requirements_text
+          and nemo_spec in (imported.get("runtime_requirements") or [])
+          and "torch>=2.0" in requirements_text.splitlines()
+          and "numpy>=1.24" in requirements_text.splitlines()
+          and requirements_text.splitlines().count("torch>=2.0") == 1
+          and all(item.get("module") not in ("torch", "numpy") for item in declared)
+          and not (manifest["inference"]["runtime_requirements"].get("unresolved_modules") or [])
+          and str(nemo[0]["distribution"]) in model_card,
+          json.dumps({"nemo": nemo, "requirements": requirements_text,
+                      "runtime_requirements": imported.get("runtime_requirements")}))
+
     with np.load(data_npz, allow_pickle=False) as data:
         coords = data["coords"][:32].tolist()
         params = data["mu"].mean(axis=0).tolist()
@@ -344,7 +376,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
         if response.is_file() else {}
     )
     outputs = prediction.get("outputs", {}).get("fields")
-    check(names[1],
+    check(names[2],
           rc == 0
           and prediction.get("applicability", {}).get("status") == "in_domain"
           and isinstance(outputs, list)
@@ -363,7 +395,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
         "--request", str(ood_request),
         "--out", str(work / "geotransolver_ood_response.json"),
     ])
-    check(names[2],
+    check(names[3],
           ood_rc != 0 and "outside" in ood_out,
           ood_out[-200:])
 
@@ -378,7 +410,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
         broken_import = route_d.import_fit_result(
             str(broken), output=str(work / "surrogate_package_broken_builder")
         )
-        check(names[3],
+        check(names[4],
               broken_import.get("status") == "not_deployable"
               and broken_import.get("deployable") is False
               and isinstance(broken_import.get("builder_error"), dict)
@@ -387,4 +419,4 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
               and broken_import.get("load_verified") is False,
               json.dumps(broken_import)[:300])
     else:
-        check(names[3], None, "job was deployable; no not_deployable verdict")
+        check(names[4], None, "job was deployable; no not_deployable verdict")

@@ -189,6 +189,11 @@ requirements files. Run the same check in a scratch environment
 (`python -m pip install --upgrade mypy numpy`) before pushing, so a new
 typeshed release does not surface for the first time in CI.
 
+Push the commit to `master` and wait for every CI job (including
+`wheel-install`) to be green before creating the tag. v0.22.0, v0.23.0 and
+v0.23.1 were tagged on red CI because the development machine had every
+optional library installed; the local run alone is not the release gate.
+
 ## Not in scope
 
 DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are

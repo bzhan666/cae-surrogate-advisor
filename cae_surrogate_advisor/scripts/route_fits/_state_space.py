@@ -9,9 +9,12 @@ Accepted layouts
 ``.mat``       Octave/MATLAB file with A/B/C[/D][/E] sparse or dense and
                optional ``input_names`` / ``output_names`` char arrays.
 ``.npz``       A/B/C[/D][/E] as dense arrays, ``scipy.sparse.save_npz`` keys
-               (``A_data``/``A_indices``/``A_indptr``/``A_shape``) or the
-               Twin Builder structured COO triplets (fields ``row``/``col``/
-               ``data`` plus ``attributes.json`` or ``<key>_shape``).
+               (``A_data``/``A_indices``/``A_indptr``/``A_shape`` and an
+               optional ``A_format`` = csc/csr/bsr; a file written by
+               ``scipy.sparse.save_npz`` itself, with unprefixed keys, is read
+               as A) or the Twin Builder structured COO triplets (fields
+               ``row``/``col``/``data`` plus ``attributes.json`` or
+               ``<key>_shape``).
 ``.red``       Ansys Twin Builder ROM Builder container: ``project_data.json``
                points at the full-order operators and ``project_model.json``
                lists the vendor ROMs with their fidelity tables.
@@ -107,6 +110,45 @@ def _structured_shape(attrs: dict, key: str, triplets: np.ndarray) -> tuple[int,
     return max(rows, 1), max(cols, 1)
 
 
+_SPARSE_FORMATS = ("csc", "csr", "bsr")
+# Keys ``scipy.sparse.save_npz`` writes for one matrix, without a per-matrix
+# prefix; such a file can only describe A.
+_SCIPY_SAVE_NPZ_KEYS = frozenset({"data", "indices", "indptr", "shape"})
+
+
+def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None) -> Any:
+    """Rebuild a matrix stored in the ``scipy.sparse.save_npz`` key layout.
+
+    ``prefix`` defaults to ``<key>_`` (several matrices in one NPZ); an empty
+    prefix reads a file written by ``scipy.sparse.save_npz`` itself.
+    """
+    prefix = f"{key}_" if prefix is None else prefix
+    required = [f"{prefix}{part}" for part in ("data", "indices", "indptr", "shape")]
+    missing = [name for name in required if name not in payload.files]
+    if missing:
+        raise StateSpaceError(
+            f"sparse matrix {key!r} is missing {missing}; expected the "
+            "A_data/A_indices/A_indptr/A_shape layout of scipy.sparse.save_npz"
+        )
+    fmt = "csc"
+    format_key = f"{prefix}format"
+    if format_key in payload.files:
+        raw = np.asarray(payload[format_key]).reshape(-1)[0]
+        fmt = (raw.decode("ascii") if isinstance(raw, bytes) else str(raw)).strip().lower()
+    if fmt not in _SPARSE_FORMATS:
+        raise StateSpaceError(
+            f"sparse matrix {key!r} uses format {fmt!r}; re-save it with "
+            f"format='csc' or 'csr' (supported: {', '.join(_SPARSE_FORMATS)})"
+        )
+    builder = getattr(sp, f"{fmt}_matrix")
+    return builder(
+        (np.asarray(payload[f"{prefix}data"], dtype=float),
+         np.asarray(payload[f"{prefix}indices"], dtype=np.int64),
+         np.asarray(payload[f"{prefix}indptr"], dtype=np.int64)),
+        shape=tuple(int(item) for item in payload[f"{prefix}shape"]),
+    ).tocsc()
+
+
 def load_npz_arrays(payload: Any) -> tuple[dict[str, Any], dict]:
     """Turn an NPZ payload into matrices and its ``attributes.json`` dict."""
     attrs: dict = {}
@@ -118,7 +160,19 @@ def load_npz_arrays(payload: Any) -> tuple[dict[str, Any], dict]:
             attrs = {}
     matrices: dict[str, Any] = {}
     for key in STATE_SPACE_KEYS:
+        prefix: str | None = None
+        prefixed = f"{key}_data" in payload.files
+        if (
+            key == "A" and not prefixed and "A" not in payload.files
+            and _SCIPY_SAVE_NPZ_KEYS <= set(payload.files)
+        ):
+            # ``scipy.sparse.save_npz`` names its keys data/indices/indptr/shape
+            # without a matrix prefix; with neither A nor A_data present the
+            # single matrix it describes can only be A.
+            prefix, prefixed = "", True
         if key not in payload.files:
+            if prefixed:
+                matrices[key] = _sparse_from_prefixed_keys(payload, key, prefix)
             continue
         value = payload[key]
         if (
@@ -133,15 +187,8 @@ def load_npz_arrays(payload: Any) -> tuple[dict[str, Any], dict]:
                   np.asarray(value["col"], dtype=np.int64))),
                 shape=(rows, cols),
             ).tocsc()
-        elif f"{key}_data" in payload.files:
-            fmt = str(payload.get(f"{key}_format", "csc")).strip().lower()
-            builder = getattr(sp, f"{fmt}_matrix", sp.csc_matrix)
-            matrices[key] = builder(
-                (np.asarray(payload[f"{key}_data"], dtype=float),
-                 np.asarray(payload[f"{key}_indices"], dtype=np.int64),
-                 np.asarray(payload[f"{key}_indptr"], dtype=np.int64)),
-                shape=tuple(int(item) for item in payload[f"{key}_shape"]),
-            )
+        elif prefixed:
+            matrices[key] = _sparse_from_prefixed_keys(payload, key, prefix)
         else:
             array = np.asarray(value, dtype=float)
             if f"{key}_shape" in payload.files:
@@ -553,8 +600,10 @@ def standardize(system: StateSpace) -> StateSpace:
         if np.any(diagonal == 0.0):
             raise StateSpaceError("E has zero diagonal entries; the system is singular")
         inverse = sp.diags(1.0 / diagonal)
-        a = (inverse @ system.A).tocsc()
-        b = (inverse @ system.B).tocsc()
+        # ``dia @ ndarray`` returns a dense ndarray (no ``.tocsc``), while
+        # ``dia @ sparse`` returns a sparse matrix; both must end up CSC.
+        a = sp.csc_matrix(inverse @ system.A)
+        b = sp.csc_matrix(inverse @ system.B)
         meta["standardization"] = "row_scaling"
         meta["E_condition_number"] = float(np.abs(diagonal).max() / np.abs(diagonal).min())
     elif system.order <= _DENSE_LIMIT:

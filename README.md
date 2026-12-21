@@ -235,6 +235,10 @@ CI runs compile, pyflakes, ruff and mypy over the whole package on Python
 TensorFlow so TFRecord coverage is not skipped, and an Ubuntu `no mcp` job
 installs only the core requirements plus CPU torch, asserts the MCP SDK is
 absent, and runs the full suite to cover the Route D direct-call contract.
+An `installed wheel` job builds the wheel, installs it, asserts the package
+resolves to site-packages, and runs the full suite from outside the checkout
+with `CAE_SMOKE_TEST_INSTALLED=1`, so the packaged layout is tested the way
+`pip install` delivers it. A tag is only pushed after that run is green.
 
 ## License
 

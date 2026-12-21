@@ -158,21 +158,21 @@ def run(ctx):
             for row in scan
         ])[:420],
     )
-    projection = metrics.get("projection") or {}
+    projection_meta = metrics.get("projection") or {}
     check(
         "route F horizon follows the slowest pole and the scan keeps the stage honest",
-        abs(float(projection.get("horizon", 0.0)) - 6.0) < 0.05
-        and projection.get("horizon_rule") == "horizon_factor_over_slowest_stable_pole"
-        and projection.get("steps") == 600
-        and abs(float(projection.get("dt", 0.0)) - 0.01) < 1e-9
-        and projection.get("shift_rule") == "default_zero"
-        and projection.get("truth", "").startswith("implicit_euler")
-        and (projection.get("package_step_check_zoh_vs_implicit_euler") is None
+        abs(float(projection_meta.get("horizon", 0.0)) - 6.0) < 0.05
+        and projection_meta.get("horizon_rule") == "horizon_factor_over_slowest_stable_pole"
+        and projection_meta.get("steps") == 600
+        and abs(float(projection_meta.get("dt", 0.0)) - 0.01) < 1e-9
+        and projection_meta.get("shift_rule") == "default_zero"
+        and projection_meta.get("truth", "").startswith("implicit_euler")
+        and (projection_meta.get("package_step_check_zoh_vs_implicit_euler") is None
              or True)
         and isinstance(train.get("package_step_check_zoh_vs_implicit_euler"), float)
         and 0.0 <= train["package_step_check_zoh_vs_implicit_euler"] < 0.05
         and isinstance(train.get("dt_times_max_abs_pole"), float),
-        json.dumps({"projection": {key: projection.get(key) for key in (
+        json.dumps({"projection": {key: projection_meta.get(key) for key in (
             "horizon", "steps", "dt", "horizon_rule")},
             "zoh": train.get("package_step_check_zoh_vs_implicit_euler")}),
     )
@@ -356,3 +356,159 @@ def run(ctx):
           "v7.3" in v73_error and ".npz" in v73_error
           and not v73_error.startswith("NotImplementedError"),
           v73_error[:200])
+
+    # ---- P1-1 / P1-2: every documented NPZ layout loads with and without
+    # E, and standardize() accepts a dense A next to a diagonal or a dense E.
+    import io  # noqa: PLC0415
+
+    import scipy.sparse as sp  # noqa: PLC0415
+
+    import cae_surrogate_advisor.scripts.route_fits.route_f_projection as projection  # noqa: PLC0415
+
+    def dense(matrix):
+        return matrix.toarray() if sp.issparse(matrix) else np.asarray(matrix, dtype=float)
+
+    def save_npz_keys(fmt, matrix):
+        buffer = io.BytesIO()
+        sp.save_npz(buffer, sp.csr_matrix(matrix).asformat(fmt))
+        buffer.seek(0)
+        with np.load(buffer, allow_pickle=False) as saved:
+            return {name: saved[name] for name in saved.files}
+
+    rng = np.random.default_rng(11)
+    n_e = 7
+    a_e = rng.normal(size=(n_e, n_e)) - 3.0 * np.eye(n_e)
+    b_e = rng.normal(size=(n_e, 2))
+    c_e = rng.normal(size=(3, n_e))
+    e_diag = np.diag(rng.uniform(0.5, 2.0, size=n_e))
+    e_dense = e_diag.copy()
+    e_dense[0, 1] = 0.3
+    layout_failures = []
+    layout_count = 0
+    for layout in ("dense", "prefixed_csc", "prefixed_csr", "prefixed_bsr",
+                   "scipy_save_npz", "structured_coo"):
+        for e_label, e_matrix in (("none", None), ("diagonal", e_diag), ("dense", e_dense)):
+            layout_count += 1
+            payload = {}
+            for key, matrix in (("A", a_e), ("B", b_e), ("C", c_e)):
+                if layout == "dense":
+                    payload[key] = matrix
+                elif layout == "structured_coo":
+                    coo = sp.coo_matrix(matrix)
+                    payload[key] = np.array(
+                        list(zip(coo.row, coo.col, coo.data)),
+                        dtype=[("row", "<i8"), ("col", "<i8"), ("data", "<f8")],
+                    )
+                elif layout == "scipy_save_npz":
+                    # The real scipy layout: unprefixed keys, which can only
+                    # describe A; B and C stay dense.
+                    if key == "A":
+                        payload.update(save_npz_keys("csc", matrix))
+                    else:
+                        payload[key] = matrix
+                else:
+                    fmt = layout.split("_")[1]
+                    payload.update({
+                        f"{key}_{name}": value
+                        for name, value in save_npz_keys(fmt, matrix).items()
+                    })
+            if e_matrix is not None:
+                payload["E"] = e_matrix
+            path = work / f"layouts_{layout}_{e_label}.npz"
+            np.savez(path, **payload)
+            try:
+                fom = state_space.standardize(state_space.load_state_space(path))
+                expected_a = a_e if e_matrix is None else np.linalg.solve(e_matrix, a_e)
+                expected_b = b_e if e_matrix is None else np.linalg.solve(e_matrix, b_e)
+                ok = (
+                    np.allclose(dense(fom.A), expected_a)
+                    and np.allclose(dense(fom.B), expected_b)
+                    and fom.meta.get("standardization")
+                    in ("identity", "row_scaling", "dense_solve")
+                )
+                detail = str(fom.meta.get("standardization"))
+            except Exception as exc:  # noqa: BLE001
+                ok, detail = False, f"{type(exc).__name__}: {exc}"
+            if not ok:
+                layout_failures.append(f"{layout}/{e_label}: {detail}")
+    check("route F loads every documented NPZ layout with and without E",
+          not layout_failures,
+          f"{layout_count - len(layout_failures)}/{layout_count}"
+          + (f"; {layout_failures[:2]}" if layout_failures else ""))
+
+    # ---- P2-2: the Krylov fallback shift used to land exactly on a
+    # full-order pole.  splu accepts that silently, the basis collapses and
+    # the error blamed the requested order.  Now the pivot ratio catches it,
+    # the next candidate is tried and every attempt is reported.
+    a12 = np.zeros((12, 12))
+    a12[0, 0] = 0.0      # integrator: the default shift 0 is singular
+    a12[1, 1] = -0.1     # the old fallback shift landed exactly here
+    for k in range(5):
+        sigma, omega = 1.0 + k, 0.5 + 0.3 * k
+        a12[2 + 2 * k:4 + 2 * k, 2 + 2 * k:4 + 2 * k] = [[-sigma, omega], [-omega, -sigma]]
+    b12 = rng.standard_normal((12, 2))
+    b12[:, 1] = 0.0
+    integ_path = work / "integrator_pole.npz"
+    np.savez(integ_path, A=a12, B=b12, C=np.eye(12))
+    shift_error = ""
+    integ_model = {}
+    try:
+        integ_model = projection.fit(integ_path, projection.parse_params("orders=8;steps=60"))["model"]
+    except Exception as exc:  # noqa: BLE001
+        shift_error = f"{type(exc).__name__}: {exc}"
+    integ_projection = integ_model.get("projection") or {}
+    integ_attempts = integ_projection.get("shift_attempts") or []
+    check("route F retries a Krylov shift that lands on a full-order pole",
+          not shift_error
+          and integ_projection.get("shift_rule") == "dominant_stable_pole_offset_left"
+          and integ_projection.get("krylov_basis_columns", 0) >= 8
+          and integ_model.get("selected_order") == 8
+          and bool(integ_attempts)
+          and integ_attempts[0].get("rule") == "default_zero"
+          and "singular" in str(integ_attempts[0].get("error")),
+          shift_error or json.dumps({
+              "rule": integ_projection.get("shift_rule"),
+              "columns": integ_projection.get("krylov_basis_columns"),
+              "attempts": [(item.get("rule"), item.get("error")) for item in integ_attempts],
+          })[:300])
+    singular_error = ""
+    try:
+        projection.krylov_basis(a12, b12[:, :1], [complex(-0.1 + 1e-14)], 8, "COLAMD")
+    except Exception as exc:  # noqa: BLE001
+        singular_error = f"{type(exc).__name__}: {exc}"
+    check("route F krylov_basis rejects a shift sitting on a full-order pole",
+          "numerically singular" in singular_error and "pivot ratio" in singular_error,
+          singular_error[:200])
+
+    # ---- P3-1: a purely imaginary pole has no decay time, but its period
+    # still bounds the validation horizon (|Re p| alone gave 1 s).
+    horizon, horizon_rule = projection.horizon_from_poles(np.array([0.5j, -0.5j]), 6.0)
+    check("route F horizon uses the oscillation period for undamped poles",
+          horizon == 12.0 and horizon_rule == "horizon_factor_over_slowest_undamped_oscillation",
+          f"{horizon} {horizon_rule}")
+
+    # ---- P3-2: the default order ladder targets large FOMs; a small system
+    # gets the full order minus one instead of an error, while an explicit
+    # order above the full order is still refused.
+    small_path = work / "small_order.npz"
+    np.savez(small_path, A=np.diag([-1.0, -2.0, -3.0, -4.0, -5.0]),
+             B=np.ones((5, 1)), C=np.eye(5)[:2])
+    small_error = ""
+    small_model = {}
+    try:
+        small_model = projection.fit(small_path, projection.parse_params("steps=20"))["model"]
+    except Exception as exc:  # noqa: BLE001
+        small_error = f"{type(exc).__name__}: {exc}"
+    check("route F defaults a small system to the full order minus one",
+          not small_error
+          and (small_model.get("projection") or {}).get("orders_rule") == "auto_full_order_minus_one"
+          and small_model.get("selected_order") == 4,
+          small_error or json.dumps(small_model.get("projection") or {})[:200])
+    explicit_error = ""
+    try:
+        projection.fit(small_path, projection.parse_params("orders=24"))
+    except Exception as exc:  # noqa: BLE001
+        explicit_error = f"{type(exc).__name__}: {exc}"
+    check("route F still refuses an explicit order above the full order",
+          ">= the full order 5" in explicit_error and "lower orders" in explicit_error,
+          explicit_error[:200])

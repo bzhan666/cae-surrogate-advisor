@@ -167,13 +167,34 @@ def _validate(job_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--job-dir", default=None,
+                        help="directory the entrypoint writes into (default: config.json job_dir)")
     args = parser.parse_args()
     config_path = Path(args.config).expanduser().resolve()
     config = json.loads(config_path.read_text(encoding="utf-8-sig"))
-    job_dir = Path(config.get("job_dir") or config_path.parent).resolve()
+    configured_dir = str(config.get("job_dir") or "").strip()
+    job_dir = (
+        Path(args.job_dir).expanduser() if args.job_dir
+        else Path(configured_dir) if configured_dir else config_path.parent
+    )
+    if not job_dir.is_absolute():
+        job_dir = config_path.parent / job_dir
+    job_dir = job_dir.resolve()
+    # The launched directory wins: a copied job must write into itself, and
+    # the entrypoint sees that decision through config["job_dir"].
+    override = None
+    if configured_dir:
+        configured_path = Path(configured_dir).expanduser()
+        if not configured_path.is_absolute():
+            configured_path = config_path.parent / configured_path
+        if configured_path.resolve() != job_dir:
+            override = {"config": configured_dir, "used": str(job_dir)}
+    config["job_dir"] = str(job_dir)
     result = {
         "schema_version": "1.0",
         "status": "error",
+        "job_dir": str(job_dir),
+        "job_dir_override": override,
         "started_at": _now(),
         "finished_at": None,
         "error": None,
@@ -210,7 +231,7 @@ instead of editing config.json or train.py.
 
 ## Start
 
-    python train.py --config config.json
+    python train.py --config config.json --job-dir .
 
 or through MCP: run_training -> job_status -> import_fit_result.
 Use cancel_training to stop a running job.
@@ -583,7 +604,7 @@ def scaffold_training(
     (job_dir / "README.md").write_text(JOB_README, encoding="utf8")
     train_command = [
         sys.executable, str(job_dir / "train.py"),
-        "--config", str(config_path),
+        "--config", str(config_path), "--job-dir", str(job_dir),
     ]
     job = {
         "schema_version": SCHEMA_VERSION,
@@ -628,6 +649,20 @@ def scaffold_training(
     return payload
 
 
+def _failure_reason(result_path: Path, result_status: Any, returncode: int | None) -> str:
+    """Why a finished attempt counts as failed when result.json has no error."""
+    if not result_path.is_file():
+        if returncode is None:
+            return "training process is gone without writing result.json"
+        return f"training process exited with code {returncode} without writing result.json"
+    if result_status is None:
+        return "result.json is unreadable or has no status"
+    return (
+        f"training process exited with code {returncode} "
+        f"but result.json says {result_status!r}"
+    )
+
+
 def _finalize(path: Path, job: dict, returncode: int | None) -> tuple[Path, dict]:
     result: dict = {}
     result_path = path / RESULT_FILE
@@ -657,11 +692,14 @@ def _finalize(path: Path, job: dict, returncode: int | None) -> tuple[Path, dict
     # None means "not observed"; it must also clear a stale value left by a
     # damaged job file rather than let it masquerade as the real exit code.
     job["returncode"] = returncode
+    error = result.get("error")
+    if status == "failed" and not error:
+        error = _failure_reason(result_path, result_status, returncode)
     job["result"] = {
         "status": result_status,
         "deployable": metrics.get("deployable"),
         "architecture": architecture,
-        "error": result.get("error"),
+        "error": error,
     }
     _write_job(path / JOB_FILE, job)
     return path, job
@@ -741,11 +779,40 @@ def run_training(
     config_path = path / "config.json"
     if not config_path.is_file():
         return _error(f"config.json not found: {config_path}")
+    notes: list[str] = []
+    try:
+        config = _read_json(config_path, "config.json")
+    except ValueError as exc:
+        return _error(str(exc))
+    configured_dir = str(config.get("job_dir") or "").strip()
+    if configured_dir:
+        configured_path = Path(configured_dir).expanduser()
+        if not configured_path.is_absolute():
+            configured_path = path / configured_path
+        if configured_path.resolve() != path:
+            notes.append(
+                f"config.json job_dir pointed at {configured_path.resolve()}; "
+                "the launched directory was used"
+            )
+    # Runners written by earlier versions do not accept --job-dir.  train.py
+    # is the generated launcher (custom logic belongs in the entrypoint), so a
+    # copied or upgraded job is brought onto the current runner.
+    runner_path = path / "train.py"
+    try:
+        runner_text = (
+            runner_path.read_text(encoding="utf-8-sig") if runner_path.is_file() else ""
+        )
+    except OSError as exc:
+        return _error(f"cannot read train.py: {exc}")
+    if runner_text.strip() != TRAIN_RUNNER.strip():
+        runner_path.write_text(TRAIN_RUNNER, encoding="utf8")
+        notes.append("train.py was regenerated from the current runner")
     # A stale result must never make a failed retry look completed.
     (path / RESULT_FILE).unlink(missing_ok=True)
 
     command = [
-        sys.executable, str(path / "train.py"), "--config", str(config_path)
+        sys.executable, str(runner_path), "--config", str(config_path),
+        "--job-dir", str(path),
     ]
     log_path = path / LOG_FILE
     if sys.platform == "win32":
@@ -801,9 +868,9 @@ def run_training(
         },
     })
     _write_job(path / JOB_FILE, job)
-    restart_note = (
-        "previous process was gone; restarted" if restarted_stale else ""
-    )
+    if restarted_stale:
+        notes.append("previous process was gone; restarted")
+    restart_note = "; ".join(notes)
     if not wait:
         return _status_payload(path, job, note=restart_note)
     try:

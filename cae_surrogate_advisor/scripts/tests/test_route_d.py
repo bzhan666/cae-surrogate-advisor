@@ -284,7 +284,9 @@ def run(ctx):
     check("route d job_status rejects a reused pid",
           reused_state.get("status") == "failed"
           and reused_state.get("alive") is False
-          and reused_state.get("returncode") is None,
+          and reused_state.get("returncode") is None
+          and (reused_state.get("result") or {}).get("error")
+          == "training process is gone without writing result.json",
           json.dumps(reused_state)[:200])
 
     # A stale running job is finalized and restarted in one call, so the
@@ -310,6 +312,42 @@ def run(ctx):
     _wait_until(
         lambda: route_d.job_status(str(stale_dir)).get("status") != "running"
     )
+
+    # A copied job keeps its own identity: config.json still names the
+    # original directory, but the run must write into the copy, say so, and
+    # bring an outdated runner along instead of silently updating the source
+    # job and reporting the copy as failed without a reason.
+    copied = work / "route_d_copied_job"
+    shutil.copytree(route_d_dir, copied)
+    (copied / "result.json").unlink(missing_ok=True)
+    (copied / "train.py").write_text("# old runner\n", encoding="utf8")
+    copied_job_path = copied / "job.json"
+    copied_job = json.loads(copied_job_path.read_text(encoding="utf-8-sig"))
+    copied_job.update({
+        "status": "running",
+        "pid": os.getpid(),
+        "pid_create_time": 12345,
+        "returncode": 0,
+        "finished_at": None,
+    })
+    copied_job_path.write_text(json.dumps(copied_job), encoding="utf8")
+    original_result = route_d_dir / "result.json"
+    original_mtime = original_result.stat().st_mtime_ns
+    copied_run = route_d.run_training(str(copied), wait=True, timeout=120)
+    try:
+        copied_result = json.loads((copied / "result.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        copied_result = {}
+    check("route d run_training keeps a copied job in its own directory",
+          copied_run.get("status") == "completed"
+          and "pointed at" in copied_run.get("note", "")
+          and "regenerated" in copied_run.get("note", "")
+          and copied_result.get("job_dir") == str(copied.resolve())
+          and original_result.stat().st_mtime_ns == original_mtime
+          and (copied / "train.py").read_text(encoding="utf-8-sig") == route_d.TRAIN_RUNNER,
+          json.dumps({"status": copied_run.get("status"),
+                      "note": copied_run.get("note"),
+                      "job_dir": copied_result.get("job_dir")})[:300])
 
     # The POSIX probe only runs in Linux training containers, so drive it
     # directly: an exited direct child is a zombie until reaped and must not

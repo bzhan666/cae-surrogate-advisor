@@ -9,14 +9,30 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-SCRIPTS = HERE.parent
+if os.environ.get("CAE_SMOKE_TEST_INSTALLED") == "1":
+    # Exercise the installed package: the checkout must stay off sys.path so
+    # ``import cae_surrogate_advisor`` resolves to site-packages, and every
+    # script path points at the installed copy.
+    import cae_surrogate_advisor as _package  # noqa: E402
+
+    SCRIPTS = Path(_package.__file__).resolve().parent / "scripts"
+    if SCRIPTS == HERE.parent:
+        raise RuntimeError(
+            "CAE_SMOKE_TEST_INSTALLED=1 but cae_surrogate_advisor resolved to the "
+            "repository checkout; the installed package is not under test"
+        )
+    SEARCH_PATHS: tuple[str, ...] = (str(HERE), str(SCRIPTS))
+else:
+    SCRIPTS = HERE.parent
+    SEARCH_PATHS = (str(HERE), str(SCRIPTS), str(SCRIPTS.parent.parent))
 REPOSITORY_ROOT = SCRIPTS.parent.parent
-for path in (str(HERE), str(SCRIPTS), str(REPOSITORY_ROOT)):
+for path in SEARCH_PATHS:
     if path not in sys.path:
         sys.path.insert(0, path)
 

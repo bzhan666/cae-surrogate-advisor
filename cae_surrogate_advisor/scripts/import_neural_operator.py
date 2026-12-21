@@ -15,10 +15,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import math
+import re
 import shutil
+import site
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +33,10 @@ except ImportError:
     from result_contract import write_result  # type: ignore[no-redef]
 
 SCHEMA_VERSION = "1.0"
-_RUNTIME_FILES = ("load_model.py", "predict.py", "requirements.txt")
+_RUNTIME_FILES = ("load_model.py", "predict.py")
+_BASE_REQUIREMENTS = ("torch>=2.0", "numpy>=1.24")
+_EXCLUDED_TOP_LEVELS = frozenset({"cae_surrogate_advisor"})
+_REQUIREMENT_NAME = re.compile(r"^[A-Za-z0-9._-]+")
 
 
 class MissingTorchError(ImportError):
@@ -254,12 +260,145 @@ def _forward_smoke(torch, model, arch: dict) -> dict:
     return {"status": "ok", "outputs": _describe(raw)}
 
 
-def _write_inference(package_dir: Path) -> None:
+def _normalized_requirement(name: str) -> str:
+    match = _REQUIREMENT_NAME.match(name.strip())
+    return (match.group(0) if match else name.strip()).lower().replace("_", "-")
+
+
+def _requires_names(distribution: str) -> set[str]:
+    try:
+        requires = importlib.metadata.requires(distribution) or []
+    except importlib.metadata.PackageNotFoundError:
+        return set()
+    return {
+        _normalized_requirement(item)
+        for item in requires
+        if "extra ==" not in item and "extra==" not in item
+    }
+
+
+def _dependency_closure(distributions: set[str]) -> set[str]:
+    """Installed distributions reachable from ``distributions`` (no extras)."""
+    seen: set[str] = set()
+    pending = list(distributions)
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        pending.extend(_requires_names(current) - seen)
+    return seen - distributions
+
+
+def _importable_by_name(name: str) -> bool:
+    """True when a plain ``import name`` can locate the module."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ValueError, ImportError):
+        return False  # virtual or compile-time module without a spec
+
+
+def _runtime_requirements(
+    before: set[str], local_dirs: tuple[Path, ...] = ()
+) -> dict:
+    """Root third-party distributions the builder imported beyond torch.
+
+    The portable package must declare everything the checkpoint needs at
+    inference time (for example ``physicsnemo`` for the GeoTransolver
+    template). Only roots are kept: a distribution that another listed
+    distribution already requires is installed with it.
+    """
+    excluded = _dependency_closure({"torch"}) | {"torch", "numpy"}
+    top_levels = {module.split(".", 1)[0] for module in set(sys.modules) - before}
+    names = sorted(
+        name for name in top_levels
+        if name and not name.startswith("_")
+        and name not in sys.stdlib_module_names
+        and name not in _EXCLUDED_TOP_LEVELS
+    )
+    try:
+        mapping = importlib.metadata.packages_distributions()
+    except Exception:  # noqa: BLE001 - broken site-packages metadata must not block export
+        mapping = {}
+    roots: dict[str, dict] = {}
+    unresolved: list[str] = []
+    site_dirs = [
+        Path(item).resolve()
+        for item in [*site.getsitepackages(), site.getusersitepackages()]
+        if item
+    ]
+    for name in names:
+        module_file = getattr(sys.modules.get(name), "__file__", None)
+        if module_file and any(
+            Path(module_file).resolve().is_relative_to(local.resolve())
+            for local in local_dirs
+        ):
+            continue  # shipped inside the package (builder.py), not a pip dependency
+        resolved = sorted(set(mapping.get(name) or []))
+        if resolved and all(
+            _normalized_requirement(item) in excluded for item in resolved
+        ):
+            continue  # already provided by the base requirements
+        distributions = [
+            item for item in resolved
+            if _normalized_requirement(item) not in excluded
+        ]
+        if not distributions:
+            # A module inside site-packages without its own distribution is
+            # bundled in another installed package, and a module that is not
+            # importable by name is a compile-time artifact; nothing to install.
+            if (not module_file or not any(
+                Path(module_file).resolve().is_relative_to(folder)
+                for folder in site_dirs
+            )) and _importable_by_name(name):
+                unresolved.append(name)
+            continue
+        for distribution in distributions:
+            key = _normalized_requirement(distribution)
+            if key in roots:
+                continue
+            try:
+                version: str | None = importlib.metadata.version(distribution)
+            except importlib.metadata.PackageNotFoundError:
+                version = None
+            roots[key] = {
+                "module": name, "distribution": distribution, "version": version
+            }
+    closures = {key: _dependency_closure({key}) for key in roots}
+    packages = [
+        roots[key] for key in sorted(roots)
+        if not any(key in closures[other] for other in roots if other != key)
+    ]
+    if not packages:
+        packages = [roots[key] for key in sorted(roots)]
+    return {"packages": packages, "unresolved_modules": sorted(unresolved)}
+
+
+def _requirement_specs(packages: list[dict]) -> list[str]:
+    specs: list[str] = []
+    for item in packages:
+        if not item.get("distribution"):
+            continue
+        spec = str(item["distribution"])
+        if item.get("version"):
+            spec += f">={item['version']}"
+        specs.append(spec)
+    return specs
+
+
+def _requirements_text(packages: list[dict]) -> str:
+    return "\n".join(list(_BASE_REQUIREMENTS) + _requirement_specs(packages)) + "\n"
+
+
+def _write_inference(package_dir: Path, requirements: list[dict]) -> None:
     inference = package_dir / "inference"
     inference.mkdir(parents=True, exist_ok=True)
     source_dir = Path(__file__).with_name("neural_operator_inference")
     for name in _RUNTIME_FILES:
         shutil.copyfile(source_dir / name, inference / name)
+    (inference / "requirements.txt").write_text(
+        _requirements_text(requirements), encoding="utf8"
+    )
 
 
 def _write_metadata(
@@ -271,6 +410,7 @@ def _write_metadata(
     metrics: dict,
     result: dict,
     exports: dict,
+    runtime_requirements: dict,
 ) -> None:
     metadata = package_dir / "metadata"
     metadata.mkdir(parents=True, exist_ok=True)
@@ -343,6 +483,21 @@ def _write_metadata(
             "runtime": "torch",
             "input_format": "JSON: {inputs:{name:[values]}, ood_policy?:\"clamp\"|\"error\"}",
             "output_format": "JSON",
+            "runtime_requirements": {
+                "source": (
+                    "top-level modules imported while building and smoke-testing "
+                    "the model, reduced to roots (a distribution another listed "
+                    "distribution requires is not repeated) and excluding torch's "
+                    "declared dependencies"
+                ),
+                "packages": runtime_requirements.get("packages") or [],
+                "unresolved_modules": runtime_requirements.get("unresolved_modules") or [],
+                "unresolved_note": (
+                    "imported top-level modules without their own distribution "
+                    "and outside site-packages; expected to be only modules "
+                    "shipped with this package"
+                ),
+            },
         },
         "exports": exports,
     }
@@ -365,6 +520,10 @@ def _write_metadata(
         f"- Parameters: {selected.get('parameter_count')}",
         f"- Inputs: {', '.join(inputs) or 'not recorded'}",
         f"- Outputs: {', '.join(outputs) or 'not recorded'}",
+        (
+            "- Runtime requirements: "
+            f"{', '.join(_requirement_specs(runtime_requirements.get('packages') or [])) or 'torch and numpy only'}"
+        ),
         "- Intended use: offline surrogate inference from finished simulation data.",
         "- Out of scope: live data, state estimation, online calibration and drift monitoring.",
         "- Out-of-domain policy: check `applicability.status` on every prediction.",
@@ -399,6 +558,7 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     arch = _read_json(arch_path, "architecture.json")
     metrics = _read_json(metrics_path, "metrics.json")
 
+    before_modules = set(sys.modules)
     try:
         torch, model, _module_name, factory_name, builder_file = _build_model(
             arch, job_dir
@@ -431,6 +591,9 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     _load_state(model, state)
     parameter_count = int(sum(parameter.numel() for parameter in model.parameters()))
     forward = _forward_smoke(torch, model, arch)
+    runtime_requirements = _runtime_requirements(
+        before_modules, (job_dir, Path(__file__).resolve().parent)
+    )
     exports = {
         "pt": {
             "status": "source",
@@ -483,10 +646,10 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
         ),
     }
     _json(model_dir / "selected_model.json", selected)
-    _write_inference(package_dir)
+    _write_inference(package_dir, runtime_requirements["packages"])
     _write_metadata(
         package_dir, job_dir, config, normalized_arch, selected, metrics,
-        result, exports,
+        result, exports, runtime_requirements,
     )
     status = "not_deployable" if metrics.get("deployable") is False else "ok"
     return {
@@ -502,6 +665,7 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
         "builder": normalized_arch["builder"],
         "builder_file": bool(builder_file),
         "torch_version": str(torch.__version__),
+        "runtime_requirements": _requirement_specs(runtime_requirements["packages"]),
         **({"warning": "metrics.json sets deployable=false"}
            if status == "not_deployable" else {}),
     }

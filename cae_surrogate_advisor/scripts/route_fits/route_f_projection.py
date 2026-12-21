@@ -63,6 +63,13 @@ METHODS = ("krylov", "irka", "both")
 ORDERINGS = ("NATURAL", "COLAMD", "MMD_ATA", "MMD_AT_PLUS_A")
 _DENSE_LIMIT = 3000
 _DROP_RATIO = 1e-10
+# A SuperLU factorization whose smallest |diag(U)| / max |diag(U)| falls below
+# this ratio was formed at (or within rounding of) a full-order pole: splu
+# accepts it, but the solves return noise and the basis collapses.
+_SINGULAR_PIVOT_RATIO = 1e-12
+# |Re p| <= _UNDAMPED_RATIO * |p| marks an undamped oscillation whose decay
+# time is meaningless but whose period still bounds the validation horizon.
+_UNDAMPED_RATIO = 1e-12
 
 
 def _int(params: dict, key: str, default: int, minimum: int | None = None) -> int:
@@ -169,6 +176,19 @@ def _dense(matrix: Any) -> np.ndarray:
     return matrix.toarray() if sp.issparse(matrix) else np.asarray(matrix, dtype=float)
 
 
+def _lu_pivot_ratio(factor: Any) -> float:
+    """``min |diag(U)| / max |diag(U)|`` of a SuperLU factor; 0 without a diagonal."""
+    upper = factor.U
+    diagonal = (
+        np.abs(upper.diagonal()) if sp.issparse(upper)
+        else np.abs(np.diag(np.asarray(upper)))
+    )
+    if diagonal.size == 0:
+        return 0.0
+    largest = float(np.max(diagonal))
+    return float(np.min(diagonal) / largest) if largest > 0.0 else 0.0
+
+
 def _normalized(vector: np.ndarray, basis: np.ndarray, count: int) -> np.ndarray | None:
     """Scale, orthogonalize twice against ``basis[:, :count]``, and normalize."""
     scale = float(np.max(np.abs(vector))) if vector.size else 0.0
@@ -225,11 +245,21 @@ def krylov_basis(
     for shift in shifts:
         shift_matrix = sp.identity(n, format="csc", dtype=dtype) * shift
         try:
-            factors.append(spla.splu((shift_matrix - a_csc.astype(dtype)).tocsc(), permc_spec=ordering))
+            factor = spla.splu(
+                (shift_matrix - a_csc.astype(dtype)).tocsc(), permc_spec=ordering
+            )
         except RuntimeError as error:
             raise StateSpaceError(
                 f"shift {shift:g} makes the full-order operator singular; choose another shift"
             ) from error
+        ratio = _lu_pivot_ratio(factor)
+        if ratio < _SINGULAR_PIVOT_RATIO:
+            raise StateSpaceError(
+                f"shift {shift:g} makes the full-order operator numerically singular "
+                f"(LU pivot ratio {ratio:.3g} < {_SINGULAR_PIVOT_RATIO:g}); "
+                "choose another shift"
+            )
+        factors.append(factor)
     basis = np.zeros((n, max_cols), dtype=dtype)
     count = 0
     currents = [np.asarray(factor.solve(b_live.astype(dtype)), dtype=dtype) for factor in factors]
@@ -272,11 +302,27 @@ def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str]:
 
 def horizon_from_poles(poles: np.ndarray, factor: float) -> tuple[float, str]:
     real = np.real(poles)
+    magnitude = np.abs(poles)
+    undamped = magnitude[np.abs(real) <= _UNDAMPED_RATIO * np.maximum(magnitude, 1e-300)]
+    horizon = 0.0
+    rule = ""
     stable = real[real < 0.0]
     if stable.size:
         slowest = float(np.min(np.abs(stable)))
         if slowest > 1e-300:
-            return factor / slowest, "horizon_factor_over_slowest_stable_pole"
+            horizon, rule = factor / slowest, "horizon_factor_over_slowest_stable_pole"
+    if undamped.size:
+        slowest_oscillation = float(np.min(undamped))
+        if slowest_oscillation > 1e-300:
+            oscillation = factor / slowest_oscillation
+            if oscillation > horizon:
+                horizon = oscillation
+                rule = (
+                    "horizon_factor_over_slowest_stable_pole_and_undamped_oscillation"
+                    if rule else "horizon_factor_over_slowest_undamped_oscillation"
+                )
+    if rule:
+        return horizon, rule
     if real.size:
         fastest = float(np.max(np.abs(real)))
         if fastest > 1e-300:
@@ -284,13 +330,33 @@ def horizon_from_poles(poles: np.ndarray, factor: float) -> tuple[float, str]:
     return 1.0, "default_horizon_no_poles"
 
 
-def _fallback_shift(a_std: Any, dense_limit: int) -> float | None:
-    """Real part of the stable pole closest to the imaginary axis, or None."""
+def _fallback_shift_candidates(a_std: Any, dense_limit: int) -> list[tuple[complex, str]]:
+    """Shifts left of the stable pole closest to the imaginary axis.
+
+    The dominant stable pole itself is a forbidden target: ``sI - A`` is
+    exactly singular there, and a shift that merely rounds onto it yields an
+    LU factorization with a near-zero pivot that ``splu`` accepts silently.
+    """
     poles, source = fom_poles(a_std, dense_limit)
     if source == "unavailable" or not poles.size:
-        return None
+        return []
     stable = np.real(poles)[np.real(poles) < 0.0]
-    return float(np.max(stable)) if stable.size else None
+    if not stable.size:
+        return []
+    sigma = float(np.max(stable))
+    return [
+        (complex(sigma - max(1e-3 * abs(sigma), 1e-6)), "dominant_stable_pole_offset_left"),
+        (complex(sigma - max(1e-2 * abs(sigma), 1e-5)), "dominant_stable_pole_offset_left_1pct"),
+        (complex(sigma / 2.0), "dominant_stable_pole_halved"),
+    ]
+
+
+def _shift_attempt(shifts: list[complex], rule: str, **extra: Any) -> dict[str, Any]:
+    return {
+        "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
+        "rule": rule,
+        **extra,
+    }
 
 
 def step_response(
@@ -589,10 +655,17 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     fom_report = describe(system)
     fom = standardize(system)
     n = fom.order
-    orders = [order for order in config["orders"] if order < n]
+    requested_orders = config["orders"]
+    orders = [order for order in requested_orders if order < n]
+    orders_rule = "explicit_parameter"
+    if not orders and "orders" not in params and n >= 2:
+        # The default ladder targets large FOMs; a small model still gets a
+        # ROM at the largest order below the full order.
+        orders = [n - 1]
+        orders_rule = "auto_full_order_minus_one"
     if not orders:
         raise StateSpaceError(
-            f"every requested order {config['orders']} is >= the full order {n}; lower orders"
+            f"every requested order {requested_orders} is >= the full order {n}; lower orders"
         )
     max_order = max(orders)
     dead = dead_inputs(fom)
@@ -620,30 +693,54 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         poles, poles_source = fom_poles(a_std, dense_limit)
     v_big = np.zeros((n, 0))
     basis_columns = 0
+    shift_attempts: list[dict[str, Any]] = []
     if needs_krylov or needs_stage:
         max_cols = max(max_order, stage_order) if needs_stage else max_order
-        try:
-            v_big = krylov_basis(a_std, b_live, shifts, max_cols, config["ordering"])
-        except StateSpaceError:
-            if explicit_shifts:
-                raise
-            fallback = _fallback_shift(a_std, dense_limit)
-            if fallback is None:
-                raise
-            shifts = [fallback]
-            shift_rule = "dominant_stable_pole_real_part_after_singular_default_zero"
-            v_big = krylov_basis(a_std, b_live, shifts, max_cols, config["ordering"])
-        basis_columns = int(v_big.shape[1])
-    if needs_stage and basis_columns <= max_order:
-        raise StateSpaceError(
-            f"the Krylov stage basis has only {basis_columns} columns, which cannot host "
-            f"IRKA for order {max_order}; lower orders"
-        )
-    if needs_krylov and basis_columns < min(orders):
-        raise StateSpaceError(
-            f"the Krylov basis has only {basis_columns} columns, below the smallest order "
-            f"{min(orders)}; lower orders"
-        )
+        shift_candidates: list[tuple[list[complex], str]] = [(shifts, shift_rule)]
+        if not explicit_shifts:
+            shift_candidates.extend(
+                ([shift], rule)
+                for shift, rule in _fallback_shift_candidates(a_std, dense_limit)
+            )
+        for candidate_shifts, candidate_rule in shift_candidates:
+            trial_columns = 0
+            failure = ""
+            try:
+                trial = krylov_basis(
+                    a_std, b_live, candidate_shifts, max_cols, config["ordering"]
+                )
+                trial_columns = int(trial.shape[1])
+                if needs_stage and trial_columns <= max_order:
+                    failure = (
+                        f"Krylov stage basis has only {trial_columns} columns, which "
+                        f"cannot host IRKA for order {max_order}"
+                    )
+                elif needs_krylov and trial_columns < min(orders):
+                    failure = (
+                        f"Krylov basis has only {trial_columns} columns, below the "
+                        f"smallest order {min(orders)}"
+                    )
+            except StateSpaceError as error:
+                failure = str(error)
+            if failure:
+                shift_attempts.append(_shift_attempt(
+                    candidate_shifts, candidate_rule, columns=trial_columns, error=failure,
+                ))
+                continue
+            v_big = trial
+            shifts = candidate_shifts
+            shift_rule = candidate_rule
+            basis_columns = trial_columns
+            break
+        if not basis_columns:
+            attempts = "; ".join(
+                f"{item['rule']} {[entry['real'] for entry in item['shifts']]}: {item['error']}"
+                for item in shift_attempts
+            )
+            raise StateSpaceError(
+                "no shift produced a Krylov basis large enough for the requested orders "
+                f"({attempts}); pass shifts=<value> away from the full-order poles, or lower orders"
+            )
 
     if poles is None:
         v_max = v_big[:, :max_order]
@@ -749,6 +846,8 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "method": chosen["method"],
         "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
         "shift_rule": shift_rule,
+        **({"shift_attempts": shift_attempts} if shift_attempts else {}),
+        "orders_rule": orders_rule,
         "ordering": config["ordering"],
         "stage_order": stage_order if chosen["method"] == "irka" and needs_stage else None,
         "irka": chosen["irka"],

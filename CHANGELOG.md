@@ -1,5 +1,101 @@
 # Changelog
 
+## v0.23.3 - 2026-12-21（opencode v0.23.2 评审修复）
+
+### Fixed
+
+- Route F loader, P1-1: `standardize()` crashed with `AttributeError` for a
+  dense `A` together with a non-identity `E` (`dia @ ndarray` returns a
+  dense array, which has no `.tocsc()`); only the `dense_solve` branch
+  wrapped the product. The `row_scaling` branch now wraps both products in
+  `sp.csc_matrix`. The layout is documented for `.mat`/`.npz`/`.red`, but no
+  fixture had ever carried such an `E`, so the path had never run.
+- Route F loader, P1-2: the `A_data`/`A_indices`/`A_indptr`/`A_shape`
+  branch was unreachable (the loop skipped a key before looking for its
+  prefixed form), and a file written by `scipy.sparse.save_npz` itself
+  (unprefixed keys, `format` stored as bytes) was refused with "does not
+  contain A/B/C". Both layouts load now (csc/csr/bsr; coo and dia name the
+  supported formats in the error), and membership is tested through
+  `payload.files` rather than `payload.get`.
+- Route D, P2-1: a copied job directory wrote its result, checkpoint and
+  metrics into the directory named by the inherited `config["job_dir"]`,
+  while the copy itself was finalized as `failed` with `returncode: 0` and
+  no error. The runner takes `--job-dir`, `run_training` always passes the
+  launched directory, records the override in `result.json`
+  (`job_dir`, `job_dir_override`) and in the returned note, and regenerates
+  an outdated `train.py` from the current runner before launching.
+  `_finalize` now states why an attempt without a `result.json` error
+  counts as failed ("training process exited with code N without writing
+  result.json", ...).
+- Route F, P2-2: the fallback shift was the real part of the dominant
+  stable pole, i.e. exactly a full-order pole; SuperLU factors that matrix
+  without raising, the solves return noise, the basis collapses and the
+  user was told to lower the order. Every factorization now checks
+  `min|diag(U)| / max|diag(U)|` against 1e-12 and treats a smaller ratio as
+  singular; the fallback candidates sit left of the pole (`sigma -
+  max(1e-3|sigma|, 1e-6)`, then `sigma - max(1e-2|sigma|, 1e-5)`, then
+  `sigma / 2`); every attempt is recorded in `shift_attempts`; the final
+  error lists the attempts. An explicit `shifts=` gets the same guard.
+- Route F, P3-1: `horizon_from_poles` used `|Re p|` only, so an undamped
+  oscillator (purely imaginary poles) fell to `default_horizon_no_poles`
+  and reported a 9.4% error over 1 s of a 12.6 s period. Undamped poles
+  (`|Re p| <= 1e-12 |p|`) now contribute `factor / |p|`. Damped poles keep
+  the decay-time rule on purpose: `|p|` for a lightly damped mode would
+  shrink a 600 s horizon to about 12 s, which is the wrong direction.
+- Route F, P3-2: a small FOM (n=5) with the default ladder `24,48,72`
+  failed with "every requested order >= the full order". Without an
+  explicit `orders` parameter the ladder is `[n-1]` and the result records
+  `orders_rule = auto_full_order_minus_one`; an explicit `orders` that is
+  too large is still refused.
+- Route D, P2-3: the portable package declared only `torch>=2.0` and
+  `numpy>=1.24` although the GeoTransolver builder imports `physicsnemo`
+  at inference time, so a clean environment installed from the package
+  could not run `predict.py`. `import_fit_result` diffs `sys.modules`
+  across the build and the forward smoke, maps the new top-level modules
+  to distributions, drops the torch dependency closure and the modules
+  shipped inside the package, keeps only roots, and writes them to
+  `inference/requirements.txt`, `manifest.inference.runtime_requirements`
+  and the model card. The static `neural_operator_inference/requirements.txt`
+  is removed; the file is generated per package.
+
+### Added
+
+- CI job `wheel-install` (ubuntu, Python 3.12): builds the wheel, installs
+  it, asserts that `cae_surrogate_advisor` resolves inside site-packages,
+  and runs the full suite from outside the checkout with
+  `CAE_SMOKE_TEST_INSTALLED=1`. In that mode `smoke_lib` takes every script
+  path from the installed package and refuses to run if the import fell
+  back to the checkout. README and HANDOFF now require this job (and every
+  other) green before a tag is created; v0.22.0, v0.23.0 and v0.23.1 were
+  tagged on red CI.
+- Route F result fields `shift_attempts` and `orders_rule`; Route D result
+  fields `job_dir` and `job_dir_override`; runner flag `--job-dir`.
+
+### Deferred
+
+- `time_index=all` timestamp consistency is still checked at training time
+  only, not when the job is scaffolded.
+- Docker thread and cgroup limits (`OMP_NUM_THREADS` from the cpu quota or
+  `sched_getaffinity`) and a `runner` option for `docker exec`.
+
+### Verified
+
+- Full suite from the repository with every library installed: 190 pass / 1
+  skip (posix only) / 0 fail. ruff, pyflakes and mypy (69 files) clean.
+- Full suite against a `pip --target` install of the built wheel, run from
+  outside the checkout: 190 pass / 1 skip / 0 fail.
+- Route F: 18 layout combinations (six storage layouts x no E / diagonal E
+  / dense E) load; a 12th-order integrator-plus-real-pole system leaves the
+  singular default shift 0 for `dominant_stable_pole_offset_left` and fits
+  `orders=8`; `krylov_basis` with a shift on a full-order pole raises
+  "numerically singular" (pivot ratio 1.8e-15); the undamped horizon is
+  12.0 s; n=5 selects order 4 automatically; explicit `orders=24` is still
+  refused.
+- Route D: a copied job with a stale `job_dir` and a dead pid completes,
+  writes into the copy, leaves the original untouched and reports the
+  override. The GeoTransolver package lists `nvidia-physicsnemo>=2.0.0` and
+  17 root dependencies with `unresolved_modules: []`.
+
 ## v0.23.2 - 2026-12-21（v0.23.0 CI 补丁，第二条）
 
 ### Fixed
