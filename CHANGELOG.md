@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.23.1 - 2026-12-21（v0.23.0 CI 补丁）
+
+### Fixed
+
+- `test_route_f` without pyMOR aborted the whole smoke suite on every CI
+  runner that has the MCP SDK installed: all `smoke` and `adapters` jobs of
+  v0.23.0 were red for this reason, only the `no mcp SDK` job was green. The
+  IRKA refusal check assumed `fit_surrogate(route="F", params="method=both")`
+  returns a dict, but with the SDK present the MCP wrapper raises
+  `ToolError` carrying the same JSON payload. The check now accepts both
+  forms, as `test_route_fits` already does. The branch had never run on the
+  development machine because pyMOR is installed there.
+
+### Verified
+
+- `test_route_f` with pyMOR hidden from the test process and its fitter
+  subprocesses (`sitecustomize` on `PYTHONPATH`): 15 pass / 0 fail; with
+  pyMOR visible: 15 / 0. ruff, pyflakes and mypy clean on the changed file.
+
 ## v0.23.0 - 2026-12-21（Route F 从 plan-only 变为可执行 + Route D 模板 P1）
 
 ### Added

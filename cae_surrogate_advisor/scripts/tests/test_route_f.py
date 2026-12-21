@@ -82,11 +82,16 @@ def run(ctx):
 
     if not have_pymor:
         # ---- Without pyMOR the IRKA request is refused with the install
-        # command; the Krylov-only request is not blocked by pyMOR.
-        refused = mcp_mod.fit_surrogate(
-            route="F", data_dir=str(data_dir), params="method=both;orders=8",
-        )
-        refused_text = json.dumps(refused)
+        # command; the Krylov-only request is not blocked by pyMOR.  Direct
+        # calls return the structured dict; MCP calls raise ToolError whose
+        # message is the same JSON payload.
+        try:
+            refused = mcp_mod.fit_surrogate(
+                route="F", data_dir=str(data_dir), params="method=both;orders=8",
+            )
+            refused_text = json.dumps(refused)
+        except Exception as exc:  # noqa: BLE001
+            refused_text = str(exc)
         import cae_surrogate_advisor.cae_fit_common as fit_common
 
         check(
