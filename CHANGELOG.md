@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.23.2 - 2026-12-21（v0.23.0 CI 补丁，第二条）
+
+### Fixed
+
+- The second v0.23.0 CI blocker, hidden behind the first one because the
+  suite aborted: `test_adapters` imports every script under `scripts/` as a
+  package member, and the Route D template
+  `route_d_templates/geotransolver_crash.py` (added in v0.22.0) imports torch
+  at module level. The CI `smoke` and `adapters` runners do not install torch,
+  so the `ModuleNotFoundError` aborted the suite. The check now skips a module
+  only when the missing import is a library registered in
+  `cae_runtime.LIBRARY_SPECS` (torch, pyMOR, EZyRB, ...) and reports the skips
+  in the check detail. A bare import of a sibling module (`result_contract`,
+  ...) is not in that set and still fails the check as the package-member
+  regression it is; `export_formats/torch_model.py` keeps its explicit
+  exclusion because it exits with `SystemExit` instead of raising.
+- Recorded late: CI has been red on every `smoke` / `adapters` job since
+  v0.22.0 (`17fdd99`, the commit that introduced the template); v0.21.1 was
+  the last green run. v0.22.0 and v0.23.0 were released on local results only,
+  and the v0.23.1 fix exposed this second blocker.
+
+### Verified
+
+- Simulated CI `smoke` environment (torch, pyMOR, EZyRB, PyDMD and SMT hidden
+  from the test process and every subprocess through a `sitecustomize` on
+  `PYTHONPATH`, launched from the repository root like CI): 158 pass / 22
+  skip / 0 fail; `scripts import as package members` imports 33 modules and
+  records the one torch-dependent template as skipped.
+- Full suite with every library installed: 182 pass / 1 skip / 0 fail, the
+  import check imports all 35 modules with nothing skipped. ruff, pyflakes
+  and mypy clean.
+
 ## v0.23.1 - 2026-12-21（v0.23.0 CI 补丁）
 
 ### Fixed

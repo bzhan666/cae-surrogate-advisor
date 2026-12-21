@@ -82,6 +82,13 @@ def run(ctx):
               mcp_d3plot["returncode"] != 0
               and bool(mcp_d3plot.get("report_head", "")))
 
+    # A script may fail to import only because a registered third-party
+    # library is absent (Route D templates import torch, Route F IRKA imports
+    # pyMOR, ...).  A bare import of a sibling module is not in this set and
+    # still fails the check as the package-member regression it is.
+    optional_modules = {
+        str(spec["module"]).split(".")[0] for spec in cae_runtime.LIBRARY_SPECS.values()
+    }
     script_module_names = sorted(
         ".".join(path.relative_to(SCRIPTS).with_suffix("").parts)
         for path in SCRIPTS.rglob("*.py")
@@ -95,10 +102,17 @@ def run(ctx):
             or importlib.util.find_spec("torch") is not None
         )
     )
-    script_modules = [
-        importlib.import_module(f"cae_surrogate_advisor.scripts.{name}")
-        for name in script_module_names
-    ]
+    script_modules = []
+    missing_optional: dict[str, str] = {}
+    for name in script_module_names:
+        try:
+            script_modules.append(
+                importlib.import_module(f"cae_surrogate_advisor.scripts.{name}"))
+        except ModuleNotFoundError as exc:
+            missing = (exc.name or "").split(".")[0]
+            if missing not in optional_modules:
+                raise
+            missing_optional[name] = missing
     check(
         "scripts import as package members",
         len(script_modules) >= 18
@@ -106,7 +120,7 @@ def run(ctx):
             (module.__package__ or "").startswith("cae_surrogate_advisor.scripts")
             for module in script_modules
         ),
-        f"imported={len(script_modules)}",
+        f"imported={len(script_modules)} skipped_missing_library={missing_optional}",
     )
     package_exporter = importlib.import_module(
         "cae_surrogate_advisor.scripts.export_surrogate_package"
