@@ -109,6 +109,13 @@ jobs:
           python -m build --wheel --outdir "${{ runner.temp }}/dist"
           python -m pip install "${{ runner.temp }}"/dist/*.whl
           python -m pip install "onnx>=1.16,<2.0" "onnxruntime>=1.17,<2.0"
+
+      # Run from outside the checkout: with the repository as the working
+      # directory, ``python -`` puts it at sys.path[0] and the import resolves
+      # to the source tree instead of the installed wheel.
+      - name: Assert the package resolves to site-packages
+        working-directory: ${{ runner.temp }}
+        run: |
           python - <<'PY'
           import pathlib
           import site
