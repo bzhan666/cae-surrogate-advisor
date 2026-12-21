@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -183,6 +184,39 @@ def combine_output(stdout: str, stderr: str) -> str:
     """Join non-empty stdout and stderr while preserving stream boundaries."""
     parts = [part.rstrip() for part in (stdout, stderr) if part and part.strip()]
     return "\n".join(parts)
+
+
+_MISSING_MODULE_RE = re.compile(r"No module named '([^']+)'")
+_MODULE_TO_PACKAGE = {
+    "torch": "torch",
+    "ezyrb": "EZyRB",
+    "pydmd": "PyDMD",
+    "smt": "SMT",
+    "pymor": "pyMOR",
+    "sklearn": "scikit-learn",
+    "pandas": "pandas",
+    "scipy": "scipy",
+    "numpy": "numpy",
+    "onnx": "onnx",
+    "onnxruntime": "onnxruntime",
+    "physicsnemo": "PhysicsNeMo",
+}
+
+
+def missing_from_diagnostic(text: str) -> list[str]:
+    """Map ``ModuleNotFoundError`` output to package names.
+
+    ``find_spec`` only proves that a top-level module exists; a package such
+    as EZyRB can still fail at import time because one of its own hard
+    dependencies is missing.  This turns the resulting traceback into the
+    same structured ``missing_libraries`` answer the pre-flight check gives.
+    """
+    names: list[str] = []
+    for module in _MISSING_MODULE_RE.findall(text or ""):
+        package = _MODULE_TO_PACKAGE.get(module.split(".", 1)[0])
+        if package and package not in names:
+            names.append(package)
+    return names
 
 
 def cae_runtime_validation_error(message: str, **details) -> dict:

@@ -536,13 +536,22 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                     if route == "D"
                     else route_reason
                 )
-                return {
+                matched: dict[str, Any] = {
                     "route": route,
                     "kind": kind,
                     "candidate_routes": routes_for_kind,
                     "feasible": True,
                     "reason": reason,
                 }
+                first = routes_for_kind[0]
+                if route != first:
+                    matched["fallback_from"] = first
+                    matched["reason"] = (
+                        f"{route_reason}; {first} is not runnable here, "
+                        f"falling back to {route}"
+                        + (discover_hint if route == "D" else "")
+                    )
+                return matched
             missing_installs.extend(availability["install_commands"])
         first = routes_for_kind[0]
         return {
@@ -660,6 +669,8 @@ def plan_training_impl(
         ),
         "route_serves_intent": serves_intent,
     }
+    if auto_route_info and auto_route_info.get("fallback_from"):
+        intent_routing["fallback_from"] = auto_route_info["fallback_from"]
 
     availability = route_feasibility()[route]
     open_source_toolchain = {
@@ -768,6 +779,12 @@ def plan_training_impl(
         executable = False
 
     gaps = []
+    if auto_route_info and auto_route_info.get("fallback_from"):
+        gaps.append(
+            f"route {route} is a fallback: "
+            f"{auto_route_info['fallback_from']} is the first candidate for "
+            "this intent but is not runnable here"
+        )
     if availability["install_commands"]:
         gaps.append(
             "install route dependencies: "

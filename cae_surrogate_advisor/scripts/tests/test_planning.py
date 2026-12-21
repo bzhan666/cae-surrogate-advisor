@@ -44,10 +44,18 @@ def run(ctx):
           and plan_f.get("reference_tutorials")
           and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
     series_dir = str(fx["parametric_series"])
-    plan_field = mcp_mod.plan_training(
-        series_dir, route="AUTO", task_intent="field",
-        response_format="report",
-    )
+    from unittest import mock
+
+    import cae_surrogate_advisor.cae_planning as planning
+
+    # Pin feasibility so the recommendation checks data routing rather
+    # than what happens to be installed on this machine.
+    all_feasible = planning.route_feasibility()
+    with mock.patch.object(planning, "route_feasibility", lambda: all_feasible):
+        plan_field = mcp_mod.plan_training(
+            series_dir, route="AUTO", task_intent="field",
+            response_format="report",
+        )
     check("mcp plan field intent routes parametric series to D",
           plan_field.get("route") == "D"
           and plan_field.get("task_intent") == "field"
@@ -58,13 +66,31 @@ def run(ctx):
           == plan_field.get("route_availability", {}).get("feasible"),
           json.dumps(plan_field.get("auto_route_info", {}))[:200])
 
+    # When the first candidate for the intent is not runnable here, AUTO
+    # falls back to the next feasible one and says so instead of silently
+    # returning a different route.
+    d_infeasible = {
+        route: {**info, "feasible": route != "D"}
+        for route, info in all_feasible.items()
+    }
+    with mock.patch.object(planning, "route_feasibility", lambda: d_infeasible):
+        plan_fallback = mcp_mod.plan_training(
+            series_dir, route="AUTO", task_intent="field",
+            response_format="report",
+        )
+    check("mcp plan flags a feasible fallback from an infeasible first candidate",
+          plan_fallback.get("route") == "B"
+          and plan_fallback.get("auto_route_info", {}).get("fallback_from") == "D"
+          and plan_fallback.get("intent_routing", {}).get("fallback_from") == "D"
+          and plan_fallback.get("intent_routing", {}).get("route_serves_intent") is True
+          and "falling back to B" in plan_fallback.get("auto_route_info", {}).get(
+              "reason", "")
+          and any("fallback" in gap for gap in plan_fallback.get("gaps", [])),
+          json.dumps(plan_fallback.get("auto_route_info", {}))[:200])
+
     # The recommendation is a property of the data: with every route reported
     # infeasible, AUTO still names Route D and the plan carries the install
     # commands instead of refusing to recommend anything.
-    from unittest import mock
-
-    import cae_surrogate_advisor.cae_planning as planning
-
     offline = {
         route: {
             **info,

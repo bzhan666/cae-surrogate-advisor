@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import cae_runtime
 from .cae_fit_common import (
@@ -109,7 +110,8 @@ def run_route_c(
     status = "ok" if returncode == 0 else "error"
     if returncode == 0 and metrics_payload.get("selected_deployable") is False:
         status = "not_deployable"
-    return {
+    diagnostic = combine_output(stdout, stderr)
+    result: dict[str, Any] = {
         "route": "C",
         "method": method,
         "status": status,
@@ -130,5 +132,15 @@ def run_route_c(
         },
         "exports": exports,
         "returncode": returncode,
-        "report_tail": combine_output(stdout, stderr)[-4000:],
+        "report_tail": diagnostic[-4000:],
     }
+    if status == "error":
+        missing = cae_runtime.missing_from_diagnostic(diagnostic)
+        if missing:
+            result["error"] = "missing required libraries for this route"
+            result["missing_libraries"] = missing
+            result["install_commands"] = [
+                cae_runtime.LIBRARY_SPECS[name]["install"]
+                for name in missing if name in cae_runtime.LIBRARY_SPECS
+            ]
+    return result

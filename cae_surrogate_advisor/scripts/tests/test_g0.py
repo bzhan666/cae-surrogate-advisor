@@ -130,6 +130,28 @@ def run(ctx):
           probe_rc == 0 and probe_payload.get("torch_imported") is False,
           json.dumps(probe_payload)[:200])
 
+    from unittest import mock
+
+    mcp_mod._GPU_PROBE_CACHE.clear()
+    original_gpu_run = mcp_mod.cae_runtime.cae_runtime_run
+    gpu_calls = {"n": 0}
+
+    def counting_run(args, timeout=None):
+        gpu_calls["n"] += 1
+        return original_gpu_run(args, timeout=timeout)
+
+    try:
+        with mock.patch.object(
+            mcp_mod.cae_runtime, "cae_runtime_run", counting_run
+        ):
+            mcp_mod.env_probe("compact")
+            mcp_mod.env_probe("compact")
+        check("env_probe caches the torch subprocess per process",
+              gpu_calls["n"] == 1,
+              json.dumps(gpu_calls))
+    finally:
+        mcp_mod._GPU_PROBE_CACHE.clear()
+
     rc, out = run([lin, "--config", cfg["linear"], "--audit"])
     check("audit", rc == 0 and "audit-only mode" in out and "numeric rank" in out)
 

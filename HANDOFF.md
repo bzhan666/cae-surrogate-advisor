@@ -43,10 +43,20 @@ finished when the pid is gone or the creation time no longer matches, which
 closes the pid-reuse hole that used to leave jobs `running` forever. Old job
 files without `pid_create_time` still work: the check is skipped.
 
-`cancel_training(job_dir, timeout=10)` terminates a live job (SIGTERM then
-SIGKILL on POSIX, `taskkill` escalation on Windows), marks it `cancelled`, and
-finalizes an already-exited job instead. `run_training` removes a stale
-`result.json` before starting, so a failed retry can never look completed.
+`cancel_training(job_dir, timeout=10, force=False)` terminates a live job
+(SIGTERM then SIGKILL on POSIX, `taskkill` escalation on Windows), marks it
+`cancelled`, and finalizes an already-exited job instead. On Windows the call
+is bounded by `timeout` plus at most two `taskkill` invocations (each capped
+at 5 s) and a 2 s forced wait; a nonzero `taskkill` exit code skips the
+graceful wait instead of polling for the full timeout. `run_training`
+removes a stale `result.json` before starting, so a failed retry can never
+look completed.
+
+Two honesty rules: a job whose `pid_create_time` is unknown (the process
+exited before the stamp could be read) cannot be told from a recycled pid, so
+`cancel_training` refuses unless `force=True`; and an async job's exit code
+is never observed by this process, so `job_status` / `cancel_training` report
+`returncode: null` for it rather than inventing 0 or 1.
 
 ## Training entrypoint contract
 

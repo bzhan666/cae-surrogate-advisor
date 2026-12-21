@@ -6,7 +6,7 @@ structured evidence.
 
 | Tool | Purpose | Side effects |
 |---|---|---|
-| `env_probe()` | Compact route/library/GPU availability | none by default; GitHub read only when `check_discover=True` |
+| `env_probe()` | Compact route/library/GPU availability; the torch GPU probe is cached per server process, restart to refresh after installing torch | none by default; GitHub read only when `check_discover=True` |
 | `g0_audit(path)` | Detect and inventory supported CAE packages; report field/scalar `capabilities` and set `task_intent_required` when both are present | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |

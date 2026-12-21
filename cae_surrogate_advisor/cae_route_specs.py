@@ -38,8 +38,10 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         install="pip install numpy",
     ),
     "B": RouteSpec(
-        min_packages=("numpy", "EZyRB"),
-        optimal_packages=("numpy", "EZyRB", "OpenTURNS"),
+        # EZyRB's reduction/AE modules import torch at import time, so a
+        # find_spec("ezyrb") hit alone does not make Route B runnable.
+        min_packages=("numpy", "EZyRB", "torch"),
+        optimal_packages=("numpy", "EZyRB", "torch", "OpenTURNS"),
         primary="EZyRB (POD + RBF/Kriging/MLP)",
         library_alternatives=("OpenTURNS (KL + PCE)", "SMT (PODI)"),
         primary_packages=("EZyRB",),

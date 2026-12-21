@@ -149,7 +149,7 @@ def check_params(route: str, method: str, params: dict) -> None:
 
 def missing_libraries(route: str, method: str) -> list[str]:
     if route == "B":
-        required = ["numpy", "EZyRB"]
+        required = ["numpy", "EZyRB", "torch"]
     elif route == "E":
         required = ["numpy", "SMT"]
     elif method == "dmd":
@@ -235,7 +235,7 @@ def run_fitter(
         payload = read_json_if_exists(fit_json)
         diagnostic = combine_output(stdout, stderr)
     if returncode != 0 or payload.get("status") != "ok":
-        return {
+        failure: dict[str, Any] = {
             "route": route,
             "method": method,
             "status": "error",
@@ -244,6 +244,15 @@ def run_fitter(
             "fit_dir": str(fit_dir),
             "report_tail": diagnostic[-4000:],
         }
+        missing = cae_runtime.missing_from_diagnostic(diagnostic)
+        if missing:
+            failure["error"] = "missing required libraries for this route"
+            failure["missing_libraries"] = missing
+            failure["install_commands"] = [
+                cae_runtime.LIBRARY_SPECS[name]["install"]
+                for name in missing if name in cae_runtime.LIBRARY_SPECS
+            ]
+        return failure
     model_path = Path(str(payload.get("fit_model") or ""))
     npz_path = Path(str(payload.get("fit_npz") or ""))
     if not model_path.is_file() or not npz_path.is_file():

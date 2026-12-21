@@ -94,16 +94,13 @@ cancel_training = _route_d_tool(_route_d.cancel_training)
 
 
 # --------------------------------------------------------------------------
-def env_probe(
-    response_format: Literal["compact", "report"] = "compact",
-    check_discover: bool = False,
-) -> dict:
-    """Read-only Python/route/GPU availability probe."""
-    result: dict[str, Any]
-    libs = _library_status()
-    routes = route_feasibility()
+_GPU_PROBE_CACHE: dict[str, Any] = {}
 
-    gpu = None
+
+def _probe_gpu() -> dict[str, Any] | None:
+    """Probe torch/CUDA once per process; cached until the server restarts."""
+    if "value" in _GPU_PROBE_CACHE:
+        return _GPU_PROBE_CACHE["value"]
     probe = (
         "import importlib.util, json\n"
         "spec = importlib.util.find_spec('torch')\n"
@@ -129,6 +126,7 @@ def env_probe(
                 parsed = value
         except json.JSONDecodeError:
             parsed = {}
+    gpu: dict[str, Any] | None
     if parsed.get("status") == "missing":
         gpu = None
     elif parsed.get("status") == "ok":
@@ -138,6 +136,25 @@ def env_probe(
             "error": cae_runtime.combine_output(stdout, stderr)[-1000:]
             or f"torch probe exited with {returncode}"
         }
+    _GPU_PROBE_CACHE["value"] = gpu
+    return gpu
+
+
+def env_probe(
+    response_format: Literal["compact", "report"] = "compact",
+    check_discover: bool = False,
+) -> dict:
+    """Read-only Python/route/GPU availability probe.
+
+    The GPU probe spawns one torch subprocess and is cached for the
+    lifetime of this server process; restart the server after installing
+    or removing torch to refresh it.
+    """
+    result: dict[str, Any]
+    libs = _library_status()
+    routes = route_feasibility()
+
+    gpu = _probe_gpu()
 
     solvers = {}
     for label, bins in {

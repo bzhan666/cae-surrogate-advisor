@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.21.0 - 2026-12-21（半安装环境与 Route D 生命周期）
+
+### Fixed
+
+- Route B now requires torch in its minimum package set. `ezyrb` can be
+  present while its reduction/AE modules fail at import time because torch is
+  missing, so `find_spec("ezyrb")` alone overstated feasibility. A fitter
+  subprocess that dies with `ModuleNotFoundError` is also mapped back to the
+  same structured `missing_libraries` / `install_commands` answer the
+  pre-flight check gives, instead of returning a raw traceback.
+- `auto_route` reports `fallback_from` when the first candidate for the
+  intent is not runnable here and a later feasible candidate is selected.
+  The plan carries the same flag in `intent_routing` and `gaps`; the field
+  intent no longer slides from D to B without saying so.
+- Windows `cancel_training` no longer spends `2 x timeout`. Each `taskkill`
+  call has its own 5-second budget independent of the graceful-wait
+  deadline, a nonzero `taskkill` exit code skips the wait, and the forced
+  attempt runs immediately. Measured with `timeout=3`: 7.23 s before,
+  3.36 s after, and the process is actually gone.
+- `cancel_training(job_dir, timeout=10, force=False)` refuses to kill a job
+  whose `pid_create_time` is unknown, because a recycled pid cannot be told
+  from the job process; `force=True` accepts that risk explicitly.
+- `job_status` and `cancel_training` report `returncode: null` for an async
+  job that finished on its own. The exit code is not observed by this
+  process, so inventing 0 or 1 from the presence of `result.json` was
+  metadata that could be wrong.
+- `env_probe` caches the torch subprocess per server process. The probe
+  costs about 2.3 s here, and repeated calls no longer pay it every time;
+  restart the server after installing or removing torch.
+
+### Verified
+
+- Windows full regression: **149/149 PASS** (142 before this release).
+- ruff and mypy clean: **61 source files, no issues**.
+
 ## v0.20.3 - 2026-12-18（Route D 无 torch 冒烟补丁）
 
 ### Fixed

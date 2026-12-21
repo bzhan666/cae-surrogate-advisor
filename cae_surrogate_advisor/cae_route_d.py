@@ -41,6 +41,8 @@ SCHEMA_VERSION = "1.0"
 JOB_FILE = "job.json"
 RESULT_FILE = "result.json"
 LOG_FILE = "train.log"
+_TASKKILL_TIMEOUT = 5.0
+_FORCED_WAIT = 2.0
 
 Architecture = Literal[
     "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino", "custom"
@@ -373,22 +375,46 @@ def _pid_alive(pid: int, create_time: int | None = None) -> bool:
     return _process_create_time(pid) == int(create_time)
 
 
+def _identity_known(create_time: Any) -> bool:
+    """Whether a job carries a usable process-creation stamp."""
+    try:
+        return create_time is not None and int(create_time) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _terminate_process(pid: int, timeout: int) -> None:
-    """Terminate a job process, escalating from graceful to forced."""
+    """Terminate a job process, escalating from graceful to forced.
+
+    On Windows the whole call is bounded by ``timeout`` seconds plus at most
+    two short ``taskkill`` invocations and a two-second forced wait.  A
+    nonzero ``taskkill`` return code means the process cannot be closed
+    gracefully (console processes answer 128 or 255), so the wait is
+    skipped and the forced attempt runs immediately.  Each ``taskkill``
+    gets its own budget: clamping it to the graceful-wait deadline let a
+    slow console process starve the forced kill entirely.
+    """
     if sys.platform == "win32":
-        for args in (
-            ["taskkill", "/PID", str(pid), "/T"],
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-        ):
+        deadline = time.time() + max(1, int(timeout))
+
+        def taskkill(args: list[str]) -> bool:
             try:
-                subprocess.run(args, capture_output=True, timeout=timeout)
+                proc = subprocess.run(
+                    args, capture_output=True, timeout=_TASKKILL_TIMEOUT
+                )
             except (OSError, subprocess.TimeoutExpired):
-                continue
-            deadline = time.time() + timeout
+                return False
+            return proc.returncode == 0
+
+        if taskkill(["taskkill", "/PID", str(pid), "/T"]):
             while time.time() < deadline and _pid_exists(pid):
                 time.sleep(0.1)
             if not _pid_exists(pid):
                 return
+        if taskkill(["taskkill", "/PID", str(pid), "/T", "/F"]):
+            forced_deadline = time.time() + _FORCED_WAIT
+            while time.time() < forced_deadline and _pid_exists(pid):
+                time.sleep(0.1)
         return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
@@ -706,10 +732,7 @@ def job_status(
     if str(job.get("status")) == "running":
         pid = int(job.get("pid") or 0)
         if not pid or not _pid_alive(pid, job.get("pid_create_time")):
-            result_path = path / RESULT_FILE
-            path, job = _finalize(
-                path, job, 0 if result_path.is_file() else 1
-            )
+            path, job = _finalize(path, job, None)
     payload = _status_payload(path, job)
     payload["log_tail"] = _tail(
         path / str(job.get("log") or LOG_FILE), tail_lines
@@ -790,8 +813,14 @@ def import_fit_result(
     return payload
 
 
-def cancel_training(job_dir: str, timeout: int = 10) -> dict:
-    """Stop a running job; exited jobs are finalized instead."""
+def cancel_training(
+    job_dir: str, timeout: int = 10, force: bool = False,
+) -> dict:
+    """Stop a running job; exited jobs are finalized instead.
+
+    ``force=True`` is required when ``pid_create_time`` is unknown, because
+    without it a recycled pid cannot be distinguished from the job process.
+    """
     if timeout < 1:
         return _error("timeout must be at least 1 second")
     try:
@@ -803,6 +832,12 @@ def cancel_training(job_dir: str, timeout: int = 10) -> dict:
     pid = int(job.get("pid") or 0)
     create_time = job.get("pid_create_time")
     if pid and _pid_alive(pid, create_time):
+        if not _identity_known(create_time) and not force:
+            return _error(
+                "refusing to cancel: pid_create_time is unknown for this "
+                "job, so the pid cannot be verified; retry with force=True "
+                "if you accept the risk of killing a recycled pid"
+            )
         _terminate_process(pid, int(timeout))
         if _pid_alive(pid, create_time):
             return _status_payload(
@@ -819,8 +854,7 @@ def cancel_training(job_dir: str, timeout: int = 10) -> dict:
         }
         _write_job(path / JOB_FILE, job)
         return _status_payload(path, job)
-    result_path = path / RESULT_FILE
-    path, job = _finalize(path, job, 0 if result_path.is_file() else 1)
+    path, job = _finalize(path, job, None)
     return _status_payload(path, job, note="process already exited")
 
 

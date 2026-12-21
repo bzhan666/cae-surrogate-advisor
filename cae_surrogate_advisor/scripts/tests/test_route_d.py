@@ -146,7 +146,8 @@ def run(ctx):
     ) or route_d.job_status(str(route_d_dir))
     check("route d job completes and reports a result",
           state.get("status") in ("completed", "not_deployable")
-          and state.get("returncode") == 0
+          # An async job's exit code is not observed by this process.
+          and state.get("returncode") is None
           and state.get("result", {}).get("deployable") is True,
           json.dumps(state.get("result", {}))[:200])
 
@@ -282,7 +283,8 @@ def run(ctx):
     reused_state = route_d.job_status(str(reused))
     check("route d job_status rejects a reused pid",
           reused_state.get("status") == "failed"
-          and reused_state.get("alive") is False,
+          and reused_state.get("alive") is False
+          and reused_state.get("returncode") is None,
           json.dumps(reused_state)[:200])
 
     # The POSIX probe only runs in Linux training containers, so drive it
@@ -332,6 +334,62 @@ def run(ctx):
           and cancelled.get("status") == "cancelled"
           and cancelled.get("alive") is False,
           json.dumps(cancelled)[:200])
+
+    # Without a process-creation stamp a recycled pid cannot be told apart
+    # from the job, so cancel refuses unless the caller accepts the risk.
+    force_dir = work / "route_d_cancel_force"
+    route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]), output=str(force_dir),
+        architecture="custom", training_entrypoint=str(slow_entry),
+    )
+    route_d.run_training(str(force_dir))
+    force_started = _wait_until(
+        lambda: (force_dir / "started.txt").is_file()
+        and route_d.job_status(str(force_dir)).get("alive") is True
+    )
+    force_job_path = force_dir / "job.json"
+    force_job = json.loads(force_job_path.read_text(encoding="utf-8-sig"))
+    force_pid = int(force_job.get("pid") or 0)
+    force_job["pid_create_time"] = None
+    force_job_path.write_text(json.dumps(force_job), encoding="utf8")
+    refused = route_d.cancel_training(str(force_dir), timeout=2)
+    still_alive = route_d.job_status(str(force_dir)).get("alive")
+    forced = route_d.cancel_training(str(force_dir), timeout=15, force=True)
+    check("route d cancel refuses an unknown identity unless forced",
+          bool(force_started)
+          and bool(refused.get("error"))
+          and "force=True" in refused.get("error", "")
+          and still_alive is True
+          and forced.get("status") == "cancelled"
+          and forced.get("alive") is False,
+          json.dumps({"refused": refused, "forced": forced})[:240])
+    if route_d.job_status(str(force_dir)).get("alive") is True:
+        route_d._terminate_process(force_pid, 5)
+
+    # Windows: skip the wait on a nonzero rc, then force.  Each taskkill
+    # gets its own budget, so a console process (graceful rc=255 after
+    # ~2 s) still reaches the forced kill.  The old 2 x timeout behaviour
+    # took 7 s for timeout=3 and never forced anything for timeout=2.
+    if sys.platform == "win32":
+        import subprocess
+
+        victim = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"]
+        )
+        try:
+            started_at = time.time()
+            route_d._terminate_process(victim.pid, 2)
+            elapsed = time.time() - started_at
+            alive = route_d._pid_exists(victim.pid)
+        finally:
+            if victim.poll() is None:
+                victim.kill()
+            victim.wait(timeout=10)
+        check("route d windows terminate is bounded",
+              elapsed < 8.0 and alive is False,
+              f"elapsed {elapsed:.1f}s, alive {alive}")
+    else:
+        check("route d windows terminate is bounded", None, "windows only")
 
     if have_torch:
         not_deployable = work / "route_d_not_deployable"

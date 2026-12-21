@@ -242,7 +242,7 @@ def fit_arx(
     diagnostic = combine_output(stdout, stderr)
     payload = read_json_if_exists(out_path)
     if returncode != 0 or not payload:
-        return {
+        failure: dict[str, Any] = {
             "route": "C",
             "method": "arx",
             "status": "error",
@@ -250,6 +250,15 @@ def fit_arx(
             "fit_dir": str(fit_dir),
             "report_tail": diagnostic[-4000:],
         }
+        missing = cae_runtime.missing_from_diagnostic(diagnostic)
+        if missing:
+            failure["error"] = "missing required libraries for this route"
+            failure["missing_libraries"] = missing
+            failure["install_commands"] = [
+                cae_runtime.LIBRARY_SPECS[name]["install"]
+                for name in missing if name in cae_runtime.LIBRARY_SPECS
+            ]
+        return failure
 
     a = np.asarray(payload.get("a_retention") or [], dtype=float).reshape(-1)
     b = np.asarray(payload.get("b_input_gain") or [], dtype=float)

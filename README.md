@@ -72,8 +72,10 @@ start a process.
 3. `job_status(job_dir)` reports state, process liveness and a log tail, and
    finalizes a stale job whose process is gone. Liveness compares the pid
    creation time, so a reused pid cannot keep a dead job `running`.
-4. `cancel_training(job_dir, timeout=10)` stops a live job and marks it
-   `cancelled`; an already-exited job is finalized instead.
+4. `cancel_training(job_dir, timeout=10, force=False)` stops a live job and
+   marks it `cancelled`; an already-exited job is finalized instead. When
+   the job's `pid_create_time` is unknown the pid cannot be verified, so
+   the call refuses unless `force=True` accepts the recycled-pid risk.
 5. `import_fit_result(job_dir, output)` runs the importer in a subprocess and
    writes a `neural_operator` package: `model/checkpoint.pt`,
    `model/architecture.json`, `model/selected_model.json`, plus a standalone

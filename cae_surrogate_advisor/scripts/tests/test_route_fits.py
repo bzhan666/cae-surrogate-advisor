@@ -317,6 +317,60 @@ def run(ctx):
           and "returncode" not in missing_fit_error,
           missing_fit_error[:180])
 
+    # EZyRB's reduction/AE modules import torch at import time, so an
+    # EZyRB install without torch must be reported before the subprocess
+    # dies with a raw traceback.
+    def fake_installed_no_torch(package: str) -> bool:
+        return False if package == "torch" else original_installed(package)
+
+    try:
+        cae_runtime.installed = fake_installed_no_torch
+        try:
+            torch_missing = mcp_mod.fit_surrogate(
+                route="B", data_dir=str(fx["route_b_lowrank"]),
+            )
+            torch_missing_error = json.dumps(torch_missing)
+        except Exception as exc:
+            torch_missing_error = str(exc)
+    finally:
+        cae_runtime.installed = original_installed
+    check("fit_surrogate requires torch for Route B",
+          "missing required libraries" in torch_missing_error
+          and "torch" in torch_missing_error
+          and "pip install torch" in torch_missing_error
+          and "returncode" not in torch_missing_error,
+          torch_missing_error[:180])
+
+    check("missing_from_diagnostic maps module names to packages",
+          cae_runtime.missing_from_diagnostic(
+              "ModuleNotFoundError: No module named 'torch'") == ["torch"]
+          and cae_runtime.missing_from_diagnostic(
+              "No module named 'ezyrb.reduction.ae'") == ["EZyRB"]
+          and cae_runtime.missing_from_diagnostic("some other failure") == [],
+          json.dumps(cae_runtime.missing_from_diagnostic(
+              "No module named 'torch'")))
+
+    from unittest import mock
+
+    from cae_surrogate_advisor import cae_fit_common
+
+    with mock.patch.object(
+        cae_runtime, "cae_runtime_run",
+        lambda args, timeout=60: (
+            1, "", "ModuleNotFoundError: No module named 'torch'"),
+    ):
+        mapped = cae_fit_common.run_fitter(
+            route="B", method="pod_rbf", script="route_b_pod_surrogate.py",
+            source=Path(fx["route_b_lowrank"]), params_text="",
+            fit_dir=work / "fit_mapped", package_dir=work / "pkg_mapped",
+            normalized_formats="onnx", timeout=5,
+        )
+    check("run_fitter maps a subprocess ModuleNotFoundError",
+          mapped.get("error") == "missing required libraries for this route"
+          and mapped.get("missing_libraries") == ["torch"]
+          and "pip install torch" in (mapped.get("install_commands") or []),
+          json.dumps(mapped)[:200])
+
     fit_a = mcp_mod.fit_surrogate(
         route="A", data_dir=str(fx["route_a_affine"]),
         output=str(work / "fit_a"),
