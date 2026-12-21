@@ -29,6 +29,7 @@ import test_geometry  # noqa: E402
 import test_mcp_contracts  # noqa: E402
 import test_planning  # noqa: E402
 import test_route_d  # noqa: E402
+import test_route_d_template  # noqa: E402
 import test_route_fits  # noqa: E402
 import test_route_fits_dynamic  # noqa: E402
 from smoke_lib import SmokeContext  # noqa: E402
@@ -42,6 +43,7 @@ CHECKS = (
     ("adapters", test_adapters),
     ("planning", test_planning),
     ("route-d", test_route_d),
+    ("route-d-template", test_route_d_template),
     ("mcp-contracts", test_mcp_contracts),
     ("geometry", test_geometry),
 )

@@ -80,6 +80,56 @@ result.json        written by the generated runner: completed / not_deployable /
 importable for inspection. A fit that fails validation never becomes an
 `ok` package.
 
+## Return keys
+
+The state key is `status`, never `state`. `scaffolded`, `running`,
+`completed`, `not_deployable`, `failed` and `cancelled` are the only values.
+Poll `job_status` until `status` leaves `running`; a job is `completed` or
+`not_deployable` only after the entrypoint wrote a valid `result.json`.
+
+`run_training`, `job_status` and `cancel_training` share one status payload:
+
+| Key | Meaning |
+|---|---|
+| `status` | job state (see above) |
+| `job_dir`, `pid`, `pid_create_time` | identity; `pid_create_time` guards against pid reuse |
+| `alive` | `true` only while `status` is `running` and the process exists |
+| `attempt` | 1-based count of `run_training` starts |
+| `started_at`, `finished_at` | ISO timestamps; `finished_at` is `null` while running |
+| `returncode` | process exit code, or `null` when it was never observed (async exit, stale finalize) |
+| `imported_to` | package path after a successful `import_fit_result` |
+| `detach` | `{mode, survives_agent_exit}` actually used on this platform |
+| `note` | optional human hint (`still running after Ns`, `previous process was gone; restarted`, ...) |
+| `progress` | optional, when the entrypoint writes `progress.json`: `epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`, `val_loss`, plus the advisor-derived `projected_total_s = epoch_time_s * epochs` |
+| `next` | `"import_fit_result"` once `status` is `completed` / `not_deployable` |
+
+`job_status` adds `log_tail` and `result` (`{status, deployable, architecture,
+error}` in compact mode; the full `job` and `result` objects in `report`
+mode). `cancel_training` returns the same payload with `note` explaining
+what happened (`job is not running`, `process already exited`, `process did
+not stop within the timeout`).
+
+`import_fit_result` returns the importer's result plus `job_dir`,
+`output_dir` and `returncode`:
+
+| Key | Meaning |
+|---|---|
+| `status` | `ok`, `not_deployable` or `error` |
+| `model_type` | always `neural_operator` |
+| `architecture` | from `architecture.json` |
+| `load_verified`, `parameter_count`, `forward_smoke` | what the importer actually checked |
+| `validation` | `metrics.json` as reported by the entrypoint (compact mode drops it) |
+| `exports.pt` | `{status: "source", path, sha256, dtype, validation, runtime}` |
+| `builder`, `builder_file`, `torch_version` | how the model was reconstructed |
+| `deployable` | copied from the job result when known |
+| `warning` | present for `not_deployable` |
+| `builder_error` | `{error, error_type}` when the builder fails on a `not_deployable` job; the status stays `not_deployable` |
+| `error_tail` | present on `error` |
+
+Every public function can also return `{"error": ..., ...details}` (direct
+call) or raise `ToolError` (MCP call); nothing is signalled through a
+`status` value.
+
 ## Portable package
 
 `import_fit_result` writes a `neural_operator` package:
@@ -104,5 +154,6 @@ typeshed release does not surface for the first time in CI.
 ## Not in scope
 
 DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are
-planned for a later version. Route D today requires a project-local training
-entrypoint.
+planned for a later version. Route D today ships one executable template,
+`architecture="geotransolver_crash"` (crash-style VTP sample folders), and
+otherwise requires a project-local training entrypoint.

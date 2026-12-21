@@ -236,6 +236,62 @@ def _audit_openfoam(path: Path) -> dict:
     return info
 
 
+def _scalar_qoi_details(path: Path) -> dict:
+    """Read design inputs and scalar outputs from per-sample JSON files."""
+    param_files = (
+        sorted(path.glob("*/params.json"))
+        or sorted(path.glob("*/*/params.json"))
+    )
+    inputs: set[str] = set()
+    outputs: set[str] = set()
+    for params_path in param_files[:64]:
+        try:
+            data = json.loads(params_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("inputs"), dict):
+            inputs.update(str(key) for key in data["inputs"])
+        if isinstance(data.get("outputs"), dict):
+            outputs.update(str(key) for key in data["outputs"])
+        for key, value in data.items():
+            if key in ("inputs", "outputs"):
+                continue
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                inputs.add(str(key))
+            elif (
+                isinstance(value, dict)
+                and value
+                and all(
+                    isinstance(item, (int, float))
+                    and not isinstance(item, bool)
+                    for item in value.values()
+                )
+            ):
+                outputs.add(str(key))
+        for qoi_path in sorted(params_path.parent.glob("*.json")):
+            if qoi_path.name == "params.json":
+                continue
+            try:
+                payload = json.loads(qoi_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if isinstance(payload, dict):
+                outputs.update(
+                    str(key) for key, value in payload.items()
+                    if isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                )
+    return {
+        "inputs": sorted(inputs)[:32],
+        "outputs": sorted(outputs)[:32],
+        "derived_outputs_required": bool(inputs) and not outputs,
+    }
+
+
 def _audit_mesh_dir(path: Path, kind: str) -> dict:
     info: dict[str, Any]
     info = {"kind": kind, "path": str(path)}
@@ -263,6 +319,15 @@ def _audit_mesh_dir(path: Path, kind: str) -> dict:
     formats.update(item.suffix.lower().lstrip(".") for item in top_level)
     if split_files:
         info["split_files"] = split_files
+    param_files = (
+        sorted(path.glob("*/params.json"))
+        or sorted(path.glob("*/*/params.json"))
+    )
+    scalar_qoi = {
+        "sources": [item.name for item in param_files[:8]],
+        "n_cases": len(param_files),
+        **_scalar_qoi_details(path),
+    }
     info["capabilities"] = {
         "field_surfaces": {
             "formats": sorted(formats),
@@ -272,7 +337,7 @@ def _audit_mesh_dir(path: Path, kind: str) -> dict:
                 else (sum(split_files.values()) or len(top_level) or None)
             ),
         },
-        "scalar_qoi": {"sources": [], "n_cases": 0},
+        "scalar_qoi": scalar_qoi,
     }
     info["next_step"] = ("write a config for linearity_check.py or "
                          "geometry_varying_linearity_check.py and call g1_linearity")
@@ -283,7 +348,11 @@ def _task_intent_hint(capabilities: dict) -> dict:
     field = capabilities.get("field_surfaces", {})
     scalar = capabilities.get("scalar_qoi", {})
     hint: dict[str, Any] = {}
-    if field.get("n_cases") and scalar.get("n_cases"):
+    if (
+        field.get("n_cases")
+        and scalar.get("n_cases")
+        and scalar.get("outputs")
+    ):
         hint["task_intent_required"] = True
         hint["task_intent_options"] = ["field", "scalar", "both"]
         hint["task_intent_question"] = (
@@ -422,6 +491,7 @@ def _g0_audit_impl(path: str) -> dict:
             "scalar_qoi": {
                 "sources": ev.get("json_files", []),
                 "n_cases": ev.get("n_json_cases", 0),
+                **_scalar_qoi_details(p),
             },
         }
         out = {

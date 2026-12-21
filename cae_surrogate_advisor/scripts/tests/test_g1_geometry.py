@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 
 from smoke_lib import (
     mcp_mod,
@@ -110,6 +111,25 @@ def run(ctx):
           and series_audit.get("task_intent_required") is True
           and series_audit.get("task_intent_options")
           == ["field", "scalar", "both"])
+    check("mcp g0 separates scalar inputs from outputs",
+          series_caps.get("scalar_qoi", {}).get("inputs") == ["AR", "alpha"]
+          and sorted(series_caps.get("scalar_qoi", {}).get("outputs", []))
+          == ["Cd", "Cl"]
+          and series_caps.get("scalar_qoi", {}).get("derived_outputs_required")
+          is False,
+          json.dumps(series_caps.get("scalar_qoi"))[:200])
+    inputs_only = work / "inputs_only_series"
+    shutil.copytree(fx["parametric_series"], inputs_only)
+    for qoi in inputs_only.glob("*/forces.json"):
+        qoi.unlink()
+    io_audit = mcp_mod.g0_audit(str(inputs_only))
+    io_caps = io_audit.get("capabilities", {}).get("scalar_qoi", {})
+    check("mcp g0 flags input-only params as derived outputs required",
+          io_caps.get("inputs") == ["AR", "alpha"]
+          and io_caps.get("outputs") == []
+          and io_caps.get("derived_outputs_required") is True
+          and "task_intent_required" not in io_audit,
+          json.dumps(io_caps)[:200])
 
     rc, out = run([g0_script, "--dir", str(fx["static_rom"])])
     m = re.search(r"affine LOO relL2: max ([0-9.eE+-]+)", out)

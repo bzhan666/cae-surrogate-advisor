@@ -64,15 +64,21 @@ start a process.
 
 1. `scaffold_training(data_dir, output, architecture=...)` writes
    `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
-   `architecture="custom"` requires `training_entrypoint`; without an
-   entrypoint the job is scaffolded but marked non-executable.
+   `architecture="geotransolver_crash"` copies the built-in GeoTransolver
+   template into the job and needs no entrypoint (crash-style VTP sample
+   folders: `params.json` + `<field>_t<time>` point arrays). Any other
+   architecture requires `training_entrypoint`; without one the job is
+   scaffolded but marked non-executable. The job `README.md` documents the
+   `config.json` schema and a minimal `run(config)` entrypoint.
 2. `run_training(job_dir, wait=False)` starts `train.py` as a detached
    subprocess and returns its pid. A job left `running` by a dead process
    is finalized and restarted in the same call. `wait=True` blocks up to
    `timeout` seconds and does not kill the job on expiry.
 3. `job_status(job_dir)` reports state, process liveness and a log tail, and
    finalizes a stale job whose process is gone. Liveness compares the pid
-   creation time, so a reused pid cannot keep a dead job `running`.
+   creation time, so a reused pid cannot keep a dead job `running`. When the
+   entrypoint writes `progress.json`, the payload carries `epoch_time_s` and
+   the projected total `projected_total_s = epoch_time_s * epochs`.
 4. `cancel_training(job_dir, timeout=10, force=False)` stops a live job and
    marks it `cancelled`; an already-exited job is finalized instead. When
    the job's `pid_create_time` is unknown the pid cannot be verified, so
@@ -91,6 +97,10 @@ The generated runner records `completed`, `not_deployable` or `error` in
 `result.json`. `run_training` removes a stale `result.json` before starting,
 so a failed retry cannot look completed. The MCP process itself never imports
 torch.
+
+`import_fit_result` keeps `status: "not_deployable"` even when the model
+builder fails, and reports the failure separately as `builder_error`;
+`HANDOFF.md` lists every return key of the four Route D tools.
 
 Route D has one implementation with two calling contracts: direct module
 calls return `{"error": ...}` dicts (Linux training containers, scripts and

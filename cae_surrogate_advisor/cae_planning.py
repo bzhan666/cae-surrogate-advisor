@@ -810,8 +810,10 @@ def plan_training_impl(
     if route == "D" and not (entrypoint_path and entrypoint_path.exists()):
         gaps.append(
             "no training entrypoint was provided or it does not exist; "
-            "scaffold_training can create the job but run_training will "
-            "refuse it until training_entrypoint is set"
+            "pass training_entrypoint, or scaffold with "
+            "architecture='geotransolver_crash' when the data is a "
+            "crash-style VTP sample folder (built-in template, no "
+            "entrypoint needed); run_training refuses a job without one"
         )
     if route == "F":
         gaps.append(

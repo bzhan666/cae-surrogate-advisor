@@ -181,7 +181,17 @@ def _tensor(torch, name: str, spec: Any, value: Any):
     shape = spec.get("shape")
     if shape:
         dims = [int(item) for item in shape]
-        if -1 not in dims and tensor.numel() == math.prod(dims):
+        if -1 in dims:
+            fixed = math.prod(item for item in dims if item != -1) or 1
+            if fixed <= 0 or tensor.numel() % fixed != 0:
+                raise ValueError(
+                    f"input {name!r} has {tensor.numel()} values, which does "
+                    f"not fit shape {dims}"
+                )
+            resolved = list(dims)
+            resolved[resolved.index(-1)] = tensor.numel() // fixed
+            tensor = tensor.reshape(resolved)
+        elif tensor.numel() == math.prod(dims):
             tensor = tensor.reshape(dims)
     return tensor
 
@@ -389,7 +399,34 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     arch = _read_json(arch_path, "architecture.json")
     metrics = _read_json(metrics_path, "metrics.json")
 
-    torch, model, _module_name, factory_name, builder_file = _build_model(arch, job_dir)
+    try:
+        torch, model, _module_name, factory_name, builder_file = _build_model(
+            arch, job_dir
+        )
+    except MissingTorchError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - preserve the training verdict
+        if (
+            result.get("status") == "not_deployable"
+            or metrics.get("deployable") is False
+        ):
+            return {
+                "status": "not_deployable",
+                "model_type": "neural_operator",
+                "architecture": arch.get("architecture", "custom"),
+                "output_dir": str(output_dir.expanduser().resolve()),
+                "load_verified": False,
+                "builder_error": {
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                },
+                "validation": _finite(metrics),
+                "warning": (
+                    "metrics.json marks the model not deployable and the "
+                    "builder could not be loaded; no package was written"
+                ),
+            }
+        raise
     state = _load_checkpoint(torch, checkpoint)
     _load_state(model, state)
     parameter_count = int(sum(parameter.numel() for parameter in model.parameters()))

@@ -55,6 +55,10 @@ except ImportError:
         numeric_ranges,
         write_result,
     )
+try:
+    from .linearity_common import baseline_warning
+except ImportError:
+    from linearity_common import baseline_warning  # type: ignore[no-redef]
 
 
 def _split_row(line, delim=","):
@@ -321,9 +325,9 @@ def main():
         print(f"  < {args.thresh:g} -> EXACT affine/linear map: ship the "
               f"affine basis, STOP")
     else:
-        if fmax >= 0.9 * bmax:
-            print("  WARNING: not better than the train-mean baseline - "
-                  "check rank/coverage before blaming nonlinearity.")
+        warning = baseline_warning(fmax, fmean, bmax, bmean)
+        if warning:
+            print(f"  {warning[0]}: {warning[1]}.")
         print(f"  >= {args.thresh:g} -> NOT linear: Route E (response surface) "
               f"or Route B, see G2_ROUTE_SELECTION.md")
 

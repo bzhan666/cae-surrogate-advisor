@@ -1,5 +1,95 @@
 # Changelog
 
+## v0.22.0 - 2026-12-21（SHIFT-Crash 反馈：内置 Route D 模板 + 报告诚实性）
+
+### Added
+
+- Built-in Route D template: `scaffold_training(architecture=
+  "geotransolver_crash")` copies `entry_geotransolver_crash.py` into the job
+  and needs no `training_entrypoint`. It reads crash-style VTP sample
+  folders (`params.json` + `<field>_t<time>` point arrays) or an advisor
+  npz, builds `physicsnemo.experimental...GeoTransolver` (falling back to
+  `physicsnemo.models.transolver.Transolver` on older PhysicsNeMo), trains
+  with physical-unit targets scaled by per-channel RMS, and writes
+  `progress.json` per epoch. `metrics.json` records `deployable` against
+  `deployable_rel_rmse` (default 0.05), per-channel RMSE / rel-RMSE, the
+  operator actually used (`training.operator`, `operator_family`) and the
+  history. `architecture.json` carries per-axis `input_ranges` and a
+  256-point `example_input`, so the importer runs a real forward smoke.
+  `time_index=-1` (default) trains the last frame, `time_index=all` trains
+  every frame as `[N, T, C]`.
+- `run_training` / `job_status` surface the entrypoint's `progress.json` as
+  `progress` (`epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`,
+  `val_loss`) plus the advisor-derived `projected_total_s = epoch_time_s *
+  epochs`. The 25-minute budget that buys one crash epoch is now visible
+  before the first epoch ends.
+- `HANDOFF.md`: a return-key table for `run_training`, `job_status`,
+  `cancel_training` and `import_fit_result`. The state key is `status`
+  (never `state`); the job README documents the `config.json` schema and a
+  minimal `run(config)` entrypoint.
+- G0 `capabilities.scalar_qoi` is now `{inputs, outputs,
+  derived_outputs_required}`. A dataset whose `params.json` holds only
+  design parameters (SHIFT-Crash) reports `outputs: []` and
+  `derived_outputs_required: true` instead of listing itself as a scalar
+  QoI source.
+- S10 (SHIFT-Crash Yaris frontal crash) in
+  `references/CASE_STUDIES_EXTENDED.md`: G1 clean verdict (match distance
+  0.044 vs Wing 0.097 contaminated), Route B per-field displacement 9.8 %
+  / stress 50.1 %, and the first real GeoTransolver run (7.13M parameters,
+  1265 s/epoch, `not_deployable`).
+
+### Fixed
+
+- `import_fit_result` keeps `status: "not_deployable"` when the model
+  builder fails on a non-deployable job and reports the failure separately
+  as `builder_error: {error, error_type}`; previously the training verdict
+  was overwritten by `status: "error"`.
+- G1 worst-case warning is dual-criterion: `WARNING ... explains nothing`
+  only when both max and mean are >= 0.9x the train-mean baseline; a fit
+  that improves the mean but not the worst output now gets a `NOTE` about
+  a coverage / interpolation gap. All four linearity scripts share
+  `linearity_common.baseline_warning`.
+- `predict.py::_tensor` and `import_neural_operator._tensor` reshape the
+  `-1` dimension to the declared shape instead of returning a flat tensor.
+- Neural-operator domain guard: `_check_domain` accepts per-axis ranges
+  `[[min, max], ...]` for `coords`, and `_cast_bound` rounds each bound
+  into the tensor dtype before comparing, so a float32 copy of a float64
+  training extreme is no longer flagged out-of-domain by one ulp.
+- Built-in template, VTP reader: time stamps are parsed as floats, so the
+  SHIFT-Crash naming `displacement_t0.120` is read (an integer-only parser
+  silently skipped every array and failed with "no point arrays named
+  '<field>_t<time>'"). With `time_index=all` the reader now builds one
+  `[N, C]` block per step and stacks them as `[N, T, C]`; the previous
+  field-major reshape interleaved time and channel, and the channel list
+  was duplicated per step. `global_features.json` records `time_values`.
+- Built-in template, importer path: `import_neural_operator` passes flat
+  `builder_kwargs` (no `_stats`), so `build_model` received empty stats
+  (`params_dim=0`) and would otherwise have fallen back to default
+  normalization, producing physically wrong outputs. `build_model` now
+  reassembles the stats from the flat keys and passes `params_dim`
+  explicitly.
+- Planning: the Route D gap and the scaffold warning name the built-in
+  template as the no-entrypoint alternative instead of claiming
+  `run_training` always refuses.
+
+### Verified
+
+- Windows full regression: **166 PASS / 1 SKIP / 0 FAIL (167 checks)**
+  (151 before). The single skip is the POSIX `os.kill` fallback case,
+  covered by the Linux CI job.
+- ruff, mypy (**65 source files, no issues**), pyflakes and compileall
+  clean.
+- Built-in template end to end on synthetic data: scaffold (no
+  entrypoint) -> `run_training` -> `job_status` with `epoch_time_s` and
+  `projected_total_s` -> `import_fit_result` (`load_verified`, forward
+  smoke) -> package `predict.py` in-domain / out-of-domain; plus a VTP
+  fixture with SHIFT-Crash float stamps checking `time_index=-1` and
+  `time_index=all` ordering.
+- Not verified here: the SHIFT-Crash subset itself is not on this machine.
+  The dev-machine run in the proposal used a custom entrypoint; rerun it
+  with `architecture="geotransolver_crash"` to confirm the template on the
+  real 376k-node data.
+
 ## v0.21.1 - 2026-12-21（v0.21.0 评审补丁）
 
 ### Fixed

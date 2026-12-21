@@ -47,6 +47,9 @@ def _tensor(name: str, spec: dict, value: Any) -> torch.Tensor:
                     f"input {name!r} has {tensor.numel()} values, which does not "
                     f"fit shape {dims}"
                 )
+            resolved = list(dims)
+            resolved[resolved.index(-1)] = tensor.numel() // fixed
+            tensor = tensor.reshape(resolved)
         else:
             if tensor.numel() != math.prod(dims):
                 raise ValueError(
@@ -57,9 +60,23 @@ def _tensor(name: str, spec: dict, value: Any) -> torch.Tensor:
     return tensor
 
 
+
+
+def _cast_bound(tensor: torch.Tensor, value: Any) -> float:
+    if tensor.is_floating_point():
+        return float(torch.tensor(float(value), dtype=tensor.dtype))
+    return float(value)
+
+
 def _check_domain(
     tensors: dict[str, torch.Tensor], ranges: dict, policy: str
 ) -> tuple[dict[str, torch.Tensor], int]:
+    """Flag inputs outside the exported ranges, clamping when allowed.
+
+    Exported bounds are float64 extremes of the training data while the
+    model consumes float32; rounding a bound through the tensor dtype keeps
+    training points themselves inside the domain.
+    """
     outside = 0
     clamped: dict[str, torch.Tensor] = {}
     for name, tensor in tensors.items():
@@ -67,10 +84,43 @@ def _check_domain(
         if not bounds:
             clamped[name] = tensor
             continue
+        if isinstance(bounds[0], (list, tuple)):
+            try:
+                pairs = [(float(pair[0]), float(pair[1])) for pair in bounds]
+            except (TypeError, ValueError, IndexError) as exc:
+                raise ValueError(
+                    f"input range for {name!r} must be [[min, max], ...]"
+                ) from exc
+            pairs = [
+                (_cast_bound(tensor, low), _cast_bound(tensor, high))
+                for low, high in pairs
+            ]
+            if tensor.shape[-1] != len(pairs):
+                raise ValueError(
+                    f"input {name!r} has {tensor.shape[-1]} components but "
+                    f"{len(pairs)} ranges were exported"
+                )
+            lows = torch.tensor(
+                [pair[0] for pair in pairs], dtype=torch.float64
+            )
+            highs = torch.tensor(
+                [pair[1] for pair in pairs], dtype=torch.float64
+            )
+            values = tensor.detach().to(torch.float64)
+            outside += int(((values < lows) | (values > highs)).sum())
+            if tensor.is_floating_point():
+                clamped[name] = torch.minimum(
+                    torch.maximum(tensor, lows.to(tensor.dtype)),
+                    highs.to(tensor.dtype),
+                )
+            else:
+                clamped[name] = tensor
+            continue
         try:
             low, high = float(bounds[0]), float(bounds[1])
         except (TypeError, ValueError, IndexError) as exc:
             raise ValueError(f"input range for {name!r} must be [min, max]") from exc
+        low, high = _cast_bound(tensor, low), _cast_bound(tensor, high)
         values = tensor.detach().to(torch.float64)
         outside += int(((values < low) | (values > high)).sum())
         if tensor.is_floating_point():

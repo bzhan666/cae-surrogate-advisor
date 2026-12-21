@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -45,7 +46,8 @@ _TASKKILL_TIMEOUT = 5.0
 _FORCED_WAIT = 2.0
 
 Architecture = Literal[
-    "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino", "custom"
+    "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino",
+    "geotransolver_crash", "custom",
 ]
 
 ARCHITECTURE_GUIDANCE: dict[str, str] = {
@@ -64,6 +66,12 @@ ARCHITECTURE_GUIDANCE: dict[str, str] = {
     "bsms_mgn": "Multiscale message passing when local and global features both matter.",
     "fno": "Fourier neural operator for data on regular grids.",
     "domino": "Decomposition-based geometry-varying surface fields (CRM/DoMINO style).",
+    "geotransolver_crash": (
+        "Built-in executable template for crash-style VTP sample folders "
+        "(params.json + <field>_t<time> point arrays); runs GeoTransolver "
+        "and exports a loadable operator. Use it when the data already "
+        "matches that layout."
+    ),
     "custom": (
         "Provide a training entrypoint; the advisor orchestrates the job and "
         "verifies the delivery contract only."
@@ -206,6 +214,36 @@ instead of editing config.json or train.py.
 
 or through MCP: run_training -> job_status -> import_fit_result.
 Use cancel_training to stop a running job.
+
+## config.json
+
+    {
+      "schema_version": "1.0",
+      "route": "D",
+      "job_dir": "<this directory>",
+      "data_dir": "<sample folder>",
+      "architecture": "geotransolver_crash",
+      "training_entrypoint": "entry_geotransolver_crash.py",
+      "params": {"epochs": 1, "lr": 1e-4, "time_index": -1},
+      "created_at": "..."
+    }
+
+The entrypoint receives this whole object; every hyper-parameter lives in
+config["params"] (not at the top level).  A minimal custom entrypoint:
+
+    import json
+    from pathlib import Path
+
+    def run(config):
+        job = Path(config["job_dir"])
+        # train here, then write the three contract files
+        (job / "metrics.json").write_text(
+            json.dumps({"deployable": True, "max_rel_l2": 0.01}),
+            encoding="utf8",
+        )
+
+architecture.json must also name a builder (``module:factory``) and, when the
+builder lives in the job directory, ``builder_file``.
 
 ## Process model
 
@@ -488,10 +526,24 @@ def scaffold_training(
         return _error("output must name an explicit job directory")
     if architecture == "custom" and not str(training_entrypoint).strip():
         return _error("architecture='custom' requires training_entrypoint")
+    builtin = (
+        architecture == "geotransolver_crash"
+        and not str(training_entrypoint).strip()
+    )
+    template: Path | None = None
+    if builtin:
+        template = scripts_dir() / "route_d_templates" / "geotransolver_crash.py"
+        if not template.is_file():
+            return _error(f"built-in template not found: {template}")
+        entrypoint, entrypoint_is_file = str(template), True
+    else:
+        try:
+            entrypoint, entrypoint_is_file = _resolve_entrypoint(
+                data_root, training_entrypoint
+            )
+        except ValueError as exc:
+            return _error(str(exc))
     try:
-        entrypoint, entrypoint_is_file = _resolve_entrypoint(
-            data_root, training_entrypoint
-        )
         parsed = parse_params(params)
     except ValueError as exc:
         return _error(str(exc))
@@ -500,6 +552,10 @@ def scaffold_training(
     if (job_dir / JOB_FILE).exists():
         return _error(f"job already exists: {job_dir / JOB_FILE}")
     job_dir.mkdir(parents=True, exist_ok=True)
+    if template is not None:
+        copied = job_dir / "entry_geotransolver_crash.py"
+        shutil.copyfile(template, copied)
+        entrypoint = str(copied)
     created = _now()
     config = {
         "schema_version": SCHEMA_VERSION,
@@ -517,7 +573,12 @@ def scaffold_training(
     )
     (job_dir / "train.py").write_text(TRAIN_RUNNER, encoding="utf8")
     (job_dir / "requirements.txt").write_text(
-        "torch>=2.0\nnumpy>=1.24\n", encoding="utf8"
+        (
+            "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
+            if builtin
+            else "torch>=2.0\nnumpy>=1.24\n"
+        ),
+        encoding="utf8",
     )
     (job_dir / "README.md").write_text(JOB_README, encoding="utf8")
     train_command = [
@@ -558,7 +619,9 @@ def scaffold_training(
     if not entrypoint:
         payload["warning"] = (
             "no training entrypoint; run_training will refuse this job until "
-            "scaffold_training is called again with training_entrypoint"
+            "scaffold_training is called again with training_entrypoint, or "
+            "with architecture='geotransolver_crash' for a crash-style VTP "
+            "sample folder"
         )
     if response_format == "report":
         payload["config"] = config
@@ -623,6 +686,26 @@ def _status_payload(path: Path, job: dict, note: str = "") -> dict:
     }
     if note:
         payload["note"] = note
+    progress_path = path / "progress.json"
+    if progress_path.is_file():
+        try:
+            progress = _read_json(progress_path, "progress.json")
+        except ValueError:
+            progress = {}
+        if progress:
+            epoch_time = progress.get("epoch_time_s")
+            epochs = progress.get("epochs")
+            projected = None
+            if (
+                isinstance(epoch_time, (int, float))
+                and isinstance(epochs, (int, float))
+                and epoch_time > 0
+                and epochs > 0
+            ):
+                projected = round(float(epoch_time) * float(epochs), 1)
+            payload["progress"] = {
+                **progress, "projected_total_s": projected,
+            }
     if status in ("completed", "not_deployable"):
         payload["next"] = "import_fit_result"
     return payload
@@ -822,7 +905,7 @@ def import_fit_result(
         payload["report_tail"] = diagnostic[-4000:]
     else:
         payload.pop("validation", None)
-    if payload.get("status") == "ok":
+    if payload.get("status") in ("ok", "not_deployable"):
         job["imported_to"] = str(output_path)
         job["imported_at"] = _now()
         _write_job(path / JOB_FILE, job)

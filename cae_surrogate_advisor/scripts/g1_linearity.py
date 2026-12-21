@@ -46,6 +46,10 @@ except ImportError:
         numeric_ranges,
         write_result,
     )
+try:
+    from .linearity_common import baseline_warning
+except ImportError:
+    from linearity_common import baseline_warning  # type: ignore[no-redef]
 
 
 def natural_key(path: str):
@@ -626,11 +630,9 @@ def run_response_surface_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"affine basis, STOP"
         )
     else:
-        if fmax >= 0.9 * bmax:
-            print(
-                "  WARNING: not better than the train-mean baseline - "
-                "check rank/coverage before blaming nonlinearity."
-            )
+        warning = baseline_warning(fmax, fmean, bmax, bmean)
+        if warning:
+            print(f"  {warning[0]}: {warning[1]}.")
         print(
             f"  >= {args.thresh:g} -> NOT linear: Route E (response surface: "
             f"term-selected polynomial / Kriging / SMT), see G2_ROUTE_SELECTION.md"
@@ -912,12 +914,9 @@ def run_static_rom_g1(cfg: dict, cfg_path: Path, args) -> None:
             f"basis surrogate, STOP"
         )
     else:
-        if fmax >= 0.9 * bmax:
-            print(
-                "  WARNING: not better than the train-mean baseline - the fit "
-                "explains nothing; check input rank/coverage before blaming "
-                "nonlinearity."
-            )
+        warning = baseline_warning(fmax, fmean, bmax, bmean)
+        if warning:
+            print(f"  {warning[0]}: {warning[1]}.")
         print(
             f"  >= {args.thresh:g} -> NOT linear: continue to SVD-decay-based route "
             f"selection (Route B POD + EZyRB / SMT when 99.9% modes={m999} << N)"

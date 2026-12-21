@@ -53,6 +53,10 @@ try:
     from .result_contract import numeric_ranges, write_result
 except ImportError:
     from result_contract import numeric_ranges, write_result  # type: ignore[no-redef]
+try:
+    from .linearity_common import baseline_warning
+except ImportError:
+    from linearity_common import baseline_warning  # type: ignore[no-redef]
 
 DEFAULT_VOIGT = ["xx", "yy", "zz", "xy", "yz", "xz"]
 
@@ -362,10 +366,9 @@ def main():
         print(f"  < {args.thresh:g} -> EXACT affine/linear map: ship the linear "
               f"basis surrogate, STOP")
     else:
-        if fit_max >= 0.9 * base_max:
-            print("  WARNING: not better than the train-mean baseline - the fit "
-                  "explains nothing; check input rank/coverage before blaming "
-                  "nonlinearity.")
+        warning = baseline_warning(fit_max, fit_mean, base_max, base_mean)
+        if warning:
+            print(f"  {warning[0]}: {warning[1]}.")
         print(f"  >= {args.thresh:g} -> continue to SVD-decay-based route "
               f"selection (see G1/G2)")
 

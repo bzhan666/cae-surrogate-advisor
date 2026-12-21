@@ -59,8 +59,10 @@ For routes A/B/C/E, `plan_training` returns `commands.mcp`, a ready
 Route D returns `commands.mcp`, a ready `scaffold_training` call, and keeps
 `commands.docker_argv` / `commands.native_argv` (argument lists, never shell
 strings) only when `training_entrypoint` resolves to an existing file;
-without one the job can be scaffolded but `run_training` refuses it and
-`gaps` says so. Route F is plan-only with `executable: false`.
+without one the job can still be scaffolded with the built-in
+`architecture="geotransolver_crash"` template (crash-style VTP sample
+folders), otherwise `run_training` refuses it and `gaps` says so. Route F is
+plan-only with `executable: false`.
 `env_probe` performs network access only when
 `check_discover=True`.
 

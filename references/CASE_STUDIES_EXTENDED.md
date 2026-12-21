@@ -325,6 +325,76 @@ per-sample parameter JSON into the Route B snapshot layout using exactly the
 G1 resampling (bbox normalization + KDTree nearest to the first training
 case), so a G1 verdict transfers to the fit.
 
+## S10 - SHIFT-Crash Yaris frontal crash (Luminary, OpenRadioss) - G1 -> B -> D, COMPLETED
+
+| Item | Content |
+|---|---|
+| Data | HuggingFace `luminary-shift/SHIFT-Crash`; 100-sample subset (5,000+ in the full campaign) of a 2010 Toyota Yaris frontal-crash campaign (OpenRadioss 2024.1, 56 km/h, 120 ms @ 10 ms = 13 frames, ~376k surface nodes, 6 design parameters, CC-BY-NC-4.0) |
+| Layout | one `merged_surfaces.vtp` per sample with all 13 frames embedded as `<field>_t<time>` point arrays (135 point-data arrays); `loads.json` holds the 6 inputs and no outputs; nodes correspond one-to-one across samples (the mesh is deformed, not re-meshed) |
+| Task | parametric crash-field surrogate; the dataset names GeoTransolver / DeepONet / FNO / GNN as intended models (Route D) |
+| Route taken | field intent -> G0 (`parametric_mesh_series`) -> geometry-varying G1 -> Route B as the open-source baseline -> Route D with a real GeoTransolver |
+| Status | **G1 + Route B + Route D ALL RUN on the dev machine** (G1 and Route B on a 30-sample subset, Route D one-shot at full resolution). The built-in `geotransolver_crash` template added in v0.22 is the productised version of the hand-written entry and has **not been re-run on this dataset yet** |
+
+Numbers are from the dev-machine report (`shift-crash-v022-proposal.md`; Linux
+containers, PhysicsNeMo 2.3.0 for Route D, RTX 3070 Ti Laptop 8 GB). This
+machine did not have the dataset, so the v0.22 template is verified on a
+synthetic two-sample VTP fixture only.
+
+| Stage | Setting | Result |
+|---|---|---|
+| G0 | 100 cases, vtp | `parametric_mesh_series`; `field_surfaces(vtp)` + `scalar_qoi(params.json)`; `task_intent_required: true` -> field |
+| G1 | 30-sample subset, 24 / 3 / 3 | 376,593 nodes in every sample; match distance median 0.005 / **max 0.044 < 0.05 -> clean**; affine max 0.511 vs baseline 0.544, mean 0.293 vs 0.361 -> **NOT_LINEAR**; `spectrum_rank_limited: True` (24 snapshots, 99% @ 21 modes); `match_distance_exceeding: []` |
+| Route B | POD + RBF, same resampling as G1 | per-field validation: displacement 9.8% / 24.7 mm, von Mises stress 50.1% / 28.3 MPa; global 11.7%; train 2.9% |
+| Route D | GeoTransolverOneShot, 7,129,218 params, all 376k nodes, one-shot 12 steps x 5 channels, Adam + activation checkpointing | **1265 s / epoch**; checkpoint 28.6 MB; after the builder fix `not_deployable`, `load_verified: True`, 15-file portable package |
+| Route D, 1-epoch check | physical units | displacement RMSE 0.70 / 0.46 / 0.65 mm (final frame 0.23 / 0.18 / 0.80 mm - rigid-body motion learned in one epoch); stress RMSE ~78 MPa (not learned) |
+
+Lessons that changed the tool:
+
+1. **Node correspondence decides whether the geometry gate is clean.** The
+   same gate that was contaminated on SHIFT-Wing (match max 0.097 > 0.05,
+   S9) is clean on SHIFT-Crash (0.044) because the crash mesh is deformed
+   rather than re-meshed, so the KDTree match is near-exact. Read the
+   match-distance numbers per dataset; a `NOT_LINEAR` verdict from a
+   contaminated gate says nothing about the physics.
+2. **Learnability splits by field.** The global 11.7% hides a 5x gap:
+   displacement is learnable from 24 snapshots (9.8%), von Mises stress is
+   not (50.1%, plastic localisation). Route B validation therefore reports
+   `per_field`, and a Route D handoff is triggered by the worst declared
+   field, not by the global number.
+3. **Route D cost must be visible before launch.** 1265 s / epoch on a
+   3070 Ti means a deployable model is a multi-day or data-centre job (S4
+   needed ~1100 epochs on a far smaller mesh). v0.22 adds `epoch_time_s` and
+   `projected_total_s` to the progress block, so the budget decision is
+   made at launch rather than after the first epoch.
+4. **`not_deployable` is the honest status after one epoch.** The importer
+   built the model, verified the checkpoint load (`load_verified: True`) and
+   still refused `deployable`; v0.22 keeps that status even when the builder
+   itself fails (`builder_error` is reported alongside, not instead).
+5. **Dataset documentation can be wrong about units.** The README says the
+   stress arrays are in Pa; values of 0-888 are MPa. G0 reports the declared
+   unit, `per_field` RMSEs are in the array's native unit - check magnitudes
+   against the physics before trusting either.
+6. **13 frames, one frame used.** The v0.22 template consumes the final
+   frame (`time_index=-1`) by default; `time_index=all` is available but was
+   not trained. Spatio-temporal POD or an autoregressive rollout over the
+   13 frames is the next modelling step for this dataset.
+
+Deliverable status: **displacement field -> Route B is a candidate** (9.8%
+on 24 snapshots); **stress / plastic strain -> Route D long training**. The
+verdict for the SHIFT-Crash campaign as a whole stays open until a
+multi-epoch Route D run completes.
+
+Two template bugs found while packaging this case (both reproduced on
+synthetic VTP fixtures, since the data is not on this machine): float time
+stamps (`displacement_t0.120`) were silently skipped by an `int()` parse,
+and `time_index=all` laid the frames out field-major, scrambling the time
+and channel axes.
+
+Dev-machine artefacts (not shipped): `boom_mgn/crash_probe.py`,
+`crash_build.py`, `crash_chain.py` (+ log), `shift_crash_entry.py`,
+`crash_rd_driver.py` (+ log), `crash_reimport.py`, `rd_crash/job2/`,
+`rd_crash/pkg2/`; 30-sample subset `D:\shift_crash_sub` (7.2 GB).
+
 ## Provenance: where these cases sit in the project's knowledge map
 
 The knowledge map is a project document and is NOT shipped with this skill;
@@ -340,6 +410,8 @@ the section numbers below are kept only so the cases can be traced back.
 | S6 | §7.4/7.5 geometry-aware operator territory (DoMINO/Transolver); §12 "geometry variation" row; §13 OOD on unseen geometries |
 | S7 | §13 "学会判断模型什么时候不能相信" - the advisor's N/A verdict branch (insufficient data) |
 | S8 | §4 DMD/Koopman (Route C dynamics); §12 "transient/scalar table" row; §13 OOD - test segment outside training envelope |
+| S9 | §6.2/6.3 field surrogate on geometry-varying surfaces; §7.2/7.5 geometry-aware operator handoff; §13 OOD on unseen wing shapes |
+| S10 | §6.2/6.3 one-shot field+trajectory operator; §7.4/7.5 geometry variation with one-to-one nodes; §13 plastic localisation and extrapolation beyond the training envelope |
 
 ## Open items
 
@@ -360,3 +432,8 @@ the section numbers below are kept only so the cases can be traced back.
 5. Norne PINO dataset/training remains open - the session's completed
    training was QUO-FEM qfem0034 (see S5), not Norne; EnKF/DA toolchain
    environment was checked and ready.
+6. S10 built-in `geotransolver_crash` template has only been run on a
+   synthetic two-sample VTP fixture. It still needs one short run on the
+   real 376k-node SHIFT-Crash subset (dev machine) to confirm the
+   `run(config)` contract, the float time stamps and the `time_index=all`
+   layout against the hand-written entry it replaces.
