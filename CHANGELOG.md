@@ -1,5 +1,106 @@
 # Changelog
 
+## v0.23.0 - 2026-12-21（Route F 从 plan-only 变为可执行 + Route D 模板 P1）
+
+### Added
+
+- Route F is executable: `fit_surrogate(route="F", data_dir=...)` takes a
+  first-order state-space model (`A`/`B`/`C`[/`D`][/`E`]) as MAT v5/v7,
+  `.npz` (dense or CSR triplets) or a Twin Builder ROM Builder `.red`
+  container, and runs `scripts/route_fits/route_f_projection.py` in a
+  subprocess. `method` is `krylov` (default, scipy `splu` only), `irka`
+  (pyMOR) or `both`; `orders` is the candidate ladder, default `24,48,72`).
+  `g0_audit` proposes the ladder in `next_step` (powers of two below the
+  full order for small systems, `24,48,72,96` otherwise) with
+  `method=both` and a note on when to use Krylov only. Every candidate is validated
+  against the full-order unit-step response (implicit Euler on the FOM,
+  horizon `6 / slowest stable pole`, 600 steps), unstable candidates are
+  rejected, and the smallest order under `deployable_rel_l2` (1e-4) is
+  selected. `order_scan` keeps every candidate with `spectral_abscissa`,
+  relL2 and the IRKA convergence record. The result is packaged through
+  the existing `continuous_lti_state_space` exporter (npz / ONNX / torch /
+  Modelica) and `LTI_ROM.mo` is copied into `package/model/` via the new
+  `deployables` list.
+- IRKA: dense up to `irka_dense_limit` (3000), Krylov stage basis
+  (`irka_stage_factor` 2.0) beyond it; `irka_projection="orth"` leaves
+  `E != I`, so the generalized form is returned to standard form with a
+  linear solve and the candidate is rejected when `cond(E) > 1e12`; real
+  shifts on real matrices give complex Krylov columns, the real part of
+  the basis is used; a failed candidate is reported with its `error` and
+  the ladder continues.
+- G0: new kind `state_space_lti` for `.mat` / `.npz` / `.red` inputs;
+  `scripts/state_space_audit.py --dir <dir>` reports order, matrix shapes,
+  sparsity, `E` form, sample time, pole range, dead inputs and the vendor
+  ROM fidelity table read from the ROM Builder manifest (`project_config.json`
+  + `project_data.json` + npz payload + `project_model.json`); input /
+  output names come from the dataset labels, aliases or the vendor
+  fidelity table. A `.red` is a vendor container: its ROMs are advisory
+  baselines, not pyMOR state.
+- `official_comparison` for Route F simulates the vendor ROMs found in the
+  `.red` container on the same unit-step horizon (`status`: `compared` /
+  `no_vendor_baseline` / `missing`, `best_max_rel_l2`); the nominal
+  fidelity from the manifest is kept next to the simulated relL2.
+- Dead inputs: zero columns of `B` are listed in `dead_inputs`, get
+  `selected_order: 0` and `dead_input: true` in `channels`, and are
+  excluded from the validation metric.
+- MAT v7.3 (HDF5) files are refused with an actionable message (export
+  `A/B/C[/D][/E]` as `.npz` or re-save as MAT v5/v7) instead of a scipy
+  `NotImplementedError` traceback.
+- Planning: `plan_training(route="F")` is `executable: true` with
+  `commands.mcp.tool == "fit_surrogate"`; `auto_route` accepts `.mat` /
+  `.red` files and the `state_space_lti` kind; sample count and parameter
+  count for a state-space input are read from the matrices (`order`,
+  `inputs`, `outputs`) instead of being reported as gaps; `loss_design`
+  and `acceptance_checklist` describe the step-response validation and
+  the order scan; F counts as a scalar-output route.
+- Route D built-in template (`geotransolver_crash`): non-numeric keys in
+  `params.json` (`material`, `note`, ...) are skipped and listed in
+  `ignored_param_keys` instead of being cast to `float` and failing the
+  sample; `params_names` holds the numeric keys only.
+- `surrogate_inference.py`: when `time` is omitted the LTI predictor uses
+  the exported `sample_period`, so the package CLI needs no explicit time
+  grid for state-space models.
+- `result_contract.finite_numbers` is public and `write_fit_result` runs
+  the model through it, so a NaN in a fit result no longer raises inside
+  `json.dumps(allow_nan=False)`; `_dataset._scaled_norm` makes the shared
+  relative-L2 helpers overflow-safe for 1e5-scale outputs.
+- S11 (Route F projection ROM: synthetic n=40, `demo_beam2D.red` 73
+  states, `MotorShaftFull.mat` 186 527 states) in
+  `references/CASE_STUDIES_EXTENDED.md`, with the vendor ROM comparison
+  and the IRKA / shift / discretization lessons.
+- `HANDOFF.md`: Route F calling contract, params table and return keys;
+  G0 / G2 / G4 updated for state-space inventory, executable Route F and
+  projection-ROM discipline.
+
+### Changed
+
+- Route F route spec: `min_packages` is `numpy + scipy` (the default
+  Krylov path); pyMOR moves to `optimal_packages` and `primary_packages`,
+  so a machine without pyMOR plans F as feasible with a "primary stack
+  missing" hint, which matches `missing_libraries("F", "krylov")`.
+- `modelica_lti_source` is shared by the Route C LTI exporter and Route F.
+
+### Fixed
+
+- `plan_training` no longer appends the "route F is plan-only" gap.
+
+### Verified
+
+- Windows full regression: **182 PASS / 1 SKIP / 0 FAIL (183 checks)**
+  (167 before). The single skip is the POSIX `os.kill` fallback case,
+  covered by the Linux CI job.
+- ruff, mypy (**69 source files, no issues**), pyflakes and compileall
+  clean.
+- Route F on real data: `demo_beam2D.red` (73 states) selects Krylov r=8
+  at 6.3e-9; `MotorShaftFull.mat` (186 527 states, 464 s for both methods
+  and four orders) selects Krylov r=24 at 8.8e-6; vendor AKSA 72 states
+  4.6e-9 reported alongside. Package `predict.py` vs exact-ZOH FOM on the
+  synthetic fixture 1.0e-6.
+- Not verified here: `.red` containers from other ROM Builder versions
+  (only the Simcenter 2404 demos were available); IRKA beyond the stage
+  basis on systems above the dense limit was run, but not its `biorth`
+  projection.
+
 ## v0.22.0 - 2026-12-21（SHIFT-Crash 反馈：内置 Route D 模板 + 报告诚实性）
 
 ### Added

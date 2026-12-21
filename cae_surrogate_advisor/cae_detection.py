@@ -1,7 +1,10 @@
 """Format and package-layout detection for the CAE Surrogate Advisor."""
 from __future__ import annotations
 
+import ast
+import json
 import os
+import zipfile
 from pathlib import Path
 
 KIND_ROUTE_TABLE = {
@@ -48,12 +51,23 @@ KIND_ROUTE_TABLE = {
         "routes": ["C", "D"],
         "reason": "Twin Builder package; dynamic ROM or parametric",
     },
+    "state_space_lti": {
+        "routes": ["F"],
+        "scalar_routes": ["F"],
+        "reason": (
+            "first-order state-space matrices (A/B/C[/D][/E]); Krylov or IRKA "
+            "projection ROM -> Route F"
+        ),
+    },
 }
 
 CONFIG_PKG_ROUTE = {
     "static_rom": "static_rom",
     "response_surface": "response_surface",
 }
+
+STATE_SPACE_KEYS = ("A", "B", "C", "D", "E")
+RED_PROJECT_TYPE = "STATESPACE"
 
 DETECT_MAX_DEPTH = 6
 PRUNED_DIRECTORY_NAMES = {
@@ -73,8 +87,181 @@ def adapter_format(path: Path) -> str | None:
     return None
 
 
+def matlab_state_space(path: Path) -> dict | None:
+    """Describe A/B/C/D/E in a MATLAB file without loading the arrays."""
+    try:
+        from scipy.io import whosmat
+    except ImportError:
+        return None
+    try:
+        variables = {name: list(shape) for name, shape, _dtype in whosmat(path)}
+    except Exception:
+        return None
+    if "A" not in variables or "B" not in variables or "C" not in variables:
+        return None
+    n = variables["A"][0] if len(variables["A"]) == 2 else None
+    if n is None or variables["A"][1] != n or variables["B"][0] != n:
+        return None
+    return {
+        "file": path.name,
+        "order": n,
+        "inputs": variables["B"][1],
+        "outputs": variables["C"][0],
+        "variables": {
+            key: variables[key] for key in STATE_SPACE_KEYS if key in variables
+        },
+    }
+
+
+def twin_builder_red(path: Path) -> dict | None:
+    """Read the small manifest of a ROM Builder ``.red`` container."""
+    if not zipfile.is_zipfile(path):
+        return None
+    try:
+        with zipfile.ZipFile(path) as archive:
+            config = json.loads(archive.read("project_config.json"))
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile):
+        return None
+    if str(config.get("project_type", "")).upper() != RED_PROJECT_TYPE:
+        return None
+    models: dict = {}
+    try:
+        with zipfile.ZipFile(path) as archive:
+            payload = json.loads(archive.read("project_model.json"))
+        items = payload.values() if isinstance(payload, dict) else payload
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            models[str(item.get("m_name", len(models)))] = {
+                "type": item.get("m_type"),
+                "full_order": item.get("init_order"),
+                "order": item.get("m_order"),
+            }
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile):
+        pass
+    return {
+        "file": path.name,
+        "project_type": RED_PROJECT_TYPE,
+        "models": models,
+    }
+
+
+def state_space_evidence(path: Path) -> tuple[str, dict] | None:
+    """Detect state-space inputs in a file or a shallow directory."""
+    if path.is_file():
+        suffix = path.suffix.lower()
+        if suffix == ".mat":
+            evidence = matlab_state_space(path)
+            return ("state_space_lti", evidence) if evidence else None
+        if suffix == ".npz":
+            evidence = npz_state_space(path)
+            return ("state_space_lti", evidence) if evidence else None
+        if suffix == ".red":
+            evidence = twin_builder_red(path)
+            return ("state_space_lti", evidence) if evidence else None
+        return None
+    files = sorted(item for item in path.iterdir() if item.is_file())
+    vendors = []
+    for item in files:
+        if item.suffix.lower() == ".red":
+            candidate = twin_builder_red(item)
+            if candidate:
+                vendors.append(candidate)
+    for item in files:
+        if item.suffix.lower() == ".mat":
+            evidence = matlab_state_space(item)
+            if evidence:
+                vendor = next(
+                    (
+                        entry for entry in vendors
+                        if any(
+                            model.get("full_order") == evidence["order"]
+                            for model in entry["models"].values()
+                        )
+                    ),
+                    vendors[0] if vendors else None,
+                )
+                if vendor:
+                    evidence["vendor_rom"] = vendor
+                return "state_space_lti", evidence
+    for item in files:
+        if item.suffix.lower() == ".npz":
+            evidence = npz_state_space(item)
+            if evidence:
+                evidence["vendor_rom"] = vendors[0] if vendors else None
+                return "state_space_lti", evidence
+    if vendors:
+        return "state_space_lti", vendors[0]
+    return None
+
+
+def _npy_header(raw: bytes) -> tuple[tuple | None, str] | None:
+    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+        return None
+    major = raw[6]
+    if major == 1:
+        start, length = 10, int.from_bytes(raw[8:10], "little")
+    elif major in (2, 3):
+        if len(raw) < 12:
+            return None
+        start, length = 12, int.from_bytes(raw[8:12], "little")
+    else:
+        return None
+    try:
+        header = ast.literal_eval(raw[start:start + length].decode("latin1").strip())
+    except (ValueError, SyntaxError):
+        return None
+    return header.get("shape"), str(header.get("descr", ""))
+
+
+def npz_state_space(path: Path) -> dict | None:
+    """Recognize an NPZ holding A/B/C without importing numpy."""
+    if not zipfile.is_zipfile(path):
+        return None
+    shapes: dict[str, tuple | None] = {}
+    structured: set[str] = set()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = set(archive.namelist())
+            if not {"A.npy", "B.npy", "C.npy"} <= members:
+                return None
+            for key in STATE_SPACE_KEYS:
+                member = f"{key}.npy"
+                if member not in members:
+                    continue
+                with archive.open(member) as stream:
+                    parsed = _npy_header(stream.read(4096))
+                if parsed is None:
+                    continue
+                shapes[key] = parsed[0]
+                if parsed[1].startswith("["):
+                    structured.add(key)
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return None
+    a_shape = shapes.get("A")
+    if a_shape is None:
+        return None
+    b_shape = shapes.get("B")
+    c_shape = shapes.get("C")
+    square = len(a_shape) == 2 and a_shape[0] == a_shape[1]
+    triplet = "A" in structured and len(a_shape) == 1
+    if not (square or triplet):
+        return None
+    return {
+        "file": path.name,
+        "order": a_shape[0] if square else None,
+        "inputs": b_shape[1] if b_shape is not None and len(b_shape) == 2 else None,
+        "outputs": c_shape[0] if c_shape is not None and len(c_shape) == 2 else None,
+        "structured_coo": triplet,
+        "variables": {key: shapes[key] for key in STATE_SPACE_KEYS if key in shapes},
+    }
+
+
 def detect(path: Path) -> tuple[str, dict]:
     if path.is_file():
+        state_space = state_space_evidence(path)
+        if state_space:
+            return state_space
         if path.suffix.lower() == ".data":
             head = path.read_text(encoding="utf-8-sig", errors="replace")[:400]
             if "Table format" in head or head.lstrip().startswith("#"):
@@ -175,6 +362,9 @@ def detect(path: Path) -> tuple[str, dict]:
         return "training_package", {"top": sorted(names)[:6]}
     if {"train", "test"} <= splits:
         return "mesh_dataset_split_dirs", {"dirs": sorted(splits)[:8]}
+    state_space = state_space_evidence(path)
+    if state_space:
+        return state_space
     vtu = list(path.glob("*.vtu")) + list(path.glob("*.vtp"))
     if vtu:
         return "mesh_files_dir", {"n_files": len(vtu)}

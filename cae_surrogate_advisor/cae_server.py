@@ -244,6 +244,7 @@ def _scalar_qoi_details(path: Path) -> dict:
     )
     inputs: set[str] = set()
     outputs: set[str] = set()
+    identifier_keys = {"id", "sample_id", "case_id", "index", "name"}
     for params_path in param_files[:64]:
         try:
             data = json.loads(params_path.read_text(encoding="utf-8-sig"))
@@ -256,7 +257,7 @@ def _scalar_qoi_details(path: Path) -> dict:
         if isinstance(data.get("outputs"), dict):
             outputs.update(str(key) for key in data["outputs"])
         for key, value in data.items():
-            if key in ("inputs", "outputs"):
+            if key in ("inputs", "outputs") or str(key).lower() in identifier_keys:
                 continue
             if isinstance(value, bool):
                 continue
@@ -290,6 +291,91 @@ def _scalar_qoi_details(path: Path) -> dict:
         "outputs": sorted(outputs)[:32],
         "derived_outputs_required": bool(inputs) and not outputs,
     }
+
+
+def _audit_state_space(path: Path, evidence: dict) -> dict:
+    """Subprocess G0 audit for Route F inputs (keeps numpy out of the server)."""
+    with tempfile.TemporaryDirectory(prefix="cae_state_space_") as tmp:
+        result_path = Path(tmp) / "result.json"
+        returncode, txt, stderr = cae_runtime.cae_runtime_run(
+            [
+                sys.executable, str(SCRIPTS / "state_space_audit.py"),
+                "--source", str(path), "--json-out", str(result_path),
+            ],
+            timeout=900,
+        )
+        try:
+            structured = read_result(result_path)
+        except Exception:
+            structured = {}
+    out: dict[str, Any] = {"kind": "state_space_lti", "evidence": evidence}
+    if returncode != 0 or structured.get("status") != "ok":
+        out["returncode"] = returncode
+        out["error"] = (
+            structured.get("error")
+            or _combine_output(txt, stderr)[-2000:]
+            or "state-space audit produced no result"
+        )
+        out["verdict_hint"] = (
+            "state-space input recognised but could not be audited; fix the "
+            "reported error before Route F"
+        )
+        out["recommended_route"] = None
+        return out
+    out.update({
+        key: value for key, value in structured.items()
+        if key not in {"kind", "status", "schema_version"}
+    })
+    vendors = structured.get("vendor_roms") or []
+    dead = structured.get("dead_inputs") or []
+    out["capabilities"] = {
+        "state_space_projection": {
+            "methods": ["krylov", "irka"],
+            "order": structured.get("order"),
+            "E_form": structured.get("E_form"),
+            "E_invertible": structured.get("E_invertible"),
+            "live_inputs": structured.get("live_inputs"),
+        },
+        "vendor_baseline": {
+            "available": bool(vendors),
+            "models": [f"{item['name']} ({item['kind']}, {item['order']} states)" for item in vendors],
+        },
+    }
+    out["verdict_hint"] = (
+        f"first-order LTI system with {structured.get('order')} states; "
+        f"projection ROM (Route F) is the open-source replacement for the "
+        f"vendor Krylov/balanced-truncation ROM"
+        + (f"; inputs {dead} are dead (zero B columns)" if dead else "")
+        + ("; a vendor ROM is available for comparison" if vendors else "")
+    )
+    out["recommended_route"] = "F"
+    order = structured.get("order")
+    orders = _route_f_orders(order if isinstance(order, int) else 0)
+    out["recommended_model"] = (
+        "pyMOR Krylov (rational interpolation, AKSA-like) or IRKA projection; "
+        "accept only after FOM step-response validation"
+    )
+    out["next_step"] = (
+        'fit_surrogate(route="F", data_dir=<this path>, '
+        f'params="method=both;orders={orders};steps=600")'
+    )
+    out["next_step_note"] = (
+        "method=both scans Krylov and IRKA and keeps the smallest deployable "
+        "ROM; use method=krylov when IRKA runtime matters on very large "
+        "systems (IRKA cost grows with the full order)"
+    )
+    return out
+
+
+def _route_f_orders(order: int) -> str:
+    """Order ladder for the G0 next step, bounded by the full order."""
+    if order <= 0:
+        return "24,48,72,96"
+    if order > 4096:
+        return "24,48,72,96"
+    ladder = [value for value in (2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048)
+              if value < order]
+    return ",".join(str(value) for value in (ladder or [2])[-4:])
 
 
 def _audit_mesh_dir(path: Path, kind: str) -> dict:
@@ -391,6 +477,8 @@ def _g0_audit_impl(path: str) -> dict:
             "returncode": rc,
             "report": _combine_output(txt, stderr)[-8000:],
         }
+    if kind == "state_space_lti":
+        return _audit_state_space(p, ev)
     if kind == "format_adapter":
         rc, txt, _stderr = cae_runtime.cae_runtime_run([
             sys.executable,

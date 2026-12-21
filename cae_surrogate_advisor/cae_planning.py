@@ -28,7 +28,7 @@ TASK_INTENTS = ("scalar", "field", "both")
 # A route serves an intent when its output can be that deliverable. The
 # per-kind ``scalar_routes`` override handles datasets whose default route
 # is field-only but which also carry scalar QOI (CRM-style sample folders).
-SCALAR_ROUTES = frozenset({"A", "B", "C", "E"})
+SCALAR_ROUTES = frozenset({"A", "B", "C", "E", "F"})
 FIELD_ROUTES = frozenset({"A", "B", "C", "D", "F"})
 INTENT_GATES = {
     "scalar": (
@@ -143,6 +143,18 @@ def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
                 "n_train": ev.get("n_files"),
                 "n_test": None,
                 "source": "VTK series (no producer split)",
+            }
+        if kind == "state_space_lti":
+            return {
+                "n_train": None,
+                "n_test": None,
+                "source": (
+                    "projection ROM from state-space matrices (no sampled "
+                    "training set; the full-order model is the reference)"
+                ),
+                "order": ev.get("order"),
+                "inputs": ev.get("inputs"),
+                "outputs": ev.get("outputs"),
             }
         return {"n_train": None, "n_test": None, "source": "unknown directory layout"}
     if pkg == "response_surface":
@@ -329,7 +341,15 @@ def first_training_case(cfg_path: Path, cfg: dict) -> Path | None:
 def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
     pkg = str(cfg.get("package_type", "")).strip().lower()
     if cfg_path.is_dir():
+        kind, evidence = detect(cfg_path)
+        if kind == "state_space_lti":
+            return evidence.get("inputs")
         return _directory_parameter_count(cfg_path)
+    if cfg_path.is_file() and cfg_path.suffix.lower() in (".mat", ".red"):
+        kind, evidence = detect(cfg_path)
+        if kind == "state_space_lti":
+            return evidence.get("inputs")
+        return None
     if pkg == "response_surface":
         root = resolve_data_root(cfg_path, cfg)
         inputs_file = root / cfg.get("inputs_file", "inputs.dat")
@@ -446,11 +466,16 @@ def loss_design(route: str, goal: str) -> dict:
         }
     if route == "F":
         return {
-            "type": "projection_and_full_field_error",
-            "formula": "projection residual plus held-out full-field relative L2",
+            "type": "step_response_relative_error",
+            "formula": (
+                "per input/output pair relL2 = ||y_rom - y_fom||_2 / "
+                "||y_fom||_2 over the unit-step horizon, plus a stability "
+                "check on the reduced spectrum"
+            ),
             "rationale": (
-                "a small projection residual must still be checked after "
-                "reconstruction"
+                "a projection can interpolate its shifts exactly and still "
+                "miss the transient; only the full-order step response closes "
+                "the loop"
             ),
         }
     return {
@@ -472,7 +497,19 @@ def acceptance_checklist(route: str) -> list[str]:
             "relative L2 plus absolute error for zero/near-zero outputs",
             "compare against the minimal polynomial baseline",
         ]
-    if route in ("C", "F"):
+    if route == "F":
+        return common + [
+            "per input/output pair step-response relL2 against the full-order "
+            "model over a horizon of at least 6x the slowest dominant time "
+            "constant",
+            "reduced spectrum stable (max Re(eig) < 0) at every candidate order",
+            "order scan reported; select the smallest order inside the "
+            "deployable threshold",
+            "compare against the vendor ROM when a .red container is present",
+            "export the reduced state space as npz + Modelica and verify the "
+            "package-level step response",
+        ]
+    if route == "C":
         return common + [
             "held-out scenario or trajectory rollout, including peak drift",
             "reconstruction error reported separately from projection residual",
@@ -569,7 +606,7 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
 
     if raw_path.is_dir() or (
         raw_path.is_file()
-        and raw_path.suffix.lower() in (".vtk", ".vtu", ".vtp")
+        and raw_path.suffix.lower() in (".vtk", ".vtu", ".vtp", ".mat", ".red")
     ):
         kind, _ = detect(raw_path)
         matched = match_entry(kind)
@@ -647,9 +684,12 @@ def plan_training_impl(
             return {"error": f"config not valid JSON: {exc}"}
 
     allowed_routes = routes_for_intent(task_intent)
-    detected_kind = (
-        detect(cfg_path)[0] if cfg_path.is_dir() else config_to_kind(cfg)
-    )
+    if cfg_path.is_dir() or (
+        cfg_path.is_file() and cfg_path.suffix.lower() in (".mat", ".red")
+    ):
+        detected_kind = detect(cfg_path)[0]
+    else:
+        detected_kind = config_to_kind(cfg)
     candidate_routes = (
         list(auto_route_info.get("candidate_routes") or [])
         if auto_route_info
@@ -725,7 +765,7 @@ def plan_training_impl(
         else None
     )
     commands: dict[str, Any] = {}
-    if route in ("A", "B", "C", "E"):
+    if route in ("A", "B", "C", "E", "F"):
         commands["mcp"] = {
             "tool": "fit_surrogate",
             "arguments": {
@@ -734,6 +774,13 @@ def plan_training_impl(
                 "export_formats": "onnx",
             },
             "note": (
+                "state-space input: .mat (A/B/C[/D][/E]), .npz (dense or CSR "
+                "triplets) or a ROM Builder .red container; the fitter builds a "
+                "rational Krylov and/or IRKA projection (params method=krylov|"
+                "irka|both, orders=...), validates against the full-order step "
+                "response, compares any vendor .red ROM and exports npz + "
+                "Modelica"
+            ) if route == "F" else (
                 "dataset layout: train/inputs.csv + outputs.csv (+time.csv) "
                 "or samples.npz, optional validation/; "
                 "loaders/twin_builder_exports.py converts producer exports"
@@ -771,9 +818,7 @@ def plan_training_impl(
                 "--route", route, "--epochs", str(max_epochs),
             ]
 
-    if route in ("A", "B", "C", "E"):
-        executable = True
-    elif route == "D":
+    if route in ("A", "B", "C", "D", "E", "F"):
         executable = True
     else:
         executable = False
@@ -797,9 +842,9 @@ def plan_training_impl(
             + "); install with "
             + "; ".join(availability["primary_install_commands"])
         )
-    if n_train is None:
+    if n_train is None and route != "F":
         gaps.append("training sample count could not be established")
-    if n_params is None:
+    if n_params is None and route != "F":
         gaps.append("input-parameter dimension could not be established")
     if data_sufficient is False:
         gaps.append(
@@ -814,11 +859,6 @@ def plan_training_impl(
             "architecture='geotransolver_crash' when the data is a "
             "crash-style VTP sample folder (built-in template, no "
             "entrypoint needed); run_training refuses a job without one"
-        )
-    if route == "F":
-        gaps.append(
-            "route F is plan-only: projection ROM needs the pyMOR solver "
-            "environment; no MCP fitter is provided"
         )
     if intent_assumed:
         gaps.append(

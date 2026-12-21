@@ -69,3 +69,53 @@ Report ALL of these, never a single number:
 | Data-coverage surprise | Error on off-nominal cases 2-3x worse than nominal | Lateral/parametric directions under-sampled (±5-10% perturbations only) | Document domain; extend sampling; no model-side fix exists |
 | Zero/small-magnitude outputs | Relative error = inf or dominated by round-off (e.g. snapshot with 6.6e-7 m displacement; design point (0,0) -> (0,0,0)) | Relative metric undefined at zero | Report absolute error for those rows/snapshots and exclude them from the relative statistic |
 | Over-learned single scenario | Tight tolerance on one learning scenario improves it but other scenarios diverge | ROM too specific to one trajectory | Train on 2+ scenarios covering the space; choose complexity/tolerance on held-out scenarios (Twin Builder WS13.1) |
+
+## 6. Projection ROM discipline (Route F, state-space inputs)
+
+Applies when the input is a first-order state-space model
+(`A`/`B`/`C`[/`D`][/`E`] from `.mat`, `.npz` or a ROM Builder `.red`), not
+a sampled dataset. There is no train/test split: the full-order model is
+the reference.
+
+- **The projection residual is not the error.** A rational Krylov basis
+  matches its shifts exactly and can still miss the transient. Validate
+  every candidate order against the full-order unit-step response per
+  input/output pair (`relL2` over the whole horizon) and reject unstable
+  candidates (max Re(eig) >= 0) regardless of their error.
+- **Horizon**: default `T_end = horizon_factor / |Re(p_slowest stable)|`
+  with `horizon_factor = 6`, `dt = T_end / steps` with `steps = 600`. Six
+  time constants let the step response settle; a shorter horizon hides
+  steady-state error, a longer one only adds cost. Pass `horizon=<seconds>`
+  when the application defines one.
+- **Reference vs package discretization**: the fitter validates with
+  implicit Euler on the FOM (one sparse LU per horizon); the package
+  integrates the reduced model with exact zero-order hold. On a stiff
+  small system the two references differ by the implicit-Euler error
+  itself (S11 synthetic: package vs exact-ZOH FOM 1.0e-6, package vs
+  implicit-Euler truth 1.2e-2). `train_metrics.package_step_check_zoh_vs_implicit_euler`
+  isolates that gap so it is never mistaken for ROM error.
+- **IRKA**: `irka_projection="orth"` (default) leaves the projected `E`
+  different from identity, so return to standard form with a linear solve
+  and reject the candidate when `cond(E) > 1e12`. Real shifts on real
+  matrices produce complex Krylov columns - take the real part of the
+  basis, never drop the imaginary component of the shifts. Systems larger
+  than `irka_dense_limit` run IRKA on a Krylov stage basis of
+  `irka_stage_factor * max(orders)` columns; `converged=False` then
+  describes the stage iteration, not the reduced model - report it next
+  to the measured relL2, never instead of it.
+- **Shift choice**: `shift=0` matches the DC gain but makes `A - 0*I`
+  singular on many structural models; the fitter falls back to the real
+  part of the stable pole closest to the imaginary axis and records
+  `projection.shift_rule`. Pass `shifts=...` explicitly when a frequency
+  band matters.
+- **Dead inputs**: a zero column of `B` cannot be reduced. Report it in
+  `dead_inputs`, give it `selected_order: 0` in `channels` and exclude it
+  from the validation metric.
+- **Vendor comparison**: simulate the `.red` container's vendor ROMs on
+  the same horizon and quote the simulated relL2, not the nominal fidelity
+  in the manifest. State plainly when the vendor ROM is better at the
+  same order (S11 MotorShaft: vendor AKSA 72 states 4.6e-9 vs our Krylov
+  72 states 6.0e-8).
+- **Selection rule**: the smallest order under the deployable threshold,
+  not the best order. When that order is close to the full order, say so -
+  the ROM is not worth shipping.

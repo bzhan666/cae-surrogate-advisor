@@ -1,8 +1,9 @@
-"""Route A/B/C/E fitting entry point for the MCP server.
+"""Route A/B/C/E/F fitting entry point for the MCP server.
 
 Every fitter runs as a subprocess so the MCP process never imports EZyRB,
 PyDMD, SMT or pyMOR.  A successful fit is packaged immediately with the
-portable exporter and the export summary is returned.
+portable exporter and the export summary is returned; Route F additionally
+copies the fitter's Modelica block into the package.
 """
 from __future__ import annotations
 
@@ -43,11 +44,11 @@ def fit_surrogate(
 ) -> dict:
     """Fit an open-source surrogate from finished simulation data.
 
-    Route A/B/C/E run here (fitter subprocess + portable export).  Route D
-    returns a deferral pointing at scaffold_training; Route F needs a solver
-    environment.  Without ``output`` the fit is written to a temporary
-    directory that is removed when the call fails; a successful fit is a
-    deliverable and the caller owns its cleanup.
+    Route A/B/C/E/F run here (fitter subprocess + portable export).  Route D
+    returns a deferral pointing at scaffold_training.  Without ``output``
+    the fit is written to a temporary directory that is removed when the
+    call fails; a successful fit is a deliverable and the caller owns its
+    cleanup.
     """
     if route not in ("A", "B", "C", "D", "E", "F"):
         return cae_runtime.cae_runtime_validation_error(
@@ -77,13 +78,6 @@ def fit_surrogate(
                 }
             },
         }
-    if route == "F":
-        return {
-            "route": route,
-            "status": "unsupported",
-            "reason": "projection ROM needs a solver environment; use plan_training",
-            "next": "plan_training",
-        }
     if not str(data_dir).strip():
         return cae_runtime.cae_runtime_validation_error("data_dir must not be empty")
     source = Path(data_dir).expanduser()
@@ -102,6 +96,12 @@ def fit_surrogate(
     try:
         parsed = parse_params(params)
         method = resolve_method(source, parsed) if route == "C" else ""
+        if route == "F":
+            method = str(parsed.get("method", "krylov")).strip().lower()
+            if method not in ("krylov", "irka", "both"):
+                raise ValueError(
+                    f"invalid Route F method: {method!r}; must be krylov/irka/both"
+                )
         check_params(route, method, parsed)
         if route == "C" and method in ("auto", "dynamic", "lti", "lpv"):
             route_c_args(parsed)
@@ -137,7 +137,8 @@ def fit_surrogate(
         else:
             script, _ = FITTERS[method if route == "C" else route]
             result = run_fitter(
-                route, method, script, source, fitter_params(params, parsed),
+                route, method, script, source,
+                fitter_params(params, parsed, strip_method=(route == "C")),
                 fit_dir, package_dir, normalized_formats, timeout,
             )
     except (ValueError, OSError) as exc:
@@ -155,7 +156,7 @@ def fit_surrogate(
             failure["cleanup"] = "server"
         return failure
     result["route"] = route
-    if route == "C":
+    if route in ("C", "F"):
         result["method"] = method
     result["data_dir"] = str(source)
     if ephemeral:

@@ -10,11 +10,12 @@ import numpy as np
 RESULT_SCHEMA_VERSION = "1.0"
 
 
-def _finite_numbers(value: Any) -> Any:
+def finite_numbers(value: Any) -> Any:
+    """Replace non-finite floats with None so JSON payloads stay serializable."""
     if isinstance(value, dict):
-        return {key: _finite_numbers(item) for key, item in value.items()}
+        return {key: finite_numbers(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_finite_numbers(item) for item in value]
+        return [finite_numbers(item) for item in value]
     if isinstance(value, float) and value not in (value, float("inf"), float("-inf")):
         return None
     return value
@@ -27,7 +28,7 @@ def write_result(path: str | Path | None, value: dict[str, Any]) -> Path | None:
     result_path = Path(path).expanduser().resolve()
     result_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema_version": RESULT_SCHEMA_VERSION, **value}
-    text = json.dumps(_finite_numbers(payload), indent=2, allow_nan=False)
+    text = json.dumps(finite_numbers(payload), indent=2, allow_nan=False)
     temporary = result_path.with_name(result_path.name + ".tmp")
     temporary.write_text(text, encoding="utf8")
     temporary.replace(result_path)

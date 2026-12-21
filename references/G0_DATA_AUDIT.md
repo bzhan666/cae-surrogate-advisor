@@ -13,6 +13,10 @@ coverage, per-input extremes per split, numeric rank - without fitting.
 `scripts/g0_audit.py --dir <package>` additionally auto-detects Ansys
 Twin Builder packages (Static ROM, Dynamic ROM, LPV, Thermal Model
 Identification, Response Surface) and prints the same G0 facts.
+`scripts/state_space_audit.py --dir <dir>` inventories first-order
+state-space inputs (`.mat` v5/v7, `.npz`, ROM Builder `.red`): order,
+matrix shapes, sparsity, `E` form, sample time, pole range, dead inputs and
+the vendor ROM fidelity table.
 
 | Item | What to record | Common traps |
 |---|---|---|
@@ -25,6 +29,7 @@ Identification, Response Surface) and prints the same G0 facts.
 | Inputs | parameter names, dimension, per-component extremes per split | Extremes ≠ rectangular domain; rank-check the input matrix; note degenerate columns (all-zero directions) |
 | Constant effects | gravity, ambient state, fixed pose | Constant => affine model needs an INTERCEPT term (baseline field) |
 | Coordinate frames | local vs world, rotation matrices | Forces: `F_local = R.T @ F_world`; display transforms differ for vectors vs tensors |
+| State-space inputs | `A`/`B`/`C`[/`D`][/`E`] matrices (`.mat` v5/v7, `.npz`, ROM Builder `.red`): order, shapes, sparsity, `E` form, sample time, pole range, zero `B` columns | `.red` is a ROM Builder zip container (its vendor ROMs are baselines, not pyMOR state); MAT v7.3 is HDF5 and unreadable by `scipy.io.loadmat`; a zero `B` column is a dead input, not a modelling failure |
 
 ## 2. Concrete trap catalog (from real projects)
 
@@ -104,6 +109,18 @@ Identification, Response Surface) and prints the same G0 facts.
     LS-DYNA's own d3plot converter, FEMZIP, or ask the CAE engineer for
     VTP/VTU export. The `format_adapters.py` d3plot reader will stop here
     (G0) and the advisor will suggest export alternatives.
+18. **State-space containers are not all pyMOR state.** An Ansys Twin
+    Builder ROM Builder `.red` file is a zip (`project_config.json`,
+    `project_data.json`, an npz payload with the full-order matrices, and
+    `project_model.json` listing vendor ROMs with a nominal fidelity
+    table). Read the matrices for the full-order model and keep the vendor
+    ROMs as advisory baselines (`official_comparison`); never load a `.red`
+    into pyMOR directly. Two more traps in the same family: MAT v7.3 files
+    are HDF5 (`scipy.io.loadmat` raises `NotImplementedError`) - export
+    `A/B/C[/D][/E]` as `.npz` or re-save as MAT v5/v7; and a zero column of
+    `B` is a dead input that no projection can carry - report it
+    (`dead_inputs`) and exclude it from the validation metric instead of
+    diluting the error with a zero-on-zero channel.
 
 ## 3. Report format (G0 output)
 
@@ -120,4 +137,6 @@ Splits:  train/val/test = a/b/c (source: manifest)
 Inputs:  <names>, dim <d>, numeric rank <r>, extremes per split
 Constants: <gravity/ambient/...> (affine intercept required: yes/no)
 Traps:   <numbered list applying to this dataset>
+State space: order <n>, inputs <m>, outputs <p>, A <sparse|dense> (nnz <k>), E form <identity|descriptor>,
+         sample time <dt>, poles Re[<min>, <max>], dead inputs <indices>; vendor ROMs <name/order/simulated relL2>
 ```

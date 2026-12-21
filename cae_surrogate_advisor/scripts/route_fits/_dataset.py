@@ -57,12 +57,19 @@ class DatasetError(ValueError):
     """Raised when a dataset directory does not satisfy the convention."""
 
 
+def _scaled_norm(values: np.ndarray, axis: int | None = None):
+    """L2 norm along ``axis`` that does not overflow on huge finite entries."""
+    magnitude = np.max(np.abs(values), axis=axis, keepdims=True)
+    safe = np.where(magnitude > 0, magnitude, 1.0)
+    return np.squeeze(np.linalg.norm(values / safe, axis=axis, keepdims=True) * safe, axis=axis)
+
+
 def relative_l2(pred, truth) -> float:
     """Relative L2 error over all entries, with a safe zero denominator."""
     pred_array = np.asarray(pred, dtype=float).reshape(-1)
     truth_array = np.asarray(truth, dtype=float).reshape(-1)
-    denominator = max(float(np.linalg.norm(truth_array)), 1e-30)
-    return float(np.linalg.norm(pred_array - truth_array) / denominator)
+    denominator = max(float(_scaled_norm(truth_array)), 1e-30)
+    return float(_scaled_norm(pred_array - truth_array)) / denominator
 
 
 def column_metrics(prediction, truth) -> dict[str, Any]:
@@ -78,8 +85,8 @@ def column_metrics(prediction, truth) -> dict[str, Any]:
         pred = pred.reshape(-1, 1)
         ref = ref.reshape(-1, 1)
     delta = pred - ref
-    denominator = np.maximum(np.linalg.norm(ref, axis=0), 1e-30)
-    per_column = np.linalg.norm(delta, axis=0) / denominator
+    denominator = np.maximum(_scaled_norm(ref, axis=0), 1e-30)
+    per_column = _scaled_norm(delta, axis=0) / denominator
     return {
         "max_rel_l2": float(per_column.max()),
         "mean_rel_l2": float(per_column.mean()),

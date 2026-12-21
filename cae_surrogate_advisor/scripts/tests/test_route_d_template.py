@@ -171,6 +171,41 @@ def run(ctx):
                           "shape": list(targets.shape),
                           "t0": targets[0, 0, 0].tolist(),
                           "t1": targets[0, 0, 1].tolist()}))
+
+        # v0.23 P1: non-numeric params (material names, notes) are skipped
+        # and reported instead of failing the float() conversion.
+        text_root = work / "crash_vtp_text_params"
+        for index in range(2):
+            sample_dir = text_root / f"case_{index}"
+            sample_dir.mkdir(parents=True)
+            mesh = pv.PolyData(
+                np.random.default_rng(index).normal(size=(12, 3)).astype(np.float32)
+            )
+            for (field, stamp), value in stamp_values.items():
+                mesh.point_data[f"{field}_t{stamp}"] = np.full(
+                    12, value + index, dtype=np.float32
+                )
+            mesh.save(str(sample_dir / "case.vtp"))
+            (sample_dir / "params.json").write_text(
+                json.dumps({
+                    "material": "steel" if index == 0 else "aluminium",
+                    "thickness": 1.0 + index, "angle": 10.0 * index,
+                    "note": f"run {index}",
+                }),
+                encoding="utf8",
+            )
+        text_ds = template._load_vtp_dataset(
+            text_root, {"params": {"time_index": -1}}
+        )
+        check("route d template skips non-numeric params and reports them",
+              text_ds["params_names"] == ["thickness", "angle"]
+              and text_ds["ignored_param_keys"] == ["material", "note"]
+              and text_ds["params"].shape == (2, 2)
+              and text_ds["params"][:, 0].tolist() == [1.0, 2.0]
+              and text_ds["targets"].shape == (2, 12, 1, 2),
+              json.dumps({"names": text_ds["params_names"],
+                          "ignored": text_ds["ignored_param_keys"],
+                          "shape": list(text_ds["params"].shape)}))
     else:
         check("route d template reads float time stamps from vtp", None,
               "torch + pyvista required")

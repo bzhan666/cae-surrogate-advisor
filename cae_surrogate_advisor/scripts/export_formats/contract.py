@@ -12,6 +12,11 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from ..result_contract import finite_numbers
+except ImportError:  # script mode: scripts/ is on sys.path
+    from result_contract import finite_numbers  # type: ignore[no-redef]
+
 
 class FitResultError(ValueError):
     """Raised when a fit-result contract is incomplete or inconsistent."""
@@ -181,6 +186,6 @@ def write_fit_result(
     json_path, array_path = Path(model_json), Path(npz_path)
     json_path.parent.mkdir(parents=True, exist_ok=True)
     array_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(model, indent=2, allow_nan=False), encoding="utf8")
+    json_path.write_text(json.dumps(finite_numbers(model), indent=2, allow_nan=False), encoding="utf8")
     payload: dict[str, Any] = dict(arrays)
     np.savez_compressed(array_path, **payload)

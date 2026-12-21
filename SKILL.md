@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.20.0
+  version: 0.23.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -42,7 +42,7 @@ tools instead of recreating commands:
 | `job_status` | poll a Route D job and read its log tail |
 | `cancel_training` | stop a running Route D job and mark it cancelled |
 | `import_fit_result` | package a finished Route D checkpoint as `neural_operator` |
-| `fit_surrogate` | fit routes A/B/C/E from a dataset directory and export |
+| `fit_surrogate` | fit routes A/B/C/E from a dataset directory, route F from a state-space input, and export |
 | `export_surrogate` | package an existing fit result; optional ONNX/PyTorch graphs |
 
 All MCP tools default to **compact output** for token efficiency. Pass
@@ -54,15 +54,23 @@ containers and scripts: direct module calls return `{"error": ...}` dicts,
 while MCP calls adapt them to `ToolError`. See `HANDOFF.md` for the contract
 and the per-platform detach behaviour.
 
-For routes A/B/C/E, `plan_training` returns `commands.mcp`, a ready
+For routes A/B/C/E/F, `plan_training` returns `commands.mcp`, a ready
 `fit_surrogate` call, plus `executable: true` and `reference_tutorials`.
 Route D returns `commands.mcp`, a ready `scaffold_training` call, and keeps
 `commands.docker_argv` / `commands.native_argv` (argument lists, never shell
 strings) only when `training_entrypoint` resolves to an existing file;
 without one the job can still be scaffolded with the built-in
 `architecture="geotransolver_crash"` template (crash-style VTP sample
-folders), otherwise `run_training` refuses it and `gaps` says so. Route F is
-plan-only with `executable: false`.
+folders), otherwise `run_training` refuses it and `gaps` says so.
+Route F takes a state-space input instead of a dataset directory: a `.mat`
+(A/B/C[/D][/E]), a `.npz` (dense or CSR triplets) or a Twin Builder ROM
+Builder `.red` container; a sibling `.red` in the same directory is attached
+as the vendor baseline. `g0_audit` reports the order, `E` form, dead inputs
+(zero `B` columns) and the vendor ROMs; `fit_surrogate(route="F")` scans
+Krylov and IRKA projections (`params method=krylov|irka|both, orders=...`),
+validates every candidate against the full-order step response, simulates
+the vendor `.red` ROM for comparison and exports npz + Modelica (+ ONNX /
+torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
 `env_probe` performs network access only when
 `check_discover=True`.
 
@@ -110,7 +118,8 @@ plan-only with `executable: false`.
 - Unified MCP dispatch: `fit_surrogate`. Routes A/B/C/E run a per-route
   subprocess fitter and export immediately. Route D is an explicit
   asynchronous job: `scaffold_training` -> `run_training` -> `job_status` ->
-  `import_fit_result`; Route F has no fitter. Without `output`, a successful
+  `import_fit_result`; Route F runs the projection fitter on a state-space
+  input (`.mat` / `.npz` / `.red`). Without `output`, a successful
   fit is kept in a temp directory and flagged `cleanup: "caller"`; the caller
   decides whether to keep or remove it.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).

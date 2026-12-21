@@ -21,7 +21,7 @@ calibration, drift monitoring, and a full digital twin runtime.
 | C | Dynamic ROM / ARX / DMD (reference data: Twin Builder exports, used only as fixtures and comparison baselines) | PyDMD | `fit_surrogate` |
 | D | Neural operator (MGN/BSMS/Transolver/DoMINO) | PhysicsNeMo | `scaffold_training` -> `run_training` -> `import_fit_result` |
 | E | Scalar response surface | SMT | `fit_surrogate` |
-| F | Projection ROM | pyMOR | `plan_training` only |
+| F | Projection ROM (Krylov / IRKA) on a state-space input | pyMOR | `fit_surrogate` |
 
 Route selection is data-driven, not priority-ordered. Route D is a valid
 primary recommendation for geometry-varying / high-rank / strongly nonlinear
@@ -53,8 +53,8 @@ follow one layout:
 `train/inputs.csv + outputs.csv (+time.csv)` or `samples.npz`, an optional
 `validation/` directory, and `inputs.json`, `outputs.json`, `ports.json`.
 `scripts/loaders/twin_builder_exports.py` converts producer exports to this
-layout. Route F is plan-only; Route D runs through the explicit job flow
-below.
+layout. Route F takes a state-space input instead of a dataset directory
+(see below); Route D runs through the explicit job flow below.
 
 ## Route D jobs
 
@@ -113,6 +113,40 @@ with fallbacks, recorded in `job.json`).
 A fit that completes but fails its validation gate returns
 `status: "not_deployable"` with `export_skipped_reason`; only `status: "ok"`
 means a validated package was exported.
+
+## Route F
+
+Route F is the open-source replacement for a vendor Krylov / balanced
+truncation ROM. Its input is a first-order LTI system, not a dataset: a
+`.mat` (`A/B/C[/D][/E]`), a `.npz` (dense or CSR triplets, plus optional
+`input_names`, `output_names`, `sample_time`) or a Twin Builder ROM Builder
+`.red` container (zip with `project_config.json` + `data.npz` / `rom0.npz`).
+A directory is resolved as `.mat` -> `.npz` -> `.red`; a sibling `.red` is
+attached as the vendor baseline.
+
+1. `g0_audit(path)` returns `kind: state_space_lti`, the order, the `E`
+   form, dead inputs (zero `B` columns), the slowest pole, the vendor ROMs
+   with their recorded fidelity, and a ready `fit_surrogate(route="F", ...)`
+   call whose order ladder is bounded by the full order.
+2. `fit_surrogate(route="F", data_dir=..., params="method=both;orders=...")`
+   builds a block rational Krylov basis (shift 0, sparse LU; singular shifts
+   fall back to the slowest stable pole) and/or pyMOR IRKA (`irka_projection`
+   `orth|biorth`; a stage basis keeps IRKA feasible on large systems), then
+   validates every candidate against the full-order unit-step response
+   (implicit Euler, one sparse LU per horizon) on `T_end = 6 / |slowest
+   stable pole|` with `dt = T_end / 600`. The smallest candidate under the
+   deployable threshold wins; unstable or non-finite candidates are
+   rejected and listed in `failed_candidates`.
+3. Any vendor `.red` ROM is simulated on the same grid and reported under
+   `metrics.official_comparison` next to its recorded fidelity, so the
+   open-source ROM and the vendor ROM carry comparable numbers.
+4. The result exports as `continuous_lti_state_space`: `fit_model.{json,npz}`
+   + `LTI_ROM.mo`, and a package with ONNX / torch on request. The package
+   uses exact ZOH; the fitter reports `package_step_check_zoh_vs_implicit_euler`
+   so the reference's own discretisation error is visible (it can exceed the
+   ROM error on stiff systems). The domain guard is `time_domain_only`: the
+   ROM is validated for the identified unit-step response on the exported
+   time range, not for arbitrary inputs.
 
 ## Portable exports
 

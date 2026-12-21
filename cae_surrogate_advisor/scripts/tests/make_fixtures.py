@@ -13,8 +13,10 @@ Builds five tiny datasets (fixed mesh) plus one geometry-varying dataset:
 The first test case of the linear fixture is forced to carry a negative
 input so the predictor's signed-value handling is exercised.
 """
+import io
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -687,6 +689,74 @@ def build_route_e_quadratic(root, n_train=24, n_val=8, seed=24):
     )
 
 
+def _npz_bytes(arrays: dict) -> bytes:
+    buffer = io.BytesIO()
+    np.savez(buffer, **arrays)
+    return buffer.getvalue()
+
+
+def build_state_space(root, n=40, seed=26, vendor_order=4):
+    """Stable LTI system with complex pole pairs, one dead input and a
+    ROM Builder ``.red`` container (same operators + modal truncation)."""
+    rng = np.random.default_rng(seed)
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    blocks = n // 2
+    # Four slow pairs (time constants 1 .. 0.1 s) carry the response; the
+    # remaining pairs are fast and weakly excited.
+    sigma = np.concatenate([
+        np.logspace(0.0, 1.0, 4),
+        np.logspace(1.3, 2.3, blocks - 4),
+    ])
+    omega = rng.uniform(0.5, 3.0, size=blocks)
+    a = np.zeros((n, n))
+    for index in range(blocks):
+        a[2 * index:2 * index + 2, 2 * index:2 * index + 2] = [
+            [-sigma[index], omega[index]], [-omega[index], -sigma[index]]
+        ]
+    b = rng.standard_normal((n, 2))
+    b[8:, :] *= 1e-4
+    b[:, 1] = 0.0
+    c = rng.standard_normal((2, n))
+    d = np.zeros((2, 2))
+    input_names = np.asarray(["force", "unused"])
+    output_names = np.asarray(["y1", "y2"])
+    np.savez(
+        root / "system.npz", A=a, B=b, C=c, D=d,
+        input_names=input_names, output_names=output_names,
+        sample_time=np.asarray(0.01),
+    )
+    reduced = min(vendor_order, n)
+    with zipfile.ZipFile(root / "system.red", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("project_config.json", json.dumps({
+            "project_type": "STATESPACE", "data_file": "data.npz",
+        }))
+        archive.writestr("project_data.json", json.dumps({
+            "id_count": 1,
+            "0": {
+                "name": "system", "local_file": "data.npz", "tag": "TRAINING",
+                "u_label": ["force", "unused"], "y_label": ["y1", "y2"],
+            },
+        }))
+        archive.writestr("data.npz", _npz_bytes({"A": a, "B": b, "C": c, "D": d}))
+        archive.writestr("rom0.npz", _npz_bytes({
+            "Ar": a[:reduced, :reduced], "Br": b[:reduced, :],
+            "Cr": c[:, :reduced], "Dr": d,
+        }))
+        archive.writestr("project_model.json", json.dumps({
+            "id_count": 1,
+            "0": {
+                "m_name": f"MT{reduced}", "m_type": "Modal Truncation",
+                "m_order": reduced, "init_order": n, "n_stable": n,
+                "res_list": [
+                    {"y1": {"fidelity": 99.0}, "y2": {"fidelity": 99.0}},
+                ],
+                "t_fidelity": 99.0, "tf": 6.0, "zip_file": "rom0.npz",
+            },
+        }))
+    return root
+
+
 def build_all(workdir):
     workdir = Path(workdir)
     return {
@@ -715,6 +785,7 @@ def build_all(workdir):
         "route_b_field": build_route_b_field(workdir / "route_b_field"),
         "route_c_lti": build_route_c_lti(workdir / "route_c_lti"),
         "route_e_quadratic": build_route_e_quadratic(workdir / "route_e_quadratic"),
+        "state_space": build_state_space(workdir / "state_space"),
         "static_rom": build_static_rom(workdir / "static_rom"),
         "response_surface": build_response_surface(workdir / "response_surface"),
         "dynamic_rom": build_dynamic_rom(workdir / "dynamic_rom"),

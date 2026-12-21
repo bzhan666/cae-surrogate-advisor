@@ -234,6 +234,8 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
     coords = None
     channels: list[str] = []
     params_names: list[str] = []
+    params_keys: list[str] = []
+    ignored_param_keys: list[str] = []
     param_rows: list[list[float]] = []
     targets: list[np.ndarray] = []
     time_values: list[float] = []
@@ -244,7 +246,17 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
         if coords is None:
             coords = sample_coords
             channels = sample_channels
-            params_names = list(params.keys())
+            params_keys = list(params.keys())
+            params_names = list(params_keys)
+            ignored_param_keys = [
+                name for name in params_names
+                if isinstance(params[name], bool) or not isinstance(params[name], (int, float))
+            ]
+            params_names = [name for name in params_names if name not in ignored_param_keys]
+            if not params_names:
+                raise ValueError(
+                    f"{params_path}: params.json has no numeric parameters"
+                )
             time_values = [float(step) for step in _times]
         else:
             if sample_coords.shape != coords.shape:
@@ -258,26 +270,19 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
                     f"{mesh_path}: channels {sample_channels} differ from "
                     f"{channels}"
                 )
-            if list(params.keys()) != params_names:
+            if list(params.keys()) != params_keys:
                 raise ValueError(
                     f"{params_path}: parameter keys {list(params)} differ "
-                    f"from {params_names}"
+                    f"from {params_keys}"
                 )
-        row: list[float] = []
-        for name in params_names:
-            value = params[name]
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(
-                    f"{params_path}: parameter {name!r} must be a number; "
-                    "derived outputs belong in the field data, not params.json"
-                )
-            row.append(float(value))
+        row = [float(params[name]) for name in params_names]
         param_rows.append(row)
         targets.append(values)
     return {
         "coords": coords,
         "params": np.asarray(param_rows, dtype=np.float64),
         "params_names": params_names,
+        "ignored_param_keys": ignored_param_keys,
         "targets": np.stack(targets),
         "channels": channels,
         "time_values": time_values,
@@ -847,6 +852,7 @@ def run(config: dict) -> None:
     _json(job / "metrics.json", metrics)
     _json(job / "global_features.json", {
         "params": dataset["params_names"],
+        "ignored_param_keys": dataset.get("ignored_param_keys", []),
         "channels": dataset["channels"],
         "time_values": [float(step) for step in dataset.get("time_values") or []],
         "n_points": n_points,

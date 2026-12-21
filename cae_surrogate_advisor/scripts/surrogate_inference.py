@@ -205,11 +205,14 @@ def _predict_lti(model: dict, npz: np.lib.npyio.NpzFile, request: dict) -> tuple
     if missing:
         raise ValueError(f"missing inputs: {missing}")
     u = np.column_stack([arrays[name].reshape(-1) for name in input_names])
+    sample_period = float(model.get("sample_period") or 1.0)
+    if not (np.isfinite(sample_period) and sample_period > 0.0):
+        sample_period = 1.0
     if time is None:
-        time = np.arange(len(u), dtype=float)
+        time = np.arange(len(u), dtype=float) * sample_period
     if time.ndim != 1 or len(time) != len(u):
         raise ValueError("time and input lengths differ")
-    dt_value = _uniform_dt(time, "time") if len(time) > 1 else 1.0
+    dt_value = _uniform_dt(time, "time") if len(time) > 1 else sample_period
     guard = model.get("domain_guard") or {}
     fitted_time = guard.get("time_range") or []
     if len(fitted_time) == 2:

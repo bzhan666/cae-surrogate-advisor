@@ -1,4 +1,4 @@
-# Handoff: v0.20 Route D lifecycle
+# Handoff: Route D lifecycle and Route F projection contract
 
 This note records the operational contract that code comments and tests rely
 on. Read it before changing `cae_route_d.py` or packaging a release.
@@ -140,6 +140,44 @@ checkpoint SHA-256, tensor dtype, reported validation and
 `runtime: "torch"`. The importer verifies checkpoint load and a forward smoke
 test, but the reported `max_rel_l2` is the training entrypoint's number.
 
+## Route F (projection ROM) contract
+
+Route F is the second executable route that is not a sampled-dataset fit.
+`fit_surrogate(route="F", data_dir=<.mat | .npz | .red | dir>)` runs
+`scripts/route_fits/route_f_projection.py` in a subprocess (the MCP process
+never imports pyMOR) and packages the result as `continuous_lti_state_space`
+through the same exporter as Route C LTI.
+
+| `params` key | Default | Meaning |
+|---|---|---|
+| `method` | `krylov` | `krylov` (scipy only), `irka` (pyMOR) or `both` |
+| `orders` | `24,48,72` | candidate ladder; `g0_audit.next_step` proposes powers of two below the full order for small systems, `24,48,72,96` otherwise |
+| `shift` / `shifts` | `0` | Krylov shifts; a singular default falls back to the dominant stable pole and records `shift_rule` |
+| `horizon` | `6 / slowest stable pole` | explicit seconds override; `horizon_factor` and `steps` (600) shape the default |
+| `deployable_rel_l2` | `1e-4` | selection threshold; the smallest order under it wins |
+| `irka_projection` | `orth` | `orth` leaves `E != I`; the fitter returns to standard form and rejects `cond(E) > 1e12` |
+| `irka_dense_limit` / `irka_stage_factor` | 3000 / 2.0 | larger systems run IRKA on a Krylov stage basis |
+
+Return keys added on top of the shared fit payload (`status`, `route`,
+`method`, `model_type`, `validation`, `exports`, `package_dir`):
+
+| Key | Meaning |
+|---|---|
+| `metrics.order_scan` | every candidate: `order`, `method`, `stable`, `max_rel_l2`, `mean_rel_l2`, `seconds`, `spectral_abscissa`, optional `error` / `irka` (`converged`, `iterations`, `conv_crit_last`, `reduced_e_condition_number`) |
+| `metrics.projection` | `shifts`, `shift_rule`, `horizon`, `steps`, `dt`, `horizon_rule`, `poles_source`, `truth: implicit_euler_unit_step_on_full_order_model`, `stage_order` |
+| `metrics.official_comparison` | `status` (`compared` / `no_vendor_baseline` / `missing`), `vendors[]` (name, order, `simulated`, `max_rel_l2`, nominal fidelity) and `best_max_rel_l2` |
+| `metrics.dead_inputs` | zero columns of `B`; `channels[]` marks them `dead_input: true`, `selected_order: 0` |
+| `metrics.fom` | full order, input/output counts, sparsity, `E_form`, standardization |
+| `metrics.train_metrics` | `package_step_check_zoh_vs_implicit_euler`, `dt_times_max_abs_pole`, `validation_scheme`, `candidates`, `failed_candidates`, `total_seconds` |
+| `deployables` | `LTI_ROM.mo` copied into `package/model/` |
+
+The packaged `domain_guard` is `time_domain_only`: the ROM reproduces the
+unit-step response on `[0, horizon]`; no amplitude range was sampled, so
+amplitude linearity is the caller's check. `validation` is the selected
+candidate's metric against the implicit-Euler FOM reference; the exact-ZOH
+package differs from that reference by the reference's own discretization
+error (`package_step_check_zoh_vs_implicit_euler`).
+
 ## Release hygiene
 
 Setuptools never prunes `build/`. Before cutting a release, delete `build/`,
@@ -157,3 +195,7 @@ DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are
 planned for a later version. Route D today ships one executable template,
 `architecture="geotransolver_crash"` (crash-style VTP sample folders), and
 otherwise requires a project-local training entrypoint.
+
+Route F is executable for first-order state-space matrices only. Parametric
+or nonlinear operators (POD-Galerkin / LSPG with hyper-reduction, pyMOR
+greedy sampling) remain plan-level: they need the solver environment.

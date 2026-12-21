@@ -26,6 +26,28 @@ def _matrix_literal(matrix) -> str:
     return "[" + ",".join(_list_literal(row) for row in matrix) + "]"
 
 
+def modelica_lti_source(a, b, c, d) -> str:
+    """Modelica block text for ``der(x) = A*x + B*u; y = C*x + D*u``."""
+    n_state, n_input, n_output = len(a), len(b[0]) if len(b) else 0, len(c)
+    return "\n".join([
+        "model LTI_ROM",
+        "  parameter Integer nx = " + str(n_state) + ";",
+        "  parameter Integer nu = " + str(n_input) + ";",
+        "  parameter Integer ny = " + str(n_output) + ";",
+        "  input Real u[nu];",
+        "  output Real y[ny];",
+        "  Real x[nx](start = zeros(nx));",
+        "  parameter Real A[nx,nx] = " + _matrix_literal(a) + ";",
+        "  parameter Real B[nx,nu] = " + _matrix_literal(b) + ";",
+        "  parameter Real C[ny,nx] = " + _matrix_literal(c) + ";",
+        "  parameter Real D[ny,nu] = " + _matrix_literal(d) + ";",
+        "equation",
+        "  der(x) = A*x + B*u;",
+        "  y = C*x + D*u;",
+        "end LTI_ROM;",
+    ])
+
+
 def export_lti(result: dict, output_dir: Path) -> dict:
     channels = result["channels"]
     inputs = result["inputs"]
@@ -91,24 +113,9 @@ def export_lti(result: dict, output_dir: Path) -> dict:
         output_dir / "lti_step_response_verification.npz",
         time=times, response=simulated, max_error=max_error,
     )
-    model = [
-        "model LTI_ROM",
-        "  parameter Integer nx = " + str(n_state) + ";",
-        "  parameter Integer nu = " + str(n_input) + ";",
-        "  parameter Integer ny = " + str(n_output) + ";",
-        "  input Real u[nu];",
-        "  output Real y[ny];",
-        "  Real x[nx](start = zeros(nx));",
-        "  parameter Real A[nx,nx] = " + _matrix_literal(a) + ";",
-        "  parameter Real B[nx,nu] = " + _matrix_literal(b) + ";",
-        "  parameter Real C[ny,nx] = " + _matrix_literal(c) + ";",
-        "  parameter Real D[ny,nu] = " + _matrix_literal(d) + ";",
-        "equation",
-        "  der(x) = A*x + B*u;",
-        "  y = C*x + D*u;",
-        "end LTI_ROM;",
-    ]
-    (output_dir / "LTI_ROM.mo").write_text("\n".join(model), encoding="utf8")
+    (output_dir / "LTI_ROM.mo").write_text(
+        modelica_lti_source(a, b, c, d), encoding="utf8",
+    )
     return {"format": ["npz", "modelica"], "states": n_state, "step_response_max_error": max_error}
 
 

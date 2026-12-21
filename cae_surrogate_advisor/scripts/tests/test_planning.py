@@ -38,11 +38,13 @@ def run(ctx):
           and plan_b["commands"]["mcp"]["arguments"].get("data_dir")
           and plan_b.get("reference_tutorials"))
     plan_f = mcp_mod.plan_training(cfg["linear"], route="F")
-    check("mcp plan F is plan-only",
-          plan_f.get("executable") is False
-          and plan_f["commands"] == {}
+    check("mcp plan F is executable through fit_surrogate",
+          plan_f.get("executable") is True
+          and plan_f["commands"].get("mcp", {}).get("tool") == "fit_surrogate"
+          and plan_f["commands"]["mcp"]["arguments"].get("route") == "F"
+          and plan_f["commands"]["mcp"]["arguments"].get("data_dir")
           and plan_f.get("reference_tutorials")
-          and any("plan-only" in gap for gap in plan_f.get("gaps", [])))
+          and not any("plan-only" in gap for gap in plan_f.get("gaps", [])))
     series_dir = str(fx["parametric_series"])
     from unittest import mock
 

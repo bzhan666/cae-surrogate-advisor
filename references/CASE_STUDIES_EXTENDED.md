@@ -395,6 +395,53 @@ Dev-machine artefacts (not shipped): `boom_mgn/crash_probe.py`,
 `crash_rd_driver.py` (+ log), `crash_reimport.py`, `rd_crash/job2/`,
 `rd_crash/pkg2/`; 30-sample subset `D:\shift_crash_sub` (7.2 GB).
 
+## S11 - Projection ROM on state-space inputs (Simcenter ROM Builder demos + synthetic) - Route F, COMPLETED
+
+Three datasets on the dev machine (scipy + pyMOR), run through
+`fit_surrogate(route="F", params="method=both")`. Validation is the
+full-order unit-step response (implicit Euler) per input/output pair; the
+package was additionally checked against the exact-ZOH full-order model.
+Numbers below are `max_rel_l2` over input/output pairs.
+
+| Dataset | Full order | Krylov ladder | IRKA ladder | Vendor ROMs (simulated) | Selected |
+|---|---|---|---|---|---|
+| synthetic `build_state_space` fixture (2 inputs, 1 dead) | 40 | r=2 3.7e-1, 4 5.0e-2, 8 8.5e-7, 16 3.5e-11 | r=2 4.6e-1, 4 8.7e-3, 8 2.3e-6, 16 2.2e-13 (all converged) | MT4 2.1e-1 (nominal fidelity 99.0) | Krylov r=8, 8.5e-7 |
+| `demo_beam2D.red` | 73 | 4 4.6e-4, 8 6.3e-9, 16 5.7e-11, 32 unstable (rejected) | 4 6.1e-3, 8 5.0e-5, 16 1.7e-6, 32 2.6e-10 | BT2 2.6e-3, BT4 2.5e-4, MR48 5.7e-11 | Krylov r=8, 6.3e-9 |
+| `MotorShaftFull.mat` + `demo_motorshaft.red` | 186 527 | 24 8.8e-6, 48 9.2e-8, 72 6.0e-8, 96 3.2e-8 | 24 2.9e-4, 48 6.2e-6, 72 1.6e-7, 96 3.2e-8 (`converged=False` for r >= 48) | krylov_rom AKSA 72 states 4.6e-9 | Krylov r=24, 8.8e-6 |
+
+Horizons: 6.0 s (dt 0.01 s), 10.9 s and 2372 s; the 186k-state fit
+(both methods, four orders each, vendor comparison) took 464 s on CPU.
+
+Lessons:
+
+1. **The vendor ROM can be better at the same order - say so.** On
+   MotorShaft the vendor AKSA ROM at 72 states reaches 4.6e-9 while our
+   Krylov projection at 72 states reaches 6.0e-8. Our selection picks
+   r=24 (8.8e-6, inside the 1e-4 threshold); when size is not the
+   constraint the vendor ROM is the better model. `official_comparison`
+   reports both numbers so the agent does not have to choose a narrative.
+2. **IRKA `converged=False` is not a failure.** On the 186k system IRKA
+   runs on a Krylov stage; the stage iteration did not meet `irka_tol` at
+   r >= 48, yet the measured relL2 (6.2e-6 ... 3.2e-8) is excellent. The
+   flag and the error are reported side by side.
+3. **Shift selection matters.** `shift=0` on beam2D leaves `A` singular;
+   the fitter falls back to the real part of the stable pole closest to
+   the imaginary axis (-0.5501) and records `shift_rule`. Without that
+   fallback the Krylov solve fails on a perfectly reducible model.
+4. **Reference discretization gap.** Synthetic package vs exact-ZOH FOM
+   1.0e-6; package vs the fitter's implicit-Euler truth 1.2e-2.
+   `package_step_check_zoh_vs_implicit_euler` = 7.3e-3 is the
+   implicit-Euler error of the ROM itself, so the gap belongs to the
+   reference, not the ROM.
+5. **Dead input.** The synthetic fixture has one zero `B` column: it is
+   listed in `dead_inputs`, gets `selected_order: 0` in `channels`, and
+   does not dilute the metric.
+6. **MAT v7.3 is refused with an export hint** (`A/B/C[/D][/E]` as `.npz`
+   or MAT v5/v7) instead of a scipy `NotImplementedError` traceback.
+7. **`projection="orth"` gives `E != I`.** `cond(E)` is checked (reject
+   above 1e12) before the standard-form solve; a candidate that fails is
+   reported with its error and the ladder continues.
+
 ## Provenance: where these cases sit in the project's knowledge map
 
 The knowledge map is a project document and is NOT shipped with this skill;
@@ -412,6 +459,7 @@ the section numbers below are kept only so the cases can be traced back.
 | S8 | §4 DMD/Koopman (Route C dynamics); §12 "transient/scalar table" row; §13 OOD - test segment outside training envelope |
 | S9 | §6.2/6.3 field surrogate on geometry-varying surfaces; §7.2/7.5 geometry-aware operator handoff; §13 OOD on unseen wing shapes |
 | S10 | §6.2/6.3 one-shot field+trajectory operator; §7.4/7.5 geometry variation with one-to-one nodes; §13 plastic localisation and extrapolation beyond the training envelope |
+| S11 | §4 projection ROM (Krylov / IRKA); §12 "state-space matrices" row; §13 vendor-vs-open-source honesty |
 
 ## Open items
 
@@ -437,3 +485,8 @@ the section numbers below are kept only so the cases can be traced back.
    real 376k-node SHIFT-Crash subset (dev machine) to confirm the
    `run(config)` contract, the float time stamps and the `time_index=all`
    layout against the hand-written entry it replaces.
+7. S11 ran on the Simcenter ROM Builder 2404 demo containers. The `.red`
+   reader expects the zip layout `project_config.json` +
+   `project_data.json` + npz payload + `project_model.json`; other producer
+   versions may differ. `state_space_audit.py` stops at G0 and lists the
+   container entries when the layout is not recognised.

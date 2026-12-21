@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -16,6 +17,7 @@ FITTERS: dict[str, tuple[str, str]] = {
     "A": ("route_a_lstsq.py", "affine_field_basis"),
     "B": ("route_b_pod_surrogate.py", "pod_rbf"),
     "E": ("route_e_smt.py", "scalar_response_surface"),
+    "F": ("route_f_projection.py", "continuous_lti_state_space"),
     "dmd": ("route_c_dmd.py", "dmd_operator"),
 }
 
@@ -38,6 +40,11 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
     "A": {"active_tolerance"},
     "B": {"rank", "ridge", "length_scale"},
     "E": {"active_tolerance"},
+    "F": {
+        "method", "orders", "shift", "shifts", "steps", "horizon_factor",
+        "horizon", "deployable_rel_l2", "ordering", "irka_tol", "irka_maxit",
+        "irka_dense_limit", "irka_stage_factor", "irka_projection",
+    },
     "dmd": {"rank", "deployable_rel_l2"},
     "arx": {
         "csv", "sep", "time_col", "input_cols", "output_cols",
@@ -134,7 +141,7 @@ def resolve_method(data_dir: Path, params: dict) -> str:
 
 
 def check_params(route: str, method: str, params: dict) -> None:
-    key = route if route in ("A", "B", "E") else method
+    key = route if route in ("A", "B", "E", "F") else method
     allowed = set(ALLOWED_PARAMS[key])
     if route == "C":
         allowed.add("method")
@@ -152,6 +159,10 @@ def missing_libraries(route: str, method: str) -> list[str]:
         required = ["numpy", "EZyRB", "torch"]
     elif route == "E":
         required = ["numpy", "SMT"]
+    elif route == "F":
+        required = ["numpy", "scipy"]
+        if method in ("irka", "both"):
+            required.append("pyMOR")
     elif method == "dmd":
         required = ["numpy", "PyDMD"]
     elif method == "arx":
@@ -165,8 +176,8 @@ def missing_libraries(route: str, method: str) -> list[str]:
     return [name for name in required if not cae_runtime.installed(name)]
 
 
-def fitter_params(raw: str, parsed: dict) -> str:
-    if "method" not in parsed:
+def fitter_params(raw: str, parsed: dict, strip_method: bool = True) -> str:
+    if not strip_method or "method" not in parsed:
         return raw
     remaining = {key: value for key, value in parsed.items() if key != "method"}
     return json.dumps(remaining, allow_nan=False) if remaining else ""
@@ -179,10 +190,27 @@ def fit_metrics(payload: dict) -> dict:
         metrics["validation"] = validation
     for key in (
         "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
+        "projection", "order_scan", "official_comparison", "dead_inputs",
+        "fom", "deployables",
     ):
         if key in payload:
             metrics[key] = payload[key]
     return metrics
+
+
+def copy_deployables(model_dir: Path, package_dir: Path, names: list[str]) -> list[str]:
+    """Copy fitter artifacts declared in ``deployables`` into the package."""
+    target = package_dir / "model"
+    target.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    for name in names:
+        source = model_dir / name
+        if not source.is_file():
+            continue
+        destination = target / Path(name).name
+        shutil.copyfile(source, destination)
+        copied.append(destination.name)
+    return copied
 
 
 def export_fit_result(
@@ -293,6 +321,13 @@ def run_fitter(
     exports = export_payload.get("exports") or {}
     result["exports"] = exports
     result["exported"] = export_rc == 0 and exported(exports)
+    if result["exported"]:
+        deployables = model_payload.get("deployables") or []
+        if isinstance(deployables, list) and deployables:
+            result["deployables"] = copy_deployables(
+                model_path.parent, package_dir,
+                [str(name) for name in deployables],
+            )
     if package_dir.is_dir():
         result["package_dir"] = str(package_dir)
     result["report_tail"] = (diagnostic + "\n" + export_tail)[-4000:]

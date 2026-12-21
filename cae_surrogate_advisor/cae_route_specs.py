@@ -128,22 +128,32 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         ),
     ),
     "F": RouteSpec(
-        min_packages=("numpy", "pyMOR"),
-        optimal_packages=("numpy", "pyMOR"),
-        primary="pyMOR",
+        # The default Krylov projection is pure scipy (splu); pyMOR is only
+        # needed for IRKA, so it belongs to the optimal stack, not the minimum.
+        min_packages=("numpy", "scipy"),
+        optimal_packages=("numpy", "scipy", "pyMOR"),
+        primary="pyMOR (IRKA) + scipy (rational Krylov)",
         library_alternatives=("libROM (MPI-parallel, MFEM)",),
-        primary_packages=("pyMOR",),
+        primary_packages=("scipy", "pyMOR"),
         alternative_packages=(),
         implementation_recipe=(
-            "Expose the high-fidelity operator or matrices through a pyMOR "
-            "discretization/model wrapper.",
-            "Build a POD-Galerkin or LSPG reduced model and choose modes with "
-            "held-out error.",
-            "Add DEIM, GNAT or ECSW hyper-reduction for nonlinear terms.",
-            "Check the estimator or projection residual plus the reconstructed "
-            "full-field error.",
+            "Load the first-order state-space matrices (A/B/C[/D][/E]) from a "
+            ".mat, .npz or Twin Builder ROM Builder .red container; factor the "
+            "descriptor form E*dx/dt = A*x + B*u into a standard system.",
+            "Build a one-sided block rational Krylov basis (shift=0 matches DC; "
+            "multi-shift IRKA for tighter transients) with scipy.sparse.linalg."
+            "splu; pyMOR supplies the LTIModel wrapper and IRKA (params "
+            "method=krylov|irka|both, irka_projection=orth|biorth); IRKA "
+            "needs a stage basis on large systems, and with projection='orth' "
+            "the projected E is not identity, so reduce the generalized form "
+            "before reading the spectrum.",
+            "Validate against the full-order unit-step response (implicit Euler, "
+            "one sparse LU per horizon) per input/output pair; report relL2 and "
+            "the reduced spectrum.",
+            "Export the reduced state space as npz + Modelica and report the "
+            "vendor .red fidelity when present.",
         ),
-        architecture="projection ROM (POD-Galerkin + hyper-reduction)",
+        architecture="projection ROM (rational Krylov / IRKA, state space)",
         install="pip install pymor",
         reference_tutorials=(
             "https://docs.pymor.org/latest/getting_started.html",

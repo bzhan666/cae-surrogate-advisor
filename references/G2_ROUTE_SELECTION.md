@@ -28,7 +28,7 @@ matches its strengths:
 | C | Dynamics is the task (transient snapshots, FRFs, input-output traces) | DMD / Koopman / EDMD / DMDc for linear-ish dynamics; time-domain vector fitting (TVDF) or frequency-domain Polymax / FRF vector fitting for input-output data; AE-LSTM / Neural ODE for strong nonlinearity | **PyDMD** (DMDc etc.); pyMOR / scipy for vector fitting; neural: AE-LSTM / Neural ODE |
 | D | Nonlinear, high-rank fields (geometry varies, strong physics) | Neural operator on PhysicsNeMo (continue to G3) | PhysicsNeMo; alternatives: DeepXDE, NeuralOperator |
 | E | Only scalar/vector engineering outputs needed (Cd, Cl, peak stress, efficiency maps) | Response-surface surrogates: polynomial (start with minimal-size / term selection), RBF, Kriging, MLP, XGBoost; no fields | **SMT** (kriging/RBF/PCE/mixed-integer), GPR, XGBoost; `scripts/scalar_linearity_check.py` for the gate |
-| F | You own the discretized equations (or A/B/C/D matrices) and want projection ROM with error bounds | POD-Galerkin / LSPG + hyper-reduction; Krylov moment matching (AKSA), balanced truncation, minimal realization | **pyMOR** (+ FEniCS/deal.II backends); **libROM** (MPI-parallel, MFEM) |
+| F | You own the discretized equations (or A/B/C/D matrices) and want projection ROM with error bounds | POD-Galerkin / LSPG + hyper-reduction; Krylov moment matching (AKSA), balanced truncation, minimal realization. **Executable for state-space data (`.mat` / `.npz` / ROM Builder `.red`): `fit_surrogate(route="F", params="method=krylov|irka|both")`** - see "Route F details" below | **pyMOR** (IRKA; + FEniCS/deal.II backends); scipy (rational Krylov); **libROM** (MPI-parallel, MFEM) |
 
 ### Route C details (dynamic data)
 
@@ -45,6 +45,29 @@ matches its strengths:
   times and adaptive dt per input; fit each response on its own time base.
 - **Conservative pins** (Twin Builder ConPin_Info): keep the port mapping;
   they are not free inputs.
+
+### Route F details (projection ROM on state-space inputs)
+
+- **Executable scope**: `fit_surrogate(route="F")` takes the first-order
+  matrices (`A`/`B`/`C`[/`D`][/`E`]) from a `.mat` (v5/v7), `.npz` or a
+  Twin Builder ROM Builder `.red` container and projects them with a
+  rational Krylov basis (`method=krylov`, scipy only) and/or pyMOR IRKA
+  (`method=irka|both`). A descriptor form `E*dx/dt = A*x + B*u` is
+  factored to standard form first.
+- **Selection**: every order in `orders` is validated against the
+  full-order unit-step response per input/output pair (implicit Euler on
+  the FOM, horizon `6 / slowest stable pole`, 600 steps by default);
+  unstable candidates are rejected and the smallest order under
+  `deployable_rel_l2` (1e-4) is selected. `order_scan` keeps every
+  candidate, including rejected ones and the IRKA convergence flag.
+- **Vendor baselines**: when a `.red` container is present, its vendor ROMs
+  are simulated on the same horizon (`official_comparison.status`:
+  `compared` / `no_vendor_baseline` / `missing`). The nominal fidelity in
+  the container manifest is advisory; the simulated relL2 is the number to
+  quote.
+- **Not executable**: parametric or nonlinear operators (POD-Galerkin /
+  LSPG with hyper-reduction, pyMOR greedy sampling) stay plan-level - they
+  need the solver environment, not a matrix file.
 
 ## Cross-cutting decisions
 
@@ -74,7 +97,8 @@ matches its strengths:
    (DoMINO-style) or mesh-graph approaches.
 3. **Static or transient?** Static maps favor A/B/D; transient favors C or
    auto-regressive neural rollout - and raises the error-accumulation issue
-   (§ evaluation).
+   (§ evaluation). A first-order state-space model (`A/B/C[/D]` matrices)
+   favors F.
 4. **FE budget.** pyMOR greedy sampling plans which high-fidelity cases to
    compute next; LHS design + corner/face-center sampling is the cheap
    version. Document the sampled domain - it defines applicability.
