@@ -292,6 +292,14 @@ def _normalized_requirement(name: str) -> str:
     return (match.group(0) if match else name.strip()).lower().replace("_", "-")
 
 
+_RE_VERSION_BOUND = re.compile(r"[<>=!~]")
+
+
+def _constrained_spec(spec: str) -> bool:
+    """True when a requirement carries a version bound (``a<2``, ``b>=1``)."""
+    return bool(_RE_VERSION_BOUND.search(spec))
+
+
 def _requires_names(distribution: str, include_extras: bool = False) -> set[str]:
     try:
         requires = importlib.metadata.requires(distribution) or []
@@ -421,6 +429,11 @@ def _runtime_requirements(
     ``declared`` are distributions the template names in
     ``extra_runtime_requirements``; they are added when an import scan cannot
     see them and marked ``declared`` in the package record.
+    A declared spec with a version bound also replaces the bare name an
+    import scan found for the same distribution and is never pruned as a
+    dependency of another listed distribution: the bound is an API
+    constraint (``warp-lang<1.13`` for PhysicsNeMo 2.0), not whatever the
+    parent distribution happens to require today.
     """
     top_levels = {module.split(".", 1)[0] for module in set(sys.modules) - before}
     observed = sorted(
@@ -495,7 +508,16 @@ def _runtime_requirements(
     for spec in declared:
         text = str(spec).strip()
         key = _normalized_requirement(text)
-        if not key or key in roots or key in excluded:
+        if not key or key in excluded:
+            continue
+        if key in roots:
+            # The scan saw this distribution but only knows its installed
+            # name; a bound in the declaration is information the scan cannot
+            # infer, so the declaration replaces the name.
+            if _constrained_spec(text):
+                roots[key]["distribution"] = text
+                roots[key]["declared"] = True
+                declared_keys.append(key)
             continue
         try:
             version = importlib.metadata.version(key)
@@ -511,9 +533,14 @@ def _runtime_requirements(
     if declared_keys:
         source = f"{source}+template_declared"
     closures = {key: _dependency_closure({key}) for key in roots}
+    constrained = {
+        key for key, item in roots.items()
+        if item.get("declared") and _constrained_spec(str(item.get("distribution", "")))
+    }
     packages = [
         roots[key] for key in sorted(roots)
-        if not any(key in closures[other] for other in roots if other != key)
+        if key in constrained
+        or not any(key in closures[other] for other in roots if other != key)
     ]
     if not packages:
         packages = [roots[key] for key in sorted(roots)]
@@ -528,6 +555,8 @@ def _requirement_specs(packages: list[dict]) -> list[str]:
     # No version floor: the exporter runs on the training machine, so its
     # installed versions are not a valid lower bound for the runtime image.
     # The tested version is recorded as ``version_tested`` in the manifest.
+    # A bound a template declares (``warp-lang<1.13``) is kept verbatim: it
+    # encodes an API constraint, not the training machine's version.
     return [
         str(item["distribution"])
         for item in packages

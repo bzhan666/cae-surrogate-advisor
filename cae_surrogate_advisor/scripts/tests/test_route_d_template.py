@@ -92,6 +92,7 @@ def run(ctx):
           and (builtin_dir / "entry_geotransolver_crash.py").is_file()
           and (builtin_dir / "train.py").is_file()
           and "nvidia-physicsnemo" in requirements
+          and "warp-lang<1.13" in requirements
           and re.search(r"(?<![-\w])physicsnemo>=", requirements) is None
           and config.get("architecture") == "geotransolver_crash"
           and config.get("params", {}).get("epochs") == 1
@@ -131,17 +132,24 @@ def run(ctx):
         cae_runtime.scripts_dir() / "route_d_templates" / "mgn.py")
     merged = importer._runtime_requirements(
         set(sys.modules),
-        declared=("torch-scatter", "cae-uninstalled-pkg-xyz", "torch", "numpy"),
+        declared=(
+            "torch-scatter", "cae-uninstalled-pkg-xyz", "torch", "numpy",
+            # A bound declared for a distribution the scan also sees must
+            # survive both the merge and dependency pruning.
+            "nvidia-physicsnemo", "warp-lang<1.13",
+        ),
     )
     merged_by_name = {
         str(item.get("distribution")): item for item in merged.get("packages") or []
     }
     check("route d template declares extra runtime requirements and the importer merges them",
-          declared_geo == ["nvidia-physicsnemo"]
-          and declared_mgn == ["nvidia-physicsnemo", "torch-geometric", "torch-scatter"]
+          declared_geo == ["nvidia-physicsnemo", "warp-lang<1.13"]
+          and declared_mgn == ["nvidia-physicsnemo", "warp-lang<1.13", "torch-geometric", "torch-scatter"]
           and importer._template_declared_requirements(work / "missing.py") == []
           and str(merged.get("source", "")).endswith("+template_declared")
           and merged_by_name.get("torch-scatter", {}).get("declared") is True
+          and merged_by_name.get("warp-lang<1.13", {}).get("declared") is True
+          and "warp-lang<1.13" in importer._requirement_specs(merged["packages"])
           and merged_by_name.get("cae-uninstalled-pkg-xyz", {}).get("version_tested") is None
           and "torch" not in merged_by_name and "numpy" not in merged_by_name,
           json.dumps({"geo": declared_geo, "mgn": declared_mgn,
@@ -423,6 +431,9 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
     # v0.23.4: the list comes from a static scan of the shipped runtime
     # files, so extras-only torch dependencies must not leak in, and the
     # dev-machine version is recorded as version_tested, not a floor.
+    # v0.25.0: the template's ``warp-lang<1.13`` bound (PhysicsNeMo 2.0 reads
+    # ``warp.context`` at import, removed in Warp 1.13) is carried verbatim
+    # even though warp is already a nvidia-physicsnemo dependency.
     manifest = json.loads(
         (package / "metadata" / "manifest.json").read_text(encoding="utf-8-sig")
     )
@@ -431,12 +442,17 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
         or []
     )
     nemo = [item for item in declared if item.get("module") == "physicsnemo"]
+    warp = [
+        item for item in declared
+        if str(item.get("distribution", "")).startswith("warp-lang")
+    ]
     requirements_text = (package / "inference" / "requirements.txt").read_text(
         encoding="utf8"
     )
     requirements_lines = requirements_text.splitlines()
     model_card = (package / "reports" / "model_card.md").read_text(encoding="utf8")
     nemo_spec = str(nemo[0]["distribution"]) if nemo else ""
+    warp_spec = str(warp[0]["distribution"]) if warp else ""
     expected_requirements = {"torch>=2.0", "numpy>=1.24"} | {
         str(item["distribution"]) for item in declared
     }
@@ -446,6 +462,10 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
           and nemo_spec in (imported.get("runtime_requirements") or [])
           and "version_tested" in nemo[0]
           and ">=" not in nemo_spec
+          and warp_spec == "warp-lang<1.13"
+          and warp[0].get("declared") is True
+          and warp_spec in requirements_lines
+          and warp_spec in (imported.get("runtime_requirements") or [])
           and "torch>=2.0" in requirements_lines
           and "numpy>=1.24" in requirements_lines
           and set(requirements_lines) == expected_requirements
@@ -453,7 +473,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
           and all(item.get("module") not in ("torch", "numpy") for item in declared)
           and (
               manifest["inference"]["runtime_requirements"].get("source")
-              == "static_imports"
+              == "static_imports+template_declared"
           )
           and not (manifest["inference"]["runtime_requirements"].get("unresolved_modules") or [])
           and str(nemo[0]["distribution"]) in model_card,

@@ -31,6 +31,10 @@ PhysicsNeMo container image); ``_import_operator`` reports that requirement
 when PyG is absent, and ``extra_runtime_requirements`` names them for the
 exported package.  torch_scatter wheels come from the PyG index matching the
 installed torch (https://data.pyg.org/whl/), not from PyPI.
+PhysicsNeMo 2.0's radius search reads ``warp.context`` at import time and
+Warp 1.13 removed it, so ``warp-lang<1.13`` is declared as well.  That bound
+is an API constraint rather than the training machine's version, and
+import_neural_operator.py keeps it verbatim in the exported requirements.
 """
 from __future__ import annotations
 
@@ -53,6 +57,7 @@ import torch
 # inference/requirements.txt and manifest runtime_requirements.packages.
 extra_runtime_requirements = [
     "nvidia-physicsnemo",
+    "warp-lang<1.13",
     "torch-geometric",
     "torch-scatter",
 ]

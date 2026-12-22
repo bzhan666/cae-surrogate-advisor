@@ -718,7 +718,8 @@ def run(ctx):
           and mgn_scaffold.get("executable") is True
           and (mgn_dir / "entry_mgn.py").is_file()
           and all(name in requirements for name in (
-              "nvidia-physicsnemo", "torch-geometric", "torch-scatter"))
+              "nvidia-physicsnemo", "warp-lang<1.13", "torch-geometric",
+              "torch-scatter"))
           and mgn_config.get("architecture") == "mgn"
           and mgn_config.get("params", {}).get("k_neighbors") == 4
           and "MeshGraphNet" in str(mgn_scaffold.get("architecture_guidance"))

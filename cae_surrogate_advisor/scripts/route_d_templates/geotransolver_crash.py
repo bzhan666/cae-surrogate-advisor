@@ -38,7 +38,10 @@ import torch
 
 # Read with AST by import_neural_operator.py and merged into the exported
 # package's inference/requirements.txt and manifest runtime_requirements.
-extra_runtime_requirements = ["nvidia-physicsnemo"]
+# ``warp-lang<1.13``: PhysicsNeMo 2.0's radius search reads ``warp.context``
+# at import time and Warp 1.13 removed it.  The bound is an API constraint,
+# not the training machine's version; the importer keeps it verbatim.
+extra_runtime_requirements = ["nvidia-physicsnemo", "warp-lang<1.13"]
 
 DEFAULTS: dict[str, Any] = {
     "epochs": 1,

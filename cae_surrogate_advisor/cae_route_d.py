@@ -68,6 +68,12 @@ Runner = Literal["auto", "native", "docker"]
 # it must come from the PyG index matching the installed torch, see
 # PYG_WHEEL_INDEX_NOTE.
 NEMO_REQUIREMENT = "nvidia-physicsnemo>=2.0"
+# PhysicsNeMo 2.0's radius search reads ``warp.context`` at import time and
+# Warp 1.13 removed it, while nvidia-physicsnemo only declares
+# ``warp-lang>=1.5.0``.  Without this bound a pip-only training environment
+# fails on import (the mgn-cpu CI job did).  Same bound as the templates'
+# ``extra_runtime_requirements`` for the exported package.
+WARP_REQUIREMENT = "warp-lang<1.13"
 PYG_WHEEL_INDEX_NOTE = (
     "# torch-scatter / torch-sparse wheels are built per torch version; pip "
     "only builds them from source without this index:\n"
@@ -82,10 +88,12 @@ BUILTIN_TEMPLATES = {
 }
 BUILTIN_REQUIREMENTS = {
     "geotransolver_crash": (
-        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\npyvista>=0.43\n"
+        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\n{WARP_REQUIREMENT}\n"
+        "pyvista>=0.43\n"
     ),
     "mgn": (
-        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\npyvista>=0.43\n"
+        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\n{WARP_REQUIREMENT}\n"
+        "pyvista>=0.43\n"
         f"torch-geometric>=2.4\n{PYG_WHEEL_INDEX_NOTE}torch-scatter>=2.1\n"
     ),
 }

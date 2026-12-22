@@ -20,7 +20,13 @@
   `inference/requirements.txt` 和 manifest `runtime_requirements.packages`，
   `source` 标 `observed_imports+template_declared`。此前 torch-scatter 只在
   physicsnemo 内部 import，静态扫描看不到，包里的 requirements 漏掉它，部署机
-  照着装就 import 失败。
+  照着装就 import 失败。模板声明里带版本约束的条目（两个模板都声明
+  `warp-lang<1.13`：PhysicsNeMo 2.0 的 radius search 在 import 时读
+  `wp.context.Device`，Warp 1.13 移除了 `context`，而 physicsnemo 对 warp 只写
+  `>=1.5.0`）覆盖扫描到的裸名，且不作为 nvidia-physicsnemo 的依赖被剪掉：上界是
+  API 兼容约束，不是训练机的版本，`inference/requirements.txt` 原样写入。
+  `scaffold_training` 写给训练环境的 `requirements.txt` 同步带上同一个上界，
+  否则 pip 装的训练环境会在同一个 import 上失败。
 - `route_d_precheck.py` 重写，按**字段**比较时间戳集合。此前只比较样本级的
   并集：某个字段少导出一步完全不可见，直到训练时 `_load_vtp_sample` 才抛错，
   而且 `job_status` 的 log tail 是空的（模板不写 stdout），用户只能看到
@@ -54,11 +60,18 @@
   `deployable_vetoes` 不动。`fit_surrogate` 透传 `warnings`，`status=ok` 时顶层
   `warning` 也带这句话（此前只有 `not_deployable` 才有 warning）。
 - CI 新增 `mgn-cpu` job（ubuntu / Python 3.11）：torch 2.6.0 CPU +
-  `nvidia-physicsnemo>=2.0,<2.1` + `torch_geometric` + PyG index 上的
+  `nvidia-physicsnemo>=2.0,<2.1` + `tensordict<0.15` + `warp-lang<1.13` +
+  `torch_geometric` + PyG index 上的
   `torch-scatter` 预编译 wheel，先断言 `graph_types.PYG_AVAILABLE`，再跑
   `--only route-d-template,route-d-docker`。此前没有任何 CI job 同时装 torch 和
   physicsnemo，GeoTransolver 和 MeshGraphNet 两条 e2e 在 CI 里永远是 SKIP，只有
   本机手工跑过；现在两条都在 CI 真跑（训练 1 epoch → import → 包内 predict）。
+  两个 pin 都是这个 job 撞出来的：首轮 `tensordict>=0.10` 解析到 0.16（要求
+  torch>=2.11 nightly），pip 把 torch 换成 547 MB 的 CUDA 构建并拖进
+  cuda-toolkit 13，磁盘爆掉；`tensordict<0.15` 后 torch 2.6 保住，安装通过，
+  但 `graph_types` import 时在 `_warp_impl.py` 访问 `wp.context` 失败
+  （pip 装的是 warp-lang 1.20.1）；`warp-lang<1.13` 修掉，断言块加了
+  `hasattr(wp, "context")` 把这个契约钉在 CI 里。
 
 ### Changed
 

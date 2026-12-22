@@ -155,6 +155,12 @@ jobs:
       # torch>=2.11 nightlies, so pip upgrades torch to the CUDA build and
       # pulls several GB of cuda-toolkit (the first run of this job ran out
       # of disk exactly that way).  tensordict<0.15 keeps torch 2.6.
+      # ``warp-lang<1.13``: PhysicsNeMo 2.0's radius-search warp backend
+      # reads ``wp.context.Device`` at import time and Warp 1.13 removed
+      # ``context`` (the second run of this job imported warp-lang 1.20.1
+      # and died on that attribute; PhysicsNeMo only declares
+      # ``warp-lang>=1.5.0``).  The Route D templates declare the same
+      # bound so exported packages carry it.
       # The ``[gnns]`` extra is deliberately not used: it pulls natten, wandb,
       # mlflow and builds torch-sparse from source.  torch-scatter ships as a
       # wheel per torch build on the PyG index only.
@@ -163,21 +169,26 @@ jobs:
           df -h / | tail -1
           python -m pip install --upgrade pip
           python -m pip install torch==2.6.0+cpu torchvision==0.21.0+cpu --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install --no-cache-dir "nvidia-physicsnemo>=2.0,<2.1" "pyvista>=0.43" "tensordict<0.15" "torch==2.6.0+cpu" "torchvision==0.21.0+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir "nvidia-physicsnemo>=2.0,<2.1" "pyvista>=0.43" "tensordict<0.15" "warp-lang<1.13" "torch==2.6.0+cpu" "torchvision==0.21.0+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
           python -m pip install torch_geometric
           python -m pip install torch-scatter -f https://data.pyg.org/whl/torch-2.6.0+cpu.html
           python -m pip install ".[export,validate]"
           python - <<'PY'
           from importlib.metadata import version
           import torch
+          import warp as wp
           from physicsnemo.nn.module.gnn_layers import graph_types
 
           assert torch.__version__ == "2.6.0+cpu", torch.__version__
+          assert hasattr(wp, "context"), (
+              "PhysicsNeMo 2.0 radius search reads warp.context.Device at "
+              f"import; warp-lang {version('warp-lang')} removed it (need <1.13)"
+          )
           assert graph_types.PYG_AVAILABLE, (
               "MeshGraphNet needs the torch_geometric and torch_scatter wheels "
               "built for the running torch"
           )
-          print("MeshGraphNet runtime ready: torch", torch.__version__, "tensordict", version("tensordict"))
+          print("MeshGraphNet runtime ready: torch", torch.__version__, "tensordict", version("tensordict"), "warp-lang", version("warp-lang"))
           PY
           df -h / | tail -1
 
