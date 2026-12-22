@@ -150,27 +150,36 @@ jobs:
 
       # nvidia-physicsnemo 2.0 needs torch>=2.4 and torchvision>=0.19; both
       # come from the CPU index so the CUDA build is never downloaded.  The
-      # ``[gnns]`` extra is deliberately not used: it pulls natten, wandb,
+      # torch pin is repeated in the PhysicsNeMo install on purpose: without
+      # it ``tensordict>=0.10`` resolves to tensordict 0.15+, which requires
+      # torch>=2.11 nightlies, so pip upgrades torch to the CUDA build and
+      # pulls several GB of cuda-toolkit (the first run of this job ran out
+      # of disk exactly that way).  tensordict<0.15 keeps torch 2.6.
+      # The ``[gnns]`` extra is deliberately not used: it pulls natten, wandb,
       # mlflow and builds torch-sparse from source.  torch-scatter ships as a
       # wheel per torch build on the PyG index only.
       - name: Install torch CPU, PhysicsNeMo and the PyG scatter wheel
         run: |
+          df -h / | tail -1
           python -m pip install --upgrade pip
-          python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install "nvidia-physicsnemo>=2.0,<2.1" "pyvista>=0.43"
+          python -m pip install torch==2.6.0+cpu torchvision==0.21.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir "nvidia-physicsnemo>=2.0,<2.1" "pyvista>=0.43" "tensordict<0.15" "torch==2.6.0+cpu" "torchvision==0.21.0+cpu" --extra-index-url https://download.pytorch.org/whl/cpu
           python -m pip install torch_geometric
           python -m pip install torch-scatter -f https://data.pyg.org/whl/torch-2.6.0+cpu.html
           python -m pip install ".[export,validate]"
           python - <<'PY'
+          from importlib.metadata import version
           import torch
           from physicsnemo.nn.module.gnn_layers import graph_types
 
+          assert torch.__version__ == "2.6.0+cpu", torch.__version__
           assert graph_types.PYG_AVAILABLE, (
               "MeshGraphNet needs the torch_geometric and torch_scatter wheels "
               "built for the running torch"
           )
-          print("MeshGraphNet runtime ready: torch", torch.__version__)
+          print("MeshGraphNet runtime ready: torch", torch.__version__, "tensordict", version("tensordict"))
           PY
+          df -h / | tail -1
 
       # Every other CI job lacks torch + PhysicsNeMo together, so both Route D
       # template end-to-end checks (GeoTransolver and MeshGraphNet) only run
