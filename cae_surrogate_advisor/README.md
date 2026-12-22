@@ -182,10 +182,14 @@ OpenCode:
    plan assumes `scalar` and flags `intent_assumed: true`; a route that
    cannot serve the intent is reported in `gaps`. Route D returns
    `commands.mcp` for `scaffold_training` and keeps `commands.docker_argv` /
-   `commands.native_argv` (argument lists, never shell strings) only when a
-   real `training_entrypoint` is supplied and exists; without one the job can
-   be scaffolded but `run_training` refuses it and `gaps` reports the missing
-   prerequisite. Route F is plan-only with `executable: false`.
+   `commands.native_argv` (argument lists, never shell strings) when a real
+   `training_entrypoint` is supplied or a built-in template is selected
+   (`architecture="geotransolver_crash"` / `"mgn"`); without either the job
+   can be scaffolded but `run_training` refuses it and `gaps` reports the
+   missing prerequisite. `route_feasibility["D"]` reports `feasible_native`
+   and `feasible_via_docker`; `run_training(runner="auto")` picks the native
+   stack or the PhysicsNeMo image accordingly. Route F is plan-only with
+   `executable: false`.
 
 If MCP is not connected, the skill falls back to the same scripts and keeps
 working.

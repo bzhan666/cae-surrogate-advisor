@@ -90,8 +90,11 @@ must deliver.
 
 1. `scaffold_training(data_dir, output, architecture=...)` writes
    `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
-   `architecture` selects guidance text only; `custom` requires a
-   `training_entrypoint`.
+   `architecture="geotransolver_crash"` and `"mgn"` copy a built-in executable
+   template into the job; every other value selects guidance text only, and
+   `custom` requires a `training_entrypoint`. With `params="time_index=all"`
+   the scaffold refuses VTP sample folders whose samples do not share the
+   same time steps and point count.
 2. The entrypoint implements `run(config)` or `main(config)` and writes into
    the job directory:
    - `checkpoint.pt`: torch `state_dict`
@@ -101,7 +104,9 @@ must deliver.
      `builder_kwargs`
    - `metrics.json`: an object; `"deployable": false` marks the model
      non-deployable
-3. `run_training(job_dir)` starts `train.py` as a detached subprocess;
+3. `run_training(job_dir, runner="auto")` starts `train.py` as a detached
+   subprocess, natively or inside the PhysicsNeMo Docker image when the native
+   stack is missing;
    `job_status(job_dir)` polls liveness and a log tail; the generated runner
    writes `result.json` with `completed`, `not_deployable` or `error`.
 4. `import_fit_result(job_dir, output)` packages the checkpoint as a
@@ -114,3 +119,6 @@ must deliver.
 The MCP process never imports torch; training and import run in subprocesses.
 Real MGN/DoMINO training needs the PhysicsNeMo environment and its official
 examples; a torch stub only verifies the execution chain, not model accuracy.
+The built-in `mgn` template is executable but its accuracy on a real dataset
+has not been validated yet - treat its `metrics.json` as the evidence, not
+the template.

@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.24.0 - 2026-12-22（Route D Docker 执行路径 + 内置 MGN 模板 + time_index=all 预检）
+
+### Added
+
+- Route D Docker 执行路径。开发机有 PhysicsNeMo 镜像
+  `nvcr.io/nvidia/physicsnemo/physicsnemo:26.03` 但没装原生栈时，`env_probe` /
+  `route_feasibility` 只看原生库，直接判 D 不可行，录制视频时就卡在这里。
+  现在 `route_feasibility["D"]` 拆成 `feasible_native` / `feasible_via_docker`，
+  `execution_mode` 指明 `run_training(runner="auto")` 会选哪种；`env_probe`
+  返回 `docker`（CLI、daemon、本地 PhysicsNeMo 镜像、`pull_command`）、
+  `docker_available`、`docker_daemon_reachable`、`execution_modes` 和一句话
+  `docker_note`；`refresh_docker=True` 在 Docker Desktop 启动或镜像拉取后重新
+  探测（只缓存 ok / missing，失败会重试）。三种状态都有说明：原生可用时
+  Docker 是可选项，原生缺失时写明镜像和拉取命令，两者都没有时点名缺哪些
+  包、Docker 为什么不可用。
+- `run_training(job_dir, runner="auto"|"native"|"docker", docker_gpus="all")`：
+  `docker` 写 `config.docker.json`（作业挂 `/work`，数据只读挂 `/data`，作业
+  目录外的入口只读挂 `/entry`），以同样的 detached 方式启动
+  `docker run --rm --name <job> [--gpus ...] --ipc=host -v ... -w /work <image>
+  python /work/train.py ...`；`job.json` 记录
+  `runner = {mode, image, gpus, container, executable}`。`auto` 在原生栈完整时
+  走原生，否则回退镜像；两者都没有时仍原生启动，让 `train.log` 带出真实的
+  import 错误。Docker 训出的作业 `import_fit_result` 在同一镜像内跑导入器；
+  `cancel_training` 先 `docker kill <container>`，只在 CLI pid 身份已知时才发
+  信号。`runner="docker"` 而 daemon 不可用是带 `install_hint` 的结构化错误。
+- 内置 `architecture="mgn"` 模板（`route_d_templates/mgn.py`）：MeshGraphNet
+  跑在对称、无自环的 k-NN 点图上（`k_neighbors`、`message_passing_steps`、
+  `n_hidden`、`n_layers`、epochs），逐通道归一化，Adam + cosine，按参数向量
+  划分留出集，写出 Route D 交付契约和 `data_stats.pt`，`architecture.json`
+  带 `graph` 块。没有 torch_geometric / torch_scatter 时模板点名缺什么并指向
+  `run_training(runner="docker")`；`requirements.txt` 列出这两个包。
+- `scaffold_training` 的 `time_index="all"` 预检：每个 VTP 样本必须带相同的
+  时间步和点数（`route_d_precheck.py`，只依赖 pyvista）。不一致拒绝 scaffold，
+  带上参考时间步和出问题的样本；`npz` 输入报 `unsupported`（本身只有一条
+  时间轴），不再误报警告；预检不可用是 warning，不会静默通过。
+  GeoTransolver 模板在数据加载时再做一次同样的检查。
+- 训练 runner 的线程 / cgroup 限制：`OMP/MKL/OPENBLAS/NUMEXPR` 默认取 CPU
+  配额（cgroup quota 或 affinity），调用方已设置的值不覆盖；看不到配额时
+  什么都不设，保留库默认值（否则 Windows 会被钉成单线程）。`result.json`
+  记录 `runtime`。
+
+### Changed
+
+- `plan_training` 的 Route D `commands.docker_argv` 显式运行
+  `/work/train.py`，不依赖 `-w`；内置模板也返回 `native_argv` / `docker_argv`。
+- `env_probe` compact 增加 `docker_daemon_reachable`。
+
+### Not verified here
+
+Docker 路径用一个替身 `docker` CLI 验证（参数列表、挂载、容器路径翻译回
+宿主），本机没有 Docker，没有跑过真实容器、GPU 标志和 Linux 文件属主。
+开发机需要确认 `--gpus all`、`--ipc=host`，以及容器写到 `/work` 的文件宿主
+用户可读（Linux 下容器以 root 写出的文件需要 chown）。
+
 ## v0.23.4 - 2026-12-22（opencode v0.23.3 评审修复）
 
 ### Fixed

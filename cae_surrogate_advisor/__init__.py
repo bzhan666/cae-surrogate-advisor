@@ -1,3 +1,3 @@
 """Open-source CAE surrogate advisor MCP package."""
 
-__version__ = "0.23.4"
+__version__ = "0.24.0"

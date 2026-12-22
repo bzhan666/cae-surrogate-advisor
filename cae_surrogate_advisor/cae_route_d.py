@@ -17,6 +17,15 @@ POSIX jobs start with ``start_new_session=True`` and survive agent exit.
 Windows jobs try ``DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB`` first and
 fall back to ``CREATE_NEW_PROCESS_GROUP``; ``job.json`` records the mode
 that was actually used and whether the child survives agent exit.
+
+Execution mode
+--------------
+``run_training(runner=...)`` picks where ``train.py`` runs: natively with the
+server interpreter, or inside the PhysicsNeMo container image through the
+local Docker daemon.  ``auto`` prefers the native stack and falls back to
+Docker when it is incomplete.  Docker jobs mount the job directory at
+``/work`` and the data directory read-only at ``/data``; the pid in job.json
+is the Docker CLI, and ``cancel_training`` stops the container by name first.
 """
 from __future__ import annotations
 
@@ -33,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from . import cae_runtime
+from . import cae_docker, cae_runtime
 from .cae_runtime import scripts_dir
 from .scripts.result_contract import read_result
 from .scripts.route_fits._dataset import parse_params
@@ -49,6 +58,22 @@ Architecture = Literal[
     "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino",
     "geotransolver_crash", "custom",
 ]
+Runner = Literal["auto", "native", "docker"]
+
+# Architectures with a self-contained template; scaffolded as entry_<name>.py.
+BUILTIN_TEMPLATES = {
+    "geotransolver_crash": "geotransolver_crash.py",
+    "mgn": "mgn.py",
+}
+BUILTIN_REQUIREMENTS = {
+    "geotransolver_crash": (
+        "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
+    ),
+    "mgn": (
+        "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
+        "torch_geometric>=2.4\ntorch_scatter\n"
+    ),
+}
 
 ARCHITECTURE_GUIDANCE: dict[str, str] = {
     "auto": (
@@ -59,8 +84,10 @@ ARCHITECTURE_GUIDANCE: dict[str, str] = {
         "physicsnemo-discover skill."
     ),
     "mgn": (
-        "MeshGraphNets-style local message passing for unstructured "
-        "near-field stress and wall quantities."
+        "Built-in executable template: MeshGraphNets-style local message "
+        "passing over a k-NN graph of the sample points; for unstructured "
+        "near-field stress and wall quantities. Needs torch_geometric + "
+        "torch_scatter (present in the PhysicsNeMo container image)."
     ),
     "transolver": "Global attention for long-range coupling and integrated loads.",
     "bsms_mgn": "Multiscale message passing when local and global features both matter.",
@@ -91,12 +118,62 @@ import importlib
 import importlib.util
 import json
 import math
+import os
 import sys
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
 EXPECTED = ("checkpoint.pt", "architecture.json", "metrics.json")
+
+
+def _cgroup_cpu_limit():
+    """CPUs allowed by the cgroup (v2 then v1), or None when unlimited."""
+    root = Path(os.environ.get("CAE_CGROUP_ROOT", "/sys/fs/cgroup"))
+    try:
+        parts = (root / "cpu.max").read_text().split()
+        if len(parts) == 2 and parts[0] != "max":
+            return int(parts[0]) // int(parts[1])
+    except (OSError, ValueError, ZeroDivisionError):
+        pass
+    try:
+        quota = int((root / "cpu" / "cpu.cfs_quota_us").read_text().strip())
+        period = int((root / "cpu" / "cpu.cfs_period_us").read_text().strip())
+        if quota > 0 and period > 0:
+            return quota // period
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _limit_threads():
+    """Cap BLAS/OpenMP pools at the CPU allowance of the container.
+
+    A container limited to two CPUs that sees a 64-core host otherwise
+    starts 64 OpenMP threads per operator and thrashes.  Variables that are
+    already set are left alone; torch is imported later by the entrypoint.
+    When no allowance is visible (a bare Windows host, an unlimited
+    container) nothing is set and the libraries keep their own defaults.
+    """
+    affinity = None
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = None
+    quota = _cgroup_cpu_limit()
+    candidates = [value for value in (affinity, quota) if value and value > 0]
+    threads = min(candidates) if candidates else None
+    if threads:
+        for name in (
+            "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+        ):
+            os.environ.setdefault(name, str(threads))
+    return {
+        "affinity_cpus": affinity,
+        "cgroup_cpu_quota": quota,
+        "thread_pools": threads,
+    }
 
 
 def _now():
@@ -199,6 +276,7 @@ def main():
         "finished_at": None,
         "error": None,
         "metrics": None,
+        "runtime": _limit_threads(),
     }
     try:
         entry = _load_callable(config)
@@ -233,8 +311,16 @@ instead of editing config.json or train.py.
 
     python train.py --config config.json --job-dir .
 
-or through MCP: run_training -> job_status -> import_fit_result.
+or through MCP: run_training -> job_status -> import_fit_result
+(runner="native" | "docker" | "auto"; auto picks Docker when the native
+PhysicsNeMo stack is missing and a Docker daemon is reachable).
 Use cancel_training to stop a running job.
+
+In Docker the job directory is mounted at /work and the data directory
+read-only at /data; run_training writes config.docker.json with those
+paths, starts the container with the Docker CLI and records the container
+name in job.json.  import_fit_result then runs the importer inside the same
+image.  On Linux the files a container writes are owned by root.
 
 ## config.json
 
@@ -275,6 +361,8 @@ process_group child is terminated when the agent console closes.
 
 job.json records the process id and its creation time. job_status treats a
 running job whose process is gone (or whose pid was reused) as finished.
+For a Docker job that pid is the Docker CLI, and job.json also records
+runner = {mode: "docker", image, container, gpus}.
 
 ## Delivery contract
 
@@ -523,6 +611,71 @@ def _resolve_entrypoint(data_root: Path, value: str) -> tuple[str, bool]:
     )
 
 
+def _precheck_timestamps(data_root: Path, parsed: dict) -> dict | None:
+    """When ``time_index="all"``, verify every sample has the same steps.
+
+    Runs ``route_d_precheck.py`` in a subprocess (pyvista only, no torch).
+    Returns None when the check does not apply, otherwise the precheck
+    contract: ``status`` is ``ok``, ``inconsistent`` or ``unavailable``.
+    """
+    if str(parsed.get("time_index", "")).strip().lower() != "all":
+        return None
+    script = scripts_dir() / "route_d_precheck.py"
+    with tempfile.TemporaryDirectory(prefix="cae_precheck_") as temp_dir:
+        result_json = Path(temp_dir) / "result.json"
+        returncode, stdout, stderr = cae_runtime.cae_runtime_run(
+            [
+                sys.executable, str(script),
+                "--data-dir", str(data_root), "--json-out", str(result_json),
+            ],
+            timeout=900,
+        )
+        try:
+            structured = read_result(result_json)
+        except Exception:
+            structured = {}
+    if structured:
+        return structured
+    return {
+        "status": "unavailable",
+        "error": (
+            cae_runtime.combine_output(stdout, stderr)[-600:]
+            or f"precheck exited with code {returncode}"
+        ),
+    }
+
+
+def _describe_time_mismatch(precheck: dict) -> str:
+    rows = precheck.get("inconsistent") or []
+    parts: list[str] = []
+    for row in rows[:4]:
+        missing = ", ".join(f"{float(v):g}" for v in row.get("missing") or [])
+        extra = ", ".join(f"{float(v):g}" for v in row.get("extra") or [])
+        detail = []
+        if missing:
+            detail.append(f"missing t={missing}")
+        if extra:
+            detail.append(f"unexpected t={extra}")
+        parts.append(
+            f"{row.get('sample')}: " + ("; ".join(detail) or "different steps")
+        )
+    if len(rows) > 4:
+        parts.append(f"(+{len(rows) - 4} more samples)")
+    points = precheck.get("point_count_mismatch") or []
+    for row in points[:4]:
+        parts.append(
+            f"{row.get('sample')}: {row.get('points')} points, expected "
+            f"{row.get('reference_points')}"
+        )
+    if len(points) > 4:
+        parts.append(f"(+{len(points) - 4} more samples with other point counts)")
+    reference = [float(v) for v in precheck.get("reference_times") or []]
+    return (
+        f"reference steps {reference} from {precheck.get('reference_sample')}; "
+        + "; ".join(parts)
+    )
+
+
 def scaffold_training(
     data_dir: str,
     output: str,
@@ -548,12 +701,14 @@ def scaffold_training(
     if architecture == "custom" and not str(training_entrypoint).strip():
         return _error("architecture='custom' requires training_entrypoint")
     builtin = (
-        architecture == "geotransolver_crash"
+        architecture in BUILTIN_TEMPLATES
         and not str(training_entrypoint).strip()
     )
     template: Path | None = None
     if builtin:
-        template = scripts_dir() / "route_d_templates" / "geotransolver_crash.py"
+        template = (
+            scripts_dir() / "route_d_templates" / BUILTIN_TEMPLATES[architecture]
+        )
         if not template.is_file():
             return _error(f"built-in template not found: {template}")
         entrypoint, entrypoint_is_file = str(template), True
@@ -568,13 +723,20 @@ def scaffold_training(
         parsed = parse_params(params)
     except ValueError as exc:
         return _error(str(exc))
+    precheck = _precheck_timestamps(data_root, parsed)
+    if precheck and precheck.get("status") == "inconsistent":
+        return _error(
+            "time_index='all' needs the same time steps and point count in "
+            "every sample; " + _describe_time_mismatch(precheck),
+            precheck=precheck,
+        )
 
     job_dir = Path(output).expanduser().resolve()
     if (job_dir / JOB_FILE).exists():
         return _error(f"job already exists: {job_dir / JOB_FILE}")
     job_dir.mkdir(parents=True, exist_ok=True)
     if template is not None:
-        copied = job_dir / "entry_geotransolver_crash.py"
+        copied = job_dir / f"entry_{architecture}.py"
         shutil.copyfile(template, copied)
         entrypoint = str(copied)
     created = _now()
@@ -594,11 +756,7 @@ def scaffold_training(
     )
     (job_dir / "train.py").write_text(TRAIN_RUNNER, encoding="utf8")
     (job_dir / "requirements.txt").write_text(
-        (
-            "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
-            if builtin
-            else "torch>=2.0\nnumpy>=1.24\n"
-        ),
+        BUILTIN_REQUIREMENTS[architecture] if builtin else "torch>=2.0\nnumpy>=1.24\n",
         encoding="utf8",
     )
     (job_dir / "README.md").write_text(JOB_README, encoding="utf8")
@@ -624,6 +782,7 @@ def scaffold_training(
             "outputs": ["checkpoint.pt", "architecture.json", "metrics.json"],
             "result": RESULT_FILE,
         },
+        "runner": None,
     }
     _write_job(job_dir / JOB_FILE, job)
     payload: dict[str, Any] = {
@@ -637,11 +796,28 @@ def scaffold_training(
         "train_command": train_command,
         "executable": bool(entrypoint),
     }
+    if precheck:
+        payload["precheck"] = precheck
+        if precheck.get("status") == "unavailable":
+            payload["warning"] = (
+                "time_index='all' precheck unavailable ("
+                + str(precheck.get("error") or precheck.get("reason"))
+                + "); training fails at data loading if the samples do not "
+                "share the same time steps"
+            )
+        elif (
+            precheck.get("status") == "unsupported"
+            and precheck.get("layout") != "npz"
+        ):
+            payload["warning"] = (
+                "time_index='all' precheck did not apply ("
+                + str(precheck.get("reason")) + ")"
+            )
     if not entrypoint:
         payload["warning"] = (
             "no training entrypoint; run_training will refuse this job until "
             "scaffold_training is called again with training_entrypoint, or "
-            "with architecture='geotransolver_crash' for a crash-style VTP "
+            "with architecture='geotransolver_crash' / 'mgn' for a VTP "
             "sample folder"
         )
     if response_format == "report":
@@ -722,6 +898,8 @@ def _status_payload(path: Path, job: dict, note: str = "") -> dict:
         "imported_to": job.get("imported_to"),
         "detach": job.get("detach"),
     }
+    if job.get("runner"):
+        payload["runner"] = job.get("runner")
     if note:
         payload["note"] = note
     progress_path = path / "progress.json"
@@ -749,12 +927,134 @@ def _status_payload(path: Path, job: dict, note: str = "") -> dict:
     return payload
 
 
+def _docker_runner_error(status: dict) -> dict:
+    detail = status.get("error") or "docker CLI not found on PATH"
+    details = {
+        key: status[key]
+        for key in ("status", "executable", "install_hint")
+        if status.get(key) is not None
+    }
+    if status.get("error"):
+        details["error"] = status["error"]
+    return _error(
+        f"runner='docker' requested but Docker is not usable: {detail}",
+        docker=details,
+    )
+
+
+def _select_runner(runner: str) -> tuple[str, dict | None, str]:
+    """Resolve ``runner`` against the native stack and Docker.
+
+    Returns ``(mode, docker_status_or_None, note)``.  ``auto`` never refuses
+    to start: without Docker it runs natively and lets train.log carry the
+    import error, so the user sees the real failure once.
+    """
+    if runner == "native":
+        return "native", None, ""
+    docker = cae_docker.docker_status()
+    if runner == "docker":
+        return ("docker", docker, "") if docker["status"] == "ok" else ("", docker, "")
+    feasibility = cae_runtime.route_feasibility().get("D", {})
+    missing = ", ".join(feasibility.get("missing_min") or []) or "unknown packages"
+    if feasibility.get("feasible_native"):
+        return "native", None, ""
+    if docker["status"] == "ok":
+        image = docker["recommended_image"]
+        pull = (
+            "" if docker.get("image_present")
+            else f"; {docker['pull_command']} runs first when the image is absent"
+        )
+        return (
+            "docker", docker,
+            f"native Route D stack is incomplete ({missing}); running inside "
+            f"Docker image {image}{pull}",
+        )
+    return (
+        "native", None,
+        f"native Route D stack is incomplete ({missing}) and Docker is not "
+        "usable; training will probably fail in train.log - install the "
+        "stack, or Docker, and call run_training again",
+    )
+
+
+def _docker_command(
+    path: Path, config: dict, job: dict, docker: dict, gpus: str
+) -> tuple[list[str], dict[str, Any]]:
+    """Write config.docker.json and build the ``docker run`` argument list."""
+    data_dir = Path(str(config.get("data_dir") or "")).expanduser()
+    if not data_dir.is_dir():
+        raise ValueError(f"data_dir not found: {data_dir}")
+    entry = str(config.get("training_entrypoint") or "")
+    mounts: list[tuple[str, str, str]] = [
+        (str(path), cae_docker.CONTAINER_WORK, "rw"),
+        (str(data_dir), cae_docker.CONTAINER_DATA, "ro"),
+    ]
+    if job.get("entrypoint_is_file"):
+        host = Path(entry).expanduser().resolve()
+        try:
+            relative = host.relative_to(path)
+        except ValueError:
+            # A custom entrypoint outside the job directory: mount its folder
+            # read-only so sibling imports inside it keep working.
+            mounts.append((str(host.parent), cae_docker.CONTAINER_ENTRY, "ro"))
+            entry = f"{cae_docker.CONTAINER_ENTRY}/{host.name}"
+        else:
+            entry = f"{cae_docker.CONTAINER_WORK}/{relative.as_posix()}"
+    container_config = dict(config)
+    container_config.update({
+        "job_dir": cae_docker.CONTAINER_WORK,
+        "data_dir": cae_docker.CONTAINER_DATA,
+        "training_entrypoint": entry,
+        "host_job_dir": str(path),
+    })
+    config_path = path / "config.docker.json"
+    config_path.write_text(
+        json.dumps(container_config, indent=2, allow_nan=False), encoding="utf8"
+    )
+    image = str(docker.get("recommended_image") or cae_docker.DEFAULT_IMAGE)
+    attempt = int(job.get("attempt") or 0) + 1
+    name = cae_docker.container_name(path, attempt)
+    command = cae_docker.run_argv(
+        str(docker["executable"]), image, mounts, cae_docker.CONTAINER_WORK,
+        name, gpus, {"PYTHONUNBUFFERED": "1"},
+        [
+            "python", f"{cae_docker.CONTAINER_WORK}/train.py", "--config",
+            f"{cae_docker.CONTAINER_WORK}/config.docker.json",
+            "--job-dir", cae_docker.CONTAINER_WORK,
+        ],
+    )
+    return command, {
+        "mode": "docker",
+        "image": image,
+        "gpus": None if gpus.lower() == "none" else gpus,
+        "container": name,
+        "executable": docker["executable"],
+        "config": config_path.name,
+    }
+
+
 def run_training(
-    job_dir: str, wait: bool = False, timeout: int = 1800
+    job_dir: str,
+    wait: bool = False,
+    timeout: int = 1800,
+    runner: Runner = "auto",
+    docker_gpus: str = "all",
 ) -> dict:
-    """Start a scaffolded Route D job. Never called implicitly by the advisor."""
+    """Start a scaffolded Route D job. Never called implicitly by the advisor.
+
+    ``runner``: ``native`` runs train.py with this interpreter, ``docker``
+    runs it inside the PhysicsNeMo image, ``auto`` prefers the native stack
+    and falls back to Docker when that stack is incomplete.  ``docker_gpus``
+    is passed to ``docker run --gpus`` verbatim (``all``, ``0``,
+    ``device=0,1``) or ``none`` for CPU-only.
+    """
     if timeout < 1:
         return _error("timeout must be at least 1 second")
+    if runner not in ("auto", "native", "docker"):
+        return _error(f"unknown runner {runner!r}; use auto, native or docker")
+    gpus = str(docker_gpus or "").strip()
+    if not gpus:
+        return _error("docker_gpus must not be empty; use 'none' for CPU only")
     try:
         path, job = _read_job(job_dir)
     except ValueError as exc:
@@ -818,10 +1118,26 @@ def run_training(
     # A stale result must never make a failed retry look completed.
     (path / RESULT_FILE).unlink(missing_ok=True)
 
-    command = [
-        sys.executable, str(runner_path), "--config", str(config_path),
-        "--job-dir", str(path),
-    ]
+    mode, docker, runner_note = _select_runner(runner)
+    if runner == "docker" and mode != "docker":
+        return _docker_runner_error(docker or {})
+    if runner_note:
+        notes.append(runner_note)
+    runner_info: dict[str, Any] = {"mode": mode}
+    if mode == "docker":
+        if docker is None or docker.get("status") != "ok":
+            return _docker_runner_error(docker or {})
+        try:
+            command, runner_info = _docker_command(
+                path, config, job, docker, gpus
+            )
+        except ValueError as exc:
+            return _error(str(exc))
+    else:
+        command = [
+            sys.executable, str(runner_path), "--config", str(config_path),
+            "--job-dir", str(path),
+        ]
     log_path = path / LOG_FILE
     if sys.platform == "win32":
         group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -867,6 +1183,7 @@ def run_training(
         "returncode": None,
         "log": LOG_FILE,
         "train_command": command,
+        "runner": runner_info,
         "detach": {
             "mode": detach_mode,
             "survives_agent_exit": (
@@ -925,28 +1242,10 @@ def job_status(
     return payload
 
 
-def import_fit_result(
-    job_dir: str,
-    output: str,
-    timeout: int = 600,
-    response_format: Literal["compact", "report"] = "compact",
-) -> dict:
-    """Import a finished job into a portable neural_operator package."""
-    try:
-        path, job = _read_job(job_dir)
-    except ValueError as exc:
-        return _error(str(exc))
-    status = str(job.get("status"))
-    if status not in ("completed", "not_deployable"):
-        return _error(
-            f"cannot import a job with status {status!r}; run training first"
-        )
-    if not str(output).strip():
-        return _error("output must name an explicit package directory")
-    if timeout < 1:
-        return _error("timeout must be at least 1 second")
-    output_path = Path(output).expanduser().resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def _import_native(
+    path: Path, output_path: Path, timeout: int
+) -> tuple[int, dict, str]:
+    """Run the importer with the server interpreter."""
     script = scripts_dir() / "import_neural_operator.py"
     with tempfile.TemporaryDirectory(prefix="cae_import_") as temp_dir:
         result_json = Path(temp_dir) / "result.json"
@@ -963,7 +1262,103 @@ def import_fit_result(
             structured = read_result(result_json)
         except Exception:
             structured = {}
-    diagnostic = cae_runtime.combine_output(stdout, stderr)
+    return returncode, structured, cae_runtime.combine_output(stdout, stderr)
+
+
+def _import_container(
+    path: Path, job: dict, output_path: Path, docker: dict, timeout: int
+) -> tuple[int, dict, str]:
+    """Run the importer inside the PhysicsNeMo image that trained the job."""
+    output_path.mkdir(parents=True, exist_ok=True)
+    marker = output_path / ".import.result.json"
+    marker.unlink(missing_ok=True)
+    runner = dict(job.get("runner") or {})
+    image = str(
+        runner.get("image") or docker.get("recommended_image")
+        or cae_docker.DEFAULT_IMAGE
+    )
+    argv = cae_docker.run_argv(
+        str(docker["executable"]), image,
+        [
+            (str(path), cae_docker.CONTAINER_WORK, "rw"),
+            (str(scripts_dir()), cae_docker.CONTAINER_SCRIPTS, "ro"),
+            (str(output_path), cae_docker.CONTAINER_OUTPUT, "rw"),
+        ],
+        cae_docker.CONTAINER_WORK,
+        cae_docker.container_name(path, int(job.get("attempt") or 0)),
+        "none",
+        {"PYTHONUNBUFFERED": "1"},
+        [
+            "python", f"{cae_docker.CONTAINER_SCRIPTS}/import_neural_operator.py",
+            "--job-dir", cae_docker.CONTAINER_WORK,
+            "--output-dir", cae_docker.CONTAINER_OUTPUT,
+            "--json-out", f"{cae_docker.CONTAINER_OUTPUT}/.import.result.json",
+        ],
+    )
+    returncode, stdout, stderr = cae_runtime.cae_runtime_run(argv, timeout=timeout)
+    try:
+        structured = read_result(marker)
+    except Exception:
+        structured = {}
+    marker.unlink(missing_ok=True)
+    return returncode, structured, cae_runtime.combine_output(stdout, stderr)
+
+
+def import_fit_result(
+    job_dir: str,
+    output: str,
+    timeout: int = 600,
+    response_format: Literal["compact", "report"] = "compact",
+) -> dict:
+    """Import a finished job into a portable neural_operator package.
+
+    A job that trained inside Docker imports inside the same image (the
+    checkpoint needs that torch/PhysicsNeMo build); a native job imports
+    with the server interpreter.
+    """
+    try:
+        path, job = _read_job(job_dir)
+    except ValueError as exc:
+        return _error(str(exc))
+    status = str(job.get("status"))
+    if status not in ("completed", "not_deployable"):
+        return _error(
+            f"cannot import a job with status {status!r}; run training first"
+        )
+    if not str(output).strip():
+        return _error("output must name an explicit package directory")
+    if timeout < 1:
+        return _error("timeout must be at least 1 second")
+    output_path = Path(output).expanduser().resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    docker = (
+        cae_docker.docker_status()
+        if (job.get("runner") or {}).get("mode") == "docker" else None
+    )
+    if (
+        docker is not None and docker["status"] != "ok"
+        and not cae_runtime.route_feasibility().get("D", {}).get("feasible_native")
+    ):
+        return _error(
+            "this job trained in Docker, so importing needs the PhysicsNeMo "
+            "image; Docker is not usable here ("
+            + (docker.get("error") or "docker CLI not found on PATH")
+            + ") and the native PhysicsNeMo stack is missing",
+            docker={
+                "status": docker["status"],
+                "install_hint": docker.get("install_hint"),
+            },
+        )
+    if docker is not None and docker["status"] == "ok":
+        in_container = True
+        returncode, structured, diagnostic = _import_container(
+            path, job, output_path, docker, timeout
+        )
+    else:
+        in_container = False
+        returncode, structured, diagnostic = _import_native(
+            path, output_path, timeout
+        )
     payload: dict[str, Any] = dict(structured)
     payload.update({
         "returncode": returncode,
@@ -985,7 +1380,34 @@ def import_fit_result(
         job["imported_at"] = _now()
         _write_job(path / JOB_FILE, job)
         payload["imported_to"] = str(output_path)
+        if in_container:
+            payload["note"] = (
+                "imported inside image "
+                + str((job.get("runner") or {}).get("image"))
+                + "; on Linux the package files are owned by root unless the "
+                "image runs as your uid"
+            )
     return payload
+
+
+def _kill_container(runner: dict) -> str:
+    """``docker kill`` the job container; returns a note for the caller."""
+    exe = runner.get("executable") or cae_docker.docker_executable()
+    name = str(runner.get("container") or "")
+    if not exe or not name:
+        return "container name unknown; only the docker CLI process was signalled"
+    try:
+        proc = subprocess.run(
+            cae_docker.kill_argv(str(exe), name),
+            capture_output=True, timeout=_TASKKILL_TIMEOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"docker kill {name} failed: {exc}"
+    if proc.returncode == 0:
+        return f"container {name} killed"
+    detail = (proc.stderr or proc.stdout).strip()[-200:]
+    return f"docker kill {name} returned {proc.returncode}: {detail or 'no output'}"
 
 
 def cancel_training(
@@ -995,6 +1417,8 @@ def cancel_training(
 
     ``force=True`` is required when ``pid_create_time`` is unknown, because
     without it a recycled pid cannot be distinguished from the job process.
+    A Docker job is stopped by container name first; the CLI pid is only
+    signalled when its identity is known (or ``force=True``).
     """
     if timeout < 1:
         return _error("timeout must be at least 1 second")
@@ -1007,16 +1431,28 @@ def cancel_training(
     pid = int(job.get("pid") or 0)
     create_time = job.get("pid_create_time")
     if pid and _pid_alive(pid, create_time):
-        if not _identity_known(create_time) and not force:
+        runner = dict(job.get("runner") or {})
+        container_job = runner.get("mode") == "docker"
+        if not _identity_known(create_time) and not force and not container_job:
             return _error(
                 "refusing to cancel: pid_create_time is unknown for this "
                 "job, so the pid cannot be verified; retry with force=True "
                 "if you accept the risk of killing a recycled pid"
             )
-        _terminate_process(pid, int(timeout))
+        notes: list[str] = []
+        if container_job:
+            notes.append(_kill_container(runner))
+        if _identity_known(create_time) or force:
+            _terminate_process(pid, int(timeout))
+        else:
+            notes.append(
+                "docker CLI pid not signalled (pid_create_time unknown); "
+                "retry with force=True if it lingers"
+            )
         if _pid_alive(pid, create_time):
+            notes.append("process did not stop within the timeout")
             return _status_payload(
-                path, job, note="process did not stop within the timeout"
+                path, job, note="; ".join(notes)
             )
         job["status"] = "cancelled"
         job["finished_at"] = _now()
@@ -1028,7 +1464,9 @@ def cancel_training(
             "error": None,
         }
         _write_job(path / JOB_FILE, job)
-        return _status_payload(path, job)
+        return _status_payload(
+            path, job, note="; ".join(notes) if notes else ""
+        )
     path, job = _finalize(path, job, None)
     return _status_payload(path, job, note="process already exited")
 
@@ -1036,6 +1474,7 @@ def cancel_training(
 __all__ = [
     "ARCHITECTURE_GUIDANCE",
     "Architecture",
+    "Runner",
     "SCHEMA_VERSION",
     "cancel_training",
     "import_fit_result",

@@ -148,6 +148,14 @@ def _select_times(times: list[float], time_index: Any) -> list[float]:
         ) from exc
 
 
+def _same_steps(left: list[float], right: list[float]) -> bool:
+    """Whether two samples selected the same time steps (1e-9 relative)."""
+    return len(left) == len(right) and all(
+        abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)), abs(float(b)))
+        for a, b in zip(left, right)
+    )
+
+
 def _load_vtp_sample(
     mesh_path: Path,
     params_path: Path,
@@ -259,6 +267,15 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
                 )
             time_values = [float(step) for step in _times]
         else:
+            # Steps are matched by position across samples; a sample with a
+            # missing or extra step must fail here instead of misaligning
+            # the targets silently.
+            if not _same_steps(_times, time_values):
+                raise ValueError(
+                    f"{mesh_path}: time steps {[float(s) for s in _times]} "
+                    f"differ from {time_values} of the first sample; every "
+                    "sample must carry the same '<field>_t<time>' arrays"
+                )
             if sample_coords.shape != coords.shape:
                 raise ValueError(
                     f"{mesh_path}: {sample_coords.shape[0]} points, expected "

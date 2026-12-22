@@ -32,13 +32,13 @@ tools instead of recreating commands:
 
 | Tool | Use |
 |---|---|
-| `env_probe` | installed Python libraries, feasible routes, GPU/solver availability |
+| `env_probe` | installed Python libraries, feasible routes (native or Docker image), GPU/solver availability |
 | `g0_audit` | identify and inventory a CAE package |
 | `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
 | `plan_training` | route-specific open-source implementation plan |
 | `scaffold_training` | write a Route D job directory; never start training |
-| `run_training` | explicitly start a scaffolded Route D job (asynchronous) |
+| `run_training` | explicitly start a scaffolded Route D job (asynchronous; native or PhysicsNeMo Docker image) |
 | `job_status` | poll a Route D job and read its log tail |
 | `cancel_training` | stop a running Route D job and mark it cancelled |
 | `import_fit_result` | package a finished Route D checkpoint as `neural_operator` |
@@ -58,10 +58,16 @@ For routes A/B/C/E/F, `plan_training` returns `commands.mcp`, a ready
 `fit_surrogate` call, plus `executable: true` and `reference_tutorials`.
 Route D returns `commands.mcp`, a ready `scaffold_training` call, and keeps
 `commands.docker_argv` / `commands.native_argv` (argument lists, never shell
-strings) only when `training_entrypoint` resolves to an existing file;
-without one the job can still be scaffolded with the built-in
-`architecture="geotransolver_crash"` template (crash-style VTP sample
-folders), otherwise `run_training` refuses it and `gaps` says so.
+strings) when `training_entrypoint` resolves to an existing file or a built-in
+template is selected (`architecture="geotransolver_crash"` for crash-style VTP
+sample folders, `"mgn"` for MeshGraphNet over a k-NN point graph); without
+either `run_training` refuses the job and `gaps` says so.
+`route_feasibility["D"]` reports `feasible_native` and `feasible_via_docker`:
+Route D is runnable when the native PhysicsNeMo stack is installed **or** the
+Docker daemon answers with the PhysicsNeMo image, and
+`run_training(runner="auto")` picks one. With `params="time_index=all"` every
+VTP sample must share the same time steps and point count; the scaffold
+refuses the job and names the samples that differ.
 Route F takes a state-space input instead of a dataset directory: a `.mat`
 (A/B/C[/D][/E]), a `.npz` (dense or CSR triplets) or a Twin Builder ROM
 Builder `.red` container; a sibling `.red` in the same directory is attached
@@ -97,6 +103,9 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
    to `physicsnemo-discover` when that skill is available. If unavailable, fall
    back to `references/PHYSICSNEMO_EXAMPLES.md` plus live file inspection and
    mark the result **unverified**. See `references/G3_NEURAL_ARCHITECTURE.md`.
+   `scaffold_training(architecture="mgn")` is the executable built-in for
+   mesh / point-graph field data; other architectures need a project
+   `training_entrypoint`.
 5. **G4 acceptance**: held-out error, peaks, phase/stability, deployment
    format, latency, and applicability domain. See
    `references/G4_TRAINING_DISCIPLINE.md`.
@@ -118,7 +127,8 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
 - Unified MCP dispatch: `fit_surrogate`. Routes A/B/C/E run a per-route
   subprocess fitter and export immediately. Route D is an explicit
   asynchronous job: `scaffold_training` -> `run_training` -> `job_status` ->
-  `import_fit_result`; Route F runs the projection fitter on a state-space
+  `import_fit_result` (`run_training(runner="auto")` uses the native stack or
+  the PhysicsNeMo Docker image); Route F runs the projection fitter on a state-space
   input (`.mat` / `.npz` / `.red`). Without `output`, a successful
   fit is kept in a temp directory and flagged `cleanup: "caller"`; the caller
   decides whether to keep or remove it.

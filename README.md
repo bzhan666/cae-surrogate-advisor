@@ -64,16 +64,27 @@ start a process.
 
 1. `scaffold_training(data_dir, output, architecture=...)` writes
    `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
-   `architecture="geotransolver_crash"` copies the built-in GeoTransolver
-   template into the job and needs no entrypoint (crash-style VTP sample
-   folders: `params.json` + `<field>_t<time>` point arrays). Any other
-   architecture requires `training_entrypoint`; without one the job is
-   scaffolded but marked non-executable. The job `README.md` documents the
-   `config.json` schema and a minimal `run(config)` entrypoint.
-2. `run_training(job_dir, wait=False)` starts `train.py` as a detached
-   subprocess and returns its pid. A job left `running` by a dead process
-   is finalized and restarted in the same call. `wait=True` blocks up to
-   `timeout` seconds and does not kill the job on expiry.
+   `architecture="geotransolver_crash"` (GeoTransolver) or `"mgn"`
+   (MeshGraphNet over a k-NN point graph) copies a built-in template into the
+   job and needs no entrypoint (crash-style VTP sample folders:
+   `params.json` + `<field>_t<time>` point arrays). With
+   `params="time_index=all"` every sample must carry the same time steps and
+   point count; `scaffold_training` refuses the job and names the samples
+   that differ. Any other architecture requires `training_entrypoint`;
+   without one the job is scaffolded but marked non-executable. The job
+   `README.md` documents the `config.json` schema and a minimal `run(config)`
+   entrypoint.
+2. `run_training(job_dir, wait=False, runner="auto", docker_gpus="all")` starts
+   `train.py` as a detached subprocess and returns its pid. `runner="native"`
+   uses this interpreter; `runner="docker"` writes `config.docker.json` (job
+   at `/work`, data read-only at `/data`) and starts the PhysicsNeMo image
+   `nvcr.io/nvidia/physicsnemo/physicsnemo:26.03` with the same detach rules;
+   `auto` keeps the native stack when it is complete and falls back to the
+   image otherwise. `job.json` records the chosen `runner` (image, container,
+   gpus). `import_fit_result` and `cancel_training` follow the recorded mode.
+   A job left `running` by a dead process is finalized and restarted in the
+   same call. `wait=True` blocks up to `timeout` seconds and does not kill
+   the job on expiry.
 3. `job_status(job_dir)` reports state, process liveness and a log tail, and
    finalizes a stale job whose process is gone. Liveness compares the pid
    creation time, so a reused pid cannot keep a dead job `running`. When the
@@ -88,6 +99,12 @@ start a process.
    `model/architecture.json`, `model/selected_model.json`, plus a standalone
    `inference/load_model.py` and `inference/predict.py` that depend only on
    torch and numpy.
+
+`env_probe` reports whether Docker is usable (`docker.status`, local
+PhysicsNeMo images, `docker_note`) and `route_feasibility["D"]` splits into
+`feasible_native` / `feasible_via_docker`; pass `refresh_docker=True` after
+starting Docker Desktop or pulling the image. On Linux a container writes
+`/work` as root, so files it produces may need `chown` for the host user.
 
 The training entrypoint implements `run(config)` or `main(config)` and writes
 `checkpoint.pt`, `architecture.json` (`builder: "module:factory"`, input and

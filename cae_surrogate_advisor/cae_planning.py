@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import cae_docker
 from .cae_detection import (
     KIND_ROUTE_TABLE,
     config_to_kind,
@@ -22,7 +23,6 @@ from .cae_route_specs import (
 from .cae_runtime import LIBRARY_SPECS, installed, route_feasibility, scripts_dir
 
 SCRIPTS = scripts_dir()
-PROJECT_ROOT = SCRIPTS.parent
 
 TASK_INTENTS = ("scalar", "field", "both")
 # A route serves an intent when its output can be that deliverable. The
@@ -541,10 +541,11 @@ def _kind_routes(kind: str, task_intent: str) -> list[str]:
 def auto_route(g1_config: str, task_intent: str = "") -> dict:
     """Recommend a route from the data layout, then by what is runnable here.
 
-    Feasible routes win in kind-priority order. When nothing is runnable on
-    this machine the recommendation still names the data-driven route and
-    reports ``feasible: False``: which algorithm fits the data must not
-    depend on what happens to be installed.
+    Feasible routes win in kind-priority order; a route that is only feasible
+    through its Docker image still counts and says so. When nothing is
+    runnable on this machine the recommendation still names the data-driven
+    route and reports ``feasible: False``: which algorithm fits the data must
+    not depend on what happens to be installed.
     """
     feasibility = route_feasibility()
     raw_path = Path(g1_config).expanduser()
@@ -573,12 +574,24 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                     if route == "D"
                     else route_reason
                 )
+                if availability.get("execution_mode") == "docker":
+                    docker = availability["docker"]
+                    reason += (
+                        f"; the native stack is not installed - run_training("
+                        f"runner='docker') uses image {docker['image']}"
+                        + (
+                            ""
+                            if docker.get("image_present")
+                            else f" (pull first: {docker['pull_command']})"
+                        )
+                    )
                 matched: dict[str, Any] = {
                     "route": route,
                     "kind": kind,
                     "candidate_routes": routes_for_kind,
                     "feasible": True,
                     "reason": reason,
+                    "execution_mode": availability.get("execution_mode"),
                 }
                 first = routes_for_kind[0]
                 if route != first:
@@ -588,19 +601,35 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                         f"falling back to {route}"
                         + (discover_hint if route == "D" else "")
                     )
+                    if availability.get("execution_mode") == "docker":
+                        matched["reason"] += (
+                            "; runs in Docker image "
+                            f"{availability['docker']['image']}"
+                        )
                 return matched
             missing_installs.extend(availability["install_commands"])
+        docker_hint = ""
+        for route in routes_for_kind:
+            availability = feasibility[route]
+            if "docker" in availability and availability["docker"]["status"] != "ok":
+                docker_hint = (
+                    "; or install Docker to run route D inside image "
+                    f"{availability['docker']['image']}"
+                )
+                break
         first = routes_for_kind[0]
         return {
             "route": first,
             "kind": kind,
             "candidate_routes": routes_for_kind,
             "feasible": False,
+            "execution_mode": None,
             "reason": (
                 f"{route_reason}; {first} is the data-driven route but no "
                 f"candidate ({', '.join(routes_for_kind)}) is runnable here "
                 "until installed: "
                 + "; ".join(dict.fromkeys(missing_installs))
+                + docker_hint
             ),
         }
 
@@ -788,35 +817,43 @@ def plan_training_impl(
         }
     elif route == "D":
         data_root = str(resolve_data_root(cfg_path, cfg))
+        docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
+            "docker_image", cae_docker.DEFAULT_IMAGE,
+        )
         commands["mcp"] = {
             "tool": "scaffold_training",
             "arguments": {"data_dir": data_root},
             "note": (
                 "scaffold writes config.json/train.py/job.json; run_training "
-                "starts the async job and import_fit_result packages the "
-                "checkpoint as a neural_operator package"
+                "starts the async job natively or in the PhysicsNeMo container "
+                "(runner='auto' picks docker when the native stack is "
+                "missing) and import_fit_result packages the checkpoint as "
+                "a neural_operator package with the same runner"
             ),
         }
         if entrypoint_path and entrypoint_path.exists():
             commands["mcp"]["arguments"]["training_entrypoint"] = str(entrypoint_path)
-            case_dir = cfg_path.parent
-            docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
-                "docker_image",
-                "nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",
-            )
-            commands["docker_argv"] = [
-                "docker", "run", "--rm", "--gpus", "all", "--ipc=host",
-                "-v", f"{case_dir}:/data/case:ro",
-                "-v", f"{PROJECT_ROOT}:/work:ro", "-w", "/work",
-                docker_image, "python", str(entrypoint_path),
-                "--config", f"/data/case/{cfg_path.name}",
-                "--route", route, "--epochs", str(max_epochs),
-            ]
-            commands["native_argv"] = [
-                "python", str(entrypoint_path),
-                "--config", str(cfg_path),
-                "--route", route, "--epochs", str(max_epochs),
-            ]
+        job_dir = "<job_dir>"
+        commands["native_argv"] = [
+            "python", f"{job_dir}/train.py", "--config", f"{job_dir}/config.json",
+            "--job-dir", job_dir,
+        ]
+        commands["docker_argv"] = cae_docker.run_argv(
+            "docker", docker_image,
+            [(job_dir, cae_docker.CONTAINER_WORK, "rw"),
+             (data_root, cae_docker.CONTAINER_DATA, "ro")],
+            cae_docker.CONTAINER_WORK, "<container>", "all", {"PYTHONUNBUFFERED": "1"},
+            [
+                "python", f"{cae_docker.CONTAINER_WORK}/train.py", "--config",
+                f"{cae_docker.CONTAINER_WORK}/config.docker.json",
+                "--job-dir", cae_docker.CONTAINER_WORK,
+            ],
+        )
+        commands["note"] = (
+            "argument lists, never shell strings; placeholders (<job_dir>, "
+            "<container>) are filled by run_training - prefer "
+            "run_training(runner='docker') over copying docker_argv"
+        )
 
     if route in ("A", "B", "C", "D", "E", "F"):
         executable = True
@@ -830,12 +867,26 @@ def plan_training_impl(
             f"{auto_route_info['fallback_from']} is the first candidate for "
             "this intent but is not runnable here"
         )
-    if availability["install_commands"]:
+    if availability.get("execution_mode") == "docker":
+        docker = availability["docker"]
+        gaps.append(
+            "native stack missing ("
+            + ", ".join(availability["missing_min"])
+            + f"); run_training(runner='docker') uses image {docker['image']}"
+            + (
+                ""
+                if docker.get("image_present")
+                else f" - pull it first: {docker['pull_command']}"
+            )
+            + "; to run natively instead: "
+            + "; ".join(availability["install_commands"])
+        )
+    elif availability["install_commands"]:
         gaps.append(
             "install route dependencies: "
             + "; ".join(availability["install_commands"])
         )
-    if availability["primary_missing"]:
+    if availability["primary_missing"] and availability.get("execution_mode") != "docker":
         gaps.append(
             "primary open-source stack missing ("
             + ", ".join(availability["primary_missing"])
@@ -915,8 +966,10 @@ def plan_training_impl(
         "commands": commands,
         "executable": executable,
         "reference_tutorials": ROUTE_REFERENCE_TUTORIALS[route],
+        "execution_mode": availability.get("execution_mode"),
         "docker_needed": bool(
-            ROUTE_LIBRARIES_DETAIL[route]["docker_needed"] and not gpu
+            ROUTE_LIBRARIES_DETAIL[route]["docker_needed"]
+            and availability.get("execution_mode") == "docker"
         ),
         "acceptance_checklist": acceptance_checklist(route),
         "gaps": gaps,

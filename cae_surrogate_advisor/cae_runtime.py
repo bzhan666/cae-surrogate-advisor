@@ -7,10 +7,12 @@ import re
 import subprocess
 from pathlib import Path
 
+from . import cae_docker
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_PRIMARY_PACKAGES,
     ROUTE_REQUIREMENTS,
+    ROUTE_SPECS,
 )
 
 try:
@@ -227,10 +229,18 @@ def cae_runtime_validation_error(message: str, **details) -> dict:
     return payload
 
 
-def route_feasibility() -> dict:
-    """Which routes are possible given installed libraries."""
+def route_feasibility(refresh_docker: bool = False) -> dict:
+    """Which routes are possible given installed libraries (and Docker).
+
+    A route with a container image is ``feasible`` when its native stack is
+    installed *or* the docker daemon is reachable.  ``feasible_native`` and
+    ``feasible_via_docker`` split that answer and ``execution_mode`` names the
+    mode ``run_training(runner="auto")`` would pick.
+    """
+    docker = cae_docker.docker_status(refresh=refresh_docker)
     out = {}
     for route, req in ROUTE_REQUIREMENTS.items():
+        spec = ROUTE_SPECS[route]
         min_ok = all(installed(lib) for lib in req["min"])
         opt_ok = all(installed(lib) for lib in req["optimal"])
         missing = [lib for lib in req["min"] if not installed(lib)]
@@ -238,7 +248,7 @@ def route_feasibility() -> dict:
         primary_missing = [
             package for package in primary_packages if not installed(package)
         ]
-        out[route] = {
+        entry: dict = {
             "feasible": min_ok,
             "optimal": opt_ok,
             "missing_min": missing,
@@ -253,4 +263,24 @@ def route_feasibility() -> dict:
             ],
             "alternatives": ROUTE_ALTERNATIVE_PACKAGES[route],
         }
+        if spec.docker_needed:
+            image = spec.docker_image or cae_docker.DEFAULT_IMAGE
+            via_docker = docker["status"] == "ok"
+            entry.update({
+                "feasible_native": min_ok,
+                "feasible_via_docker": via_docker,
+                "feasible": min_ok or via_docker,
+                "execution_mode": (
+                    "native" if min_ok else "docker" if via_docker else None
+                ),
+                "docker": {
+                    "status": docker["status"],
+                    "image": image,
+                    "image_present": image in docker.get("physicsnemo_images", []),
+                    "pull_command": docker.get("pull_command"),
+                    "error": docker.get("error"),
+                    "install_hint": docker.get("install_hint"),
+                },
+            })
+        out[route] = entry
     return out

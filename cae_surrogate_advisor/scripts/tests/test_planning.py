@@ -160,4 +160,9 @@ def run(ctx):
               == str(entrypoint)
           and isinstance(guarded_commands["docker_argv"], list)
           and isinstance(guarded_commands["native_argv"], list)
-          and str(entrypoint) in guarded_commands["native_argv"])
+          # run_training(runner=...) builds the real command; the plan only
+          # shows the shape (job_dir placeholder, container paths).
+          and guarded_commands["native_argv"][1] == "<job_dir>/train.py"
+          and "--gpus" in guarded_commands["docker_argv"]
+          and guarded_commands["docker_argv"][-1] == "/work"
+          and guarded_commands["docker_argv"][-2] == "--job-dir")

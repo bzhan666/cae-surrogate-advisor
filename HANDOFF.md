@@ -35,6 +35,20 @@ scaffolding never start one.
 `detach.survives_agent_exit`. Do not assume a Windows job outlives the agent
 when the mode is `process_group`.
 
+`run_training(runner=...)` decides *where* `train.py` runs. `native` uses the
+advisor's interpreter. `docker` writes `config.docker.json` (job at `/work`,
+data read-only at `/data`, an entrypoint outside the job at `/entry`) and
+starts `docker run --rm --name <container> [--gpus ...] --ipc=host -v ...
+-w /work <physicsnemo image> python /work/train.py ...` with the same detach
+rules; the recorded pid is the Docker CLI, and `job.json.runner` carries
+`{mode, image, gpus, container, executable, config}`. `auto` keeps the native
+stack when `route_feasibility["D"].feasible_native` is true, otherwise uses
+the image when the daemon answers, otherwise still starts natively so
+`train.log` shows the real import error. `runner="docker"` without a usable
+daemon is an error with `docker.install_hint`. The thread caps in the
+generated `train.py` read the cgroup quota (`cpu.max`, v1 `cfs_quota_us`) or
+the affinity mask and leave the libraries alone when neither is visible.
+
 ## Process identity and cancellation
 
 `job.json` stores `pid` and `pid_create_time` (Windows `GetProcessTimes`,
@@ -99,6 +113,7 @@ Poll `job_status` until `status` leaves `running`; a job is `completed` or
 | `returncode` | process exit code, or `null` when it was never observed (async exit, stale finalize) |
 | `imported_to` | package path after a successful `import_fit_result` |
 | `detach` | `{mode, survives_agent_exit}` actually used on this platform |
+| `runner` | `null` before the first start, then `{mode: "native"}` or `{mode: "docker", image, gpus, container, executable, config}` |
 | `note` | optional human hint (`still running after Ns`, `previous process was gone; restarted`, ...) |
 | `progress` | optional, when the entrypoint writes `progress.json`: `epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`, `val_loss`, plus the advisor-derived `projected_total_s = epoch_time_s * epochs` |
 | `next` | `"import_fit_result"` once `status` is `completed` / `not_deployable` |
@@ -197,10 +212,12 @@ optional library installed; the local run alone is not the release gate.
 
 ## Not in scope
 
-DoMINO / MGN scaffold templates and the VTP-to-DoMINO datapipe converter are
-planned for a later version. Route D today ships one executable template,
-`architecture="geotransolver_crash"` (crash-style VTP sample folders), and
-otherwise requires a project-local training entrypoint.
+The DoMINO scaffold template and the VTP-to-DoMINO datapipe converter are
+planned for a later version. Route D today ships two executable templates,
+`architecture="geotransolver_crash"` (crash-style VTP sample folders) and
+`"mgn"` (MeshGraphNet over a k-NN point graph; needs torch_geometric and
+torch_scatter natively, or `run_training(runner="docker")`), and otherwise
+requires a project-local training entrypoint.
 
 Route F is executable for first-order state-space matrices only. Parametric
 or nonlinear operators (POD-Galerkin / LSPG with hyper-reduction, pyMOR

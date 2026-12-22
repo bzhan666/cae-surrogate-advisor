@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import __version__ as package_version
+from . import cae_docker, cae_runtime
 from . import cae_route_d as _route_d
-from . import cae_runtime
 from .cae_detection import adapter_format as _adapter_format
 from .cae_detection import detect as _detect
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
@@ -145,16 +145,19 @@ def _probe_gpu() -> dict[str, Any] | None:
 def env_probe(
     response_format: Literal["compact", "report"] = "compact",
     check_discover: bool = False,
+    refresh_docker: bool = False,
 ) -> dict:
     """Read-only Python/route/GPU availability probe.
 
     The GPU probe spawns one torch subprocess and is cached for the
     lifetime of this server process; restart the server after installing
-    or removing torch to refresh it.
+    or removing torch to refresh it.  The Docker probe (CLI, daemon, local
+    PhysicsNeMo images) is cached the same way unless it failed; pass
+    ``refresh_docker=True`` after starting Docker Desktop or pulling an image.
     """
     result: dict[str, Any]
     libs = _library_status()
-    routes = route_feasibility()
+    routes = route_feasibility(refresh_docker=refresh_docker)
 
     gpu = _probe_gpu()
 
@@ -169,7 +172,8 @@ def env_probe(
         if found:
             solvers[label] = found
 
-    docker = bool(shutil.which("docker"))
+    docker = cae_docker.docker_status(refresh=refresh_docker)
+    docker_note = _docker_note(routes)
 
     result = {
         "python": sys.version.split()[0],
@@ -178,8 +182,10 @@ def env_probe(
         "route_feasibility": routes,
         "gpu": gpu,
         "solvers_on_path": solvers,
-        "docker_available": docker,
-        "docker_note": "optional - G1 scripts run natively with numpy+scipy+pyvista",
+        "docker": docker,
+        "docker_available": docker["status"] != "missing",
+        "docker_daemon_reachable": bool(docker.get("daemon_reachable")),
+        "docker_note": docker_note,
     }
     # Only check physicsnemo-discover version when explicitly requested (avoids network in default probe).
     if check_discover:
@@ -190,6 +196,11 @@ def env_probe(
         missing = [name for name, status in result["libraries"].items()
                    if not status.get("installed")]
         gpu_compact = _compact(gpu) if isinstance(gpu, dict) else gpu
+        execution_modes = {
+            route: status["execution_mode"]
+            for route, status in result["route_feasibility"].items()
+            if "execution_mode" in status
+        }
         compact = {
             "python": result["python"],
             "missing_libraries": missing,
@@ -201,10 +212,51 @@ def env_probe(
             "gpu": gpu_compact,
             "solvers_on_path": result["solvers_on_path"],
             "docker_available": result["docker_available"],
+            "docker_daemon_reachable": result["docker_daemon_reachable"],
+            "docker": cae_docker.compact_status(docker),
+            "execution_modes": execution_modes,
+            "docker_note": docker_note,
             "physicsnemo_discover_skill": result.get("physicsnemo_discover_skill"),
         }
         return _compact(compact)
     return result
+
+
+def _docker_note(routes: dict) -> str:
+    """One sentence on what Docker changes for the routes that need it."""
+    needing = [route for route, status in routes.items() if "docker" in status]
+    if not needing:
+        return "optional - G1 scripts run natively with numpy+scipy+pyvista"
+    route = needing[0]
+    status = routes[route]
+    mode = status.get("execution_mode")
+    image = status["docker"]["image"]
+    if mode == "native":
+        return (
+            f"optional - route {route} runs natively; Docker image {image} "
+            "is an alternative"
+        )
+    if mode == "docker":
+        pull = (
+            "" if status["docker"].get("image_present")
+            else f" (pull first: {status['docker']['pull_command']})"
+        )
+        return (
+            f"route {route} runs in Docker image {image}{pull}; the native "
+            "PhysicsNeMo stack is not installed"
+        )
+    docker_status = status["docker"].get("status")
+    if docker_status == "missing":
+        why = "the docker CLI was not found on PATH"
+    elif docker_status == "error":
+        why = f"the docker daemon is not reachable ({status['docker'].get('error')})"
+    else:
+        why = f"docker status is {docker_status}"
+    missing = ", ".join(status.get("missing_min") or []) or "the native stack"
+    return (
+        f"route {route} has no runnable mode here: {missing} missing and "
+        f"{why}; install the native stack or Docker before run_training"
+    )
 
 
 # --------------------------------------------------------------------------
