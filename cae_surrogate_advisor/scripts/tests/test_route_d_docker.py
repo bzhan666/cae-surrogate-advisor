@@ -870,7 +870,8 @@ def run(ctx):
                       and str(mgn_runtime.get("source", "")).endswith("+template_declared")
                       and "torch-scatter" in mgn_req_lines
                       and "nvidia-physicsnemo" in mgn_req_lines
-                      and "template_declared" in str(mgn_runtime.get("source_note", "")),
+                      and "static_imports:" in str(mgn_runtime.get("source_note", ""))
+                      and "template_declared:" in str(mgn_runtime.get("source_note", "")),
                       json.dumps({"source": mgn_runtime.get("source"),
                                   "packages": mgn_runtime.get("packages"),
                                   "requirements": mgn_req_lines})[:400])

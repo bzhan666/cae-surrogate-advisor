@@ -75,6 +75,11 @@
 
 ### Changed
 
+- `manifest.inference.runtime_requirements.source_note` 每段带上它解释的 `source`
+  分段名（`static_imports: ... + template_declared: ...`），与 `source` 字段按 `+`
+  一一对应。v0.25.0 新加的 MGN e2e 断言 `"template_declared" in source_note` 此前
+  从没在 CI 跑到（job 死在安装步骤），第三轮才暴露：文案写的是 "template
+  declares"，不含字面量。现在段名就是契约的一部分。
 - `scaffold_training` 新增 `precheck_timeout: int = 900`。
 - `run_smoke_tests.py` 新增 `--only <module>[,<module>...]`。
 - mypy 修掉上一版遗留的 8 个类型错误（`_state_space` 的 shape 元组、

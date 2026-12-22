@@ -283,8 +283,14 @@ def _forward_smoke(torch, model, arch: dict) -> dict:
 
 
 def _requirement_source_note(source: str) -> str:
-    notes = [_REQUIREMENT_SOURCE_NOTES.get(part, "") for part in source.split("+")]
-    return " + ".join(note for note in notes if note)
+    # One segment per ``+``-separated part of ``source``, each prefixed with
+    # the part it explains so the note can be matched against ``source``.
+    notes = [
+        f"{part}: {_REQUIREMENT_SOURCE_NOTES[part]}"
+        for part in source.split("+")
+        if _REQUIREMENT_SOURCE_NOTES.get(part)
+    ]
+    return " + ".join(notes)
 
 
 def _normalized_requirement(name: str) -> str:
