@@ -757,9 +757,16 @@ def run(ctx):
             operator = template._import_operator()
         except ImportError as exc:
             operator_error = str(exc)
+        # Which runtime is missing depends on the machine (CI's no-mcp job
+        # has torch but no physicsnemo; others lack torch_scatter).
+        missing_runtime_named = any(
+            name in operator_error
+            for name in ("physicsnemo", "torch_scatter", "torch_geometric",
+                         "MeshGraphNet")
+        )
         check("mgn template resolves MeshGraphNet or names the missing runtime",
               (operator is not None and operator.__name__ == "MeshGraphNet")
-              or "torch_scatter" in operator_error,
+              or missing_runtime_named,
               (operator.__name__ if operator else operator_error)[:200])
         if operator is None:
             check("mgn template trains and exports end to end",

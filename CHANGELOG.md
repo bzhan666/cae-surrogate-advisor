@@ -26,6 +26,10 @@
 - 新增测试 `runner='auto' never pulls`：假 Docker 以 `state/no_image` 标记模拟
   "daemon 可达、镜像缺失"，断言 `auto` 保持 native、note 含拉取命令、
   `execution_mode` 为 `None`、`feasible_via_docker` 为 `True`。
+- MGN 模板的运行时探测测试原先只接受 `torch_scatter` 这一种缺失文案；
+  CI 的 no-mcp job 有 torch 没装 PhysicsNeMo，模板正确报出 "physicsnemo is
+  required" 却被判 FAIL。现在断言放宽为"解析出 MeshGraphNet，或错误点名
+  physicsnemo / torch_geometric / torch_scatter / MeshGraphNet 之一"。
 - `SKILL.md` 的 `version` 从 0.23.0 补同步到 0.24.1（v0.24.0 漏改）。
 
 ## v0.24.0 - 2026-12-22（Route D Docker 执行路径 + 内置 MGN 模板 + time_index=all 预检）
