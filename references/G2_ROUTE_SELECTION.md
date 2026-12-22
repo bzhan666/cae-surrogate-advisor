@@ -55,10 +55,12 @@ matches its strengths:
   (`method=irka|both`). A descriptor form `E*dx/dt = A*x + B*u` is
   factored to standard form first.
 - **Selection**: every order in `orders` is validated against the
-  full-order unit-step response per input/output pair (implicit Euler on
-  the FOM, horizon `6 / slowest stable pole`, 600 steps by default);
-  unstable candidates are rejected and the smallest order under
-  `deployable_rel_l2` (1e-4) is selected. `order_scan` keeps every
+  full-order unit-step response per input/output pair (exact ZOH up to
+  1000 states, budgeted second-order BDF2 substeps on larger FOMs,
+  horizon `6 / slowest stable pole`, 600 steps by default); unstable
+  candidates are rejected and the smallest order whose
+  `effective_relative_l2` (`max_rel_l2 + reference_error_estimate`) is
+  under `deployable_rel_l2` (1e-4) is selected. `order_scan` keeps every
   candidate, including rejected ones and the IRKA convergence flag.
 - **Vendor baselines**: when a `.red` container is present, its vendor ROMs
   are simulated on the same horizon (`official_comparison.status`:

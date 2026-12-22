@@ -48,7 +48,8 @@ def fit_surrogate(
     returns a deferral pointing at scaffold_training.  Without ``output``
     the fit is written to a temporary directory that is removed when the
     call fails; a successful fit is a deliverable and the caller owns its
-    cleanup.
+    cleanup.  Route F gives the full-order truth rollout half of ``timeout``
+    unless ``truth_budget_seconds`` is passed explicitly.
     """
     if route not in ("A", "B", "C", "D", "E", "F"):
         return cae_runtime.cae_runtime_validation_error(
@@ -136,9 +137,16 @@ def fit_surrogate(
             )
         else:
             script, _ = FITTERS[method if route == "C" else route]
+            extra: dict[str, Any] | None = None
+            if route == "F" and parsed.get("truth_budget_seconds") is None:
+                # The full-order truth rollout gets half of the call budget;
+                # the remainder covers basis construction, IRKA and export.
+                extra = {"truth_budget_seconds": 0.5 * timeout}
             result = run_fitter(
                 route, method, script, source,
-                fitter_params(params, parsed, strip_method=(route == "C")),
+                fitter_params(
+                    params, parsed, strip_method=(route == "C"), extra=extra,
+                ),
                 fit_dir, package_dir, normalized_formats, timeout,
             )
     except (ValueError, OSError) as exc:

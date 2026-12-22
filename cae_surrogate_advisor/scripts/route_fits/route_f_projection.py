@@ -5,9 +5,11 @@ read from a ``.mat`` / ``.npz`` file or a Twin Builder ROM Builder ``.red``
 container.  Krylov (shift-and-invert Arnoldi) and IRKA (pyMOR) bases are
 projected onto the full-order model, every candidate is integrated with the
 same exact zero-order hold the deployed package uses and compared with the
-FOM's unit-step response (exact ZOH for small FOMs, backward-Euler substeps
-for large ones) on a grid that resolves the fastest oscillation; the
-smallest stable candidate under the deployability threshold wins.
+FOM's unit-step response (exact ZOH for small FOMs, second-order BDF2
+substeps sized by a wall-clock budget for large ones) on a grid that resolves
+the fastest oscillation; the smallest stable candidate whose measured error
+plus the reference's own discretization error stays under the deployability
+threshold wins.
 pyMOR is imported only inside the IRKA branch, so the Krylov path and the
 MCP process never load it.
 """
@@ -18,7 +20,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import scipy.linalg
@@ -81,12 +83,14 @@ _SAMPLES_PER_PERIOD = 20
 _MIN_SAMPLES_PER_PERIOD = 10
 _MAX_STEPS = 50_000
 # FOMs up to this order get an exact exponential reference; larger ones use
-# backward-Euler substeps whose |p| h stays near the target, within a solve
-# budget so a 10,000-state model does not run for minutes.
+# BDF2 substeps whose count is sized by a wall-clock budget so a 186k-state
+# model neither runs for hours nor gets killed by the fitter timeout.
 _EXACT_REFERENCE_ORDER = 1000
-_SUBSTEP_POLE_TARGET = 0.02
 _MAX_SUBSTEPS = 64
-_TRUTH_SOLVE_BUDGET = 40_000
+# Default share of the wall clock the full-order reference may spend when
+# fit() is called directly; fit_surrogate passes 0.5 x its own timeout.
+_DEFAULT_TRUTH_BUDGET = 900.0
+_PROGRESS_EVERY = 10
 # Dominant-pole search on a large sparse FOM: shift-invert this far left of
 # the origin (relative to the Gershgorin bound), and give up after this many
 # restarts instead of scipy's default ``10 n``.
@@ -191,6 +195,13 @@ def settings(params: dict) -> dict[str, Any]:
         "irka_maxit": _int(params, "irka_maxit", 100, minimum=1),
         "irka_dense_limit": _int(params, "irka_dense_limit", _DENSE_LIMIT, minimum=1),
         "irka_stage_factor": _float(params, "irka_stage_factor", 2.0, minimum=1.0),
+        "truth_budget_seconds": _float(
+            params, "truth_budget_seconds", _DEFAULT_TRUTH_BUDGET, minimum=0.0, exclusive=True,
+        ),
+        "truth_substeps": (
+            None if params.get("truth_substeps") is None or not str(params.get("truth_substeps")).strip()
+            else _int(params, "truth_substeps", 1, minimum=1)
+        ),
     }
 
 
@@ -390,12 +401,11 @@ def fastest_pole_magnitude(
     Dense FOMs use the full spectrum.  A large sparse FOM only has the
     dominant poles from the shift-invert search in hand, so ``|p|`` is
     bounded by the Gershgorin discs (ARPACK in regular mode cannot find the
-    fastest pole of a clustered spectrum either, and the bound is capped by
-    the solve budget anyway).  The oscillation frequency comes from the
-    dominant poles: a disc bound on ``|Im p|`` is the full disc radius, which
-    would veto every real-symmetric FOM.  Returns ``(pole_magnitude,
-    omega_max, source)``: the magnitude bounds the backward-Euler substep
-    size, the frequency sizes the validation grid.
+    fastest pole of a clustered spectrum either).  The oscillation frequency
+    comes from the dominant poles: a disc bound on ``|Im p|`` is the full disc
+    radius, which would veto every real-symmetric FOM.  Returns
+    ``(pole_magnitude, omega_max, source)``: the frequency sizes the
+    validation grid, the magnitude is only reported as ``truth_pole_step``.
     """
     n = a_std.shape[0]
     known = np.asarray(known_poles, dtype=complex)
@@ -476,52 +486,144 @@ def _shift_attempt(shifts: list[complex], rule: str, **extra: Any) -> dict[str, 
     }
 
 
+_SCHEMES = ("bdf2", "backward_euler")
+_Solver = Callable[[np.ndarray], np.ndarray]
+
+
+class _Progress:
+    """Best-effort ``progress.json`` beside the fit result; never raises."""
+
+    def __init__(self, path: Path | None) -> None:
+        self._path = path
+        self._started = time.perf_counter()
+
+    def write(self, phase: str, **fields: Any) -> None:
+        if self._path is None:
+            return
+        payload = {
+            "phase": phase,
+            "elapsed_s": round(time.perf_counter() - self._started, 3),
+            **fields,
+        }
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf8")
+        except OSError:
+            pass
+
+
+def _factorize(operator: Any, n: int, dense_limit: int) -> _Solver:
+    """One LU factorization reused by every step of a rollout."""
+    if n <= dense_limit:
+        lu_piv = scipy.linalg.lu_factor(_dense(operator))
+
+        def solve_dense(rhs: np.ndarray) -> np.ndarray:
+            return scipy.linalg.lu_solve(lu_piv, rhs)
+
+        return solve_dense
+    factor = spla.splu(sp.csc_matrix(operator))
+
+    def solve_sparse(rhs: np.ndarray) -> np.ndarray:
+        return np.asarray(factor.solve(rhs))
+
+    return solve_sparse
+
+
+def _scheme_solvers(a: Any, n: int, h: float, scheme: str, dense_limit: int) -> dict[str, _Solver]:
+    """Factor the operator(s) of ``scheme`` for step size ``h``."""
+    identity = sp.identity(n, format="csc") if sp.issparse(a) else np.eye(n)
+    if scheme == "backward_euler":
+        return {"step": _factorize(identity - h * a, n, dense_limit)}
+    # BDF2 needs two operators: the half-step start (I - h/2 A) and the
+    # two-step matrix (3I - 2hA).
+    return {
+        "start": _factorize(identity - 0.5 * h * a, n, dense_limit),
+        "step": _factorize(3.0 * identity - 2.0 * h * a, n, dense_limit),
+    }
+
+
+def _finite(state: np.ndarray, scheme: str) -> None:
+    if not np.isfinite(state).all():
+        raise StateSpaceError(
+            f"{scheme} rollout produced a non-finite state; the operator is "
+            "singular or the response diverges on this grid"
+        )
+
+
+def _rollout(
+    a: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int,
+    substeps: int, scheme: str, solvers: dict[str, _Solver],
+    on_sample: Callable[[int], None] | None = None,
+) -> np.ndarray:
+    n = a.shape[0]
+    m = b.shape[1]
+    h = dt / substeps
+    state = np.zeros((n, m))
+    out = np.empty((steps + 1, m, c.shape[0]))
+    out[0] = d.T
+    if steps <= 0:
+        return out
+
+    def record(index: int, value: np.ndarray) -> None:
+        out[index] = (c @ value).T + d.T
+        if on_sample is not None and index % _PROGRESS_EVERY == 0:
+            on_sample(index)
+
+    if scheme == "backward_euler":
+        solve = solvers["step"]
+        constant = h * b
+        for index in range(1, steps + 1):
+            for _ in range(substeps):
+                state = solve(state + constant)
+                _finite(state, scheme)
+            record(index, state)
+        return out
+
+    # Second-order BDF2 started by two backward-Euler half steps.  The unit
+    # step has one breakpoint (t = 0) and it lies inside the start, so the
+    # two-step recursion keeps global second order on the rest of the grid:
+    #   (3I - 2hA) x_{k+1} = 4 x_k - x_{k-1} + 2h b.
+    solve_start = solvers["start"]
+    solve_step = solvers["step"]
+    half = 0.5 * h * b
+    previous = state
+    state = solve_start(solve_start(half) + half)
+    _finite(state, scheme)
+    if substeps == 1:
+        record(1, state)
+    constant = 2.0 * h * b
+    for k in range(1, steps * substeps):
+        following = solve_step(4.0 * state - previous + constant)
+        _finite(following, scheme)
+        previous, state = state, following
+        if (k + 1) % substeps == 0:
+            record((k + 1) // substeps, state)
+    return out
+
+
 def step_response(
     a: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int, dense_limit: int,
-    substeps: int = 1,
+    substeps: int = 1, scheme: str = "bdf2", solvers: dict[str, _Solver] | None = None,
+    on_sample: Callable[[int], None] | None = None,
 ) -> np.ndarray:
-    """Backward-Euler unit-step response with shape (steps+1, n_inputs, n_outputs).
+    """Unit-step response with shape (steps+1, n_inputs, n_outputs).
 
-    ``substeps`` backward-Euler steps of ``dt / substeps`` are taken between
-    consecutive samples.  A state that stops being finite raises
+    ``substeps`` internal steps of ``dt / substeps`` are taken between
+    consecutive samples.  ``scheme="bdf2"`` (default) is the second-order
+    reference; ``scheme="backward_euler"`` is the first-order rollout kept for
+    the Modelica integrator diagnostic.  ``solvers`` may carry the
+    factorizations :func:`reference_response` already built so the probe and
+    the rollout share them.  A state that stops being finite raises
     ``StateSpaceError`` instead of reaching ``lu_solve`` (which rejects
     non-finite input with a bare ``ValueError``) or silently poisoning a
     sparse solve.
     """
-    n = a.shape[0]
-    m = b.shape[1]
-    h = dt / max(int(substeps), 1)
-    state = np.zeros((n, m))
-    out = np.empty((steps + 1, m, c.shape[0]))
-    out[0] = (c @ state).T + d.T
-    if steps <= 0:
-        return out
-    if sp.issparse(a):
-        operator = (sp.identity(n, format="csc") - h * a).tocsc()
-    else:
-        operator = np.eye(n) - h * np.asarray(a, dtype=float)
-    if n <= dense_limit:
-        lu_piv = scipy.linalg.lu_factor(_dense(operator))
-
-        def solve(rhs: np.ndarray) -> np.ndarray:
-            return scipy.linalg.lu_solve(lu_piv, rhs)
-    else:
-        factor = spla.splu(sp.csc_matrix(operator))
-
-        def solve(rhs: np.ndarray) -> np.ndarray:
-            return np.asarray(factor.solve(rhs))
-
-    constant = h * b
-    for index in range(1, steps + 1):
-        for _ in range(max(int(substeps), 1)):
-            state = solve(state + constant)
-            if not np.isfinite(state).all():
-                raise StateSpaceError(
-                    "backward-Euler rollout produced a non-finite state; the operator "
-                    "(I - h A) is singular or the response diverges on this grid"
-                )
-        out[index] = (c @ state).T + d.T
-    return out
+    if scheme not in _SCHEMES:
+        raise ValueError(f"scheme must be one of {', '.join(_SCHEMES)}; got {scheme!r}")
+    substeps = max(int(substeps), 1)
+    if solvers is None:
+        solvers = _scheme_solvers(a, a.shape[0], dt / substeps, scheme, dense_limit)
+    return _rollout(a, b, c, d, dt, steps, substeps, scheme, solvers, on_sample)
 
 
 def zoh_step_response(
@@ -546,35 +648,101 @@ def zoh_step_response(
 
 def reference_response(
     a_std: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int,
-    dense_limit: int, pole_magnitude: float,
+    dense_limit: int, pole_magnitude: float, budget_seconds: float = _DEFAULT_TRUTH_BUDGET,
+    substeps_override: int | None = None, progress: _Progress | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Full-order unit-step response the candidates are measured against.
 
     Small FOMs get the exact ZOH response (the same discretization as the
     package).  Large FOMs cannot afford the exponential, so the truth is
-    backward-Euler with ``dt / substeps`` where ``|p| h`` stays near
-    ``_SUBSTEP_POLE_TARGET``, within ``_TRUTH_SOLVE_BUDGET`` solves and
-    ``_MAX_SUBSTEPS`` per sample; ``truth_substeps_capped`` is set whenever
-    either limit kept the target from being met.
+    second-order BDF2 on ``dt / substeps``.  The two BDF2 operators are
+    factorized once and timed, one solve is timed, and ``substeps`` is the
+    largest count whose ``steps x substeps`` solves fit in
+    ``budget_seconds`` (capped at ``_MAX_SUBSTEPS``); ``substeps_override``
+    pins the count instead.  A budget that cannot afford one substep raises
+    before the rollout starts instead of being killed by the fitter timeout
+    later.  ``pole_magnitude`` is only reported as ``truth_pole_step``.
     """
     n = a_std.shape[0]
     if n <= min(_EXACT_REFERENCE_ORDER, dense_limit):
         return zoh_step_response(a_std, b, c, d, dt, steps), {
             "reference_discretization": "exact_zoh_expm",
             "truth_substeps_per_sample": None,
-            "truth_pole_step": None,
+            "truth_substeps_rule": "exact_reference",
             "truth_substeps_capped": False,
+            "truth_budget_exceeded": False,
+            "truth_pole_step": None,
+            "truth_budget_seconds": None,
+            "truth_t_solve": None,
+            "truth_t_factor": None,
         }
-    wanted = int(np.ceil(dt * pole_magnitude / _SUBSTEP_POLE_TARGET)) if pole_magnitude > 0.0 else 1
-    budget = max(1, _TRUTH_SOLVE_BUDGET // max(steps, 1))
-    substeps = int(np.clip(wanted, 1, min(_MAX_SUBSTEPS, budget)))
-    capped = substeps < wanted
-    truth = step_response(a_std, b, c, d, dt, steps, dense_limit, substeps=substeps)
+    budget = float(budget_seconds)
+    identity = sp.identity(n, format="csc") if sp.issparse(a_std) else np.eye(n)
+    factor_started = time.perf_counter()
+    probe_solvers = {
+        "start": _factorize(identity - 0.5 * dt * a_std, n, dense_limit),
+        "step": _factorize(3.0 * identity - 2.0 * dt * a_std, n, dense_limit),
+    }
+    t_factor = max(time.perf_counter() - factor_started, 1e-9)
+    t_solve = float("inf")
+    for _ in range(2):
+        solve_started = time.perf_counter()
+        probe = probe_solvers["step"](np.asarray(b, dtype=float))
+        t_solve = min(t_solve, max(time.perf_counter() - solve_started, 1e-12))
+    _finite(probe, "bdf2")
+    needed = steps * t_solve + 2.0 * t_factor
+    if needed > budget:
+        raise StateSpaceError(
+            f"the full-order reference needs about {needed:.3g} s at 1 BDF2 substep "
+            f"({steps} steps x {t_solve:.3g} s per solve + 2 factorizations x "
+            f"{t_factor:.3g} s) but the truth budget is {budget:.3g} s; raise "
+            "truth_budget_seconds (or the fit_surrogate timeout), lower steps, or "
+            "shorten the horizon"
+        )
+    affordable = int(max(budget - 2.0 * t_factor, 0.0) // max(steps * t_solve, 1e-12))
+    if substeps_override is not None:
+        substeps = int(np.clip(int(substeps_override), 1, _MAX_SUBSTEPS))
+        rule = "explicit_parameter"
+        capped = int(substeps_override) > _MAX_SUBSTEPS
+    else:
+        substeps = int(min(affordable, _MAX_SUBSTEPS))
+        rule = "wall_clock_budget"
+        capped = affordable > _MAX_SUBSTEPS
+    solvers = probe_solvers
+    factor_sets = 1
+    if substeps > 1:
+        solvers = _scheme_solvers(a_std, n, dt / substeps, "bdf2", dense_limit)
+        factor_sets = 2
+    t_solve = float(t_solve)
+    t_factor = float(t_factor)
+    exceeded = steps * substeps * t_solve + factor_sets * t_factor > budget
+
+    def on_sample(index: int) -> None:
+        if progress is not None:
+            progress.write(
+                "truth", samples_done=index, samples_total=steps, substeps=substeps,
+                t_solve=t_solve, t_factor=t_factor,
+            )
+
+    if progress is not None:
+        progress.write(
+            "truth", samples_done=0, samples_total=steps, substeps=substeps,
+            t_solve=t_solve, t_factor=t_factor, budget_seconds=budget,
+        )
+    truth = step_response(
+        a_std, b, c, d, dt, steps, dense_limit, substeps=substeps, scheme="bdf2",
+        solvers=solvers, on_sample=on_sample,
+    )
     return truth, {
-        "reference_discretization": "implicit_euler_substeps",
+        "reference_discretization": "bdf2_substeps",
         "truth_substeps_per_sample": substeps,
+        "truth_substeps_rule": rule,
         "truth_pole_step": float(dt * pole_magnitude / substeps) if pole_magnitude > 0.0 else None,
         "truth_substeps_capped": capped,
+        "truth_budget_seconds": budget,
+        "truth_t_solve": t_solve,
+        "truth_t_factor": t_factor,
+        "truth_budget_exceeded": bool(exceeded),
     }
 
 
@@ -813,25 +981,27 @@ def vendor_comparison(
     }
 
 
-def _euler_deviation(
+def _scheme_deviation(
     a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
     prediction: np.ndarray, dt: float, dense_limit: int, substeps: int = 1,
+    scheme: str = "bdf2",
 ) -> float | None:
-    """How far a backward-Euler rollout strays from the packaged ZOH response.
+    """How far a ``scheme`` rollout strays from the packaged ZOH response.
 
     ``substeps`` is passed through to :func:`step_response`.  ``None`` when the
-    Euler rollout diverges.
+    rollout diverges.
     """
     samples = int(prediction.shape[0])
     try:
-        euler = step_response(
-            a_r, b_r, c_r, d_r, dt, samples - 1, dense_limit, substeps=substeps,
+        rollout = step_response(
+            a_r, b_r, c_r, d_r, dt, samples - 1, dense_limit,
+            substeps=substeps, scheme=scheme,
         )
     except StateSpaceError:
         return None
-    if not (np.isfinite(euler).all() and np.isfinite(prediction).all()):
+    if not (np.isfinite(rollout).all() and np.isfinite(prediction).all()):
         return None
-    return relative_l2(euler.reshape(samples, -1), prediction.reshape(samples, -1))
+    return relative_l2(rollout.reshape(samples, -1), prediction.reshape(samples, -1))
 
 
 def _implicit_euler_deviation(
@@ -844,7 +1014,9 @@ def _implicit_euler_deviation(
     no longer the validation number, which now compares the package's own
     discretization with the FOM.
     """
-    return _euler_deviation(a_r, b_r, c_r, d_r, prediction, dt, dense_limit, substeps=1)
+    return _scheme_deviation(
+        a_r, b_r, c_r, d_r, prediction, dt, dense_limit, substeps=1, scheme="backward_euler",
+    )
 
 
 def _reference_error_estimate(
@@ -853,31 +1025,57 @@ def _reference_error_estimate(
 ) -> float | None:
     """Proxy for the reference's own discretization error.
 
-    When the truth is backward-Euler on ``substeps`` per sample, the same
-    rollout is repeated on the selected ROM and compared with its exact ZOH
-    response.  The ROM tracks the FOM closely, so the Euler-vs-ZOH gap on the
-    ROM is a fair stand-in for the gap on the FOM.  ``None`` when the truth is
-    exact (nothing to estimate) or the rollout diverges.
+    When the truth is BDF2 on ``substeps`` per sample, the same rollout is
+    repeated on the candidate ROM and compared with its exact ZOH response.
+    The ROM tracks the FOM closely, so the BDF2-vs-ZOH gap on the ROM is a
+    stand-in for the gap on the FOM.  ``None`` when the truth is exact
+    (nothing to estimate) or the rollout diverges; the caller must then treat
+    the estimate as unknown, not as zero.
     """
     if not substeps or substeps < 1:
         return None
-    return _euler_deviation(
+    return _scheme_deviation(
         a_r, b_r, c_r, d_r, prediction, dt, dense_limit, substeps=int(substeps),
+        scheme="bdf2",
     )
 
-def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[str, Any], bool, str]:
-    def error(item: dict[str, Any]) -> float:
-        value = item["metrics"]["max_rel_l2"]
-        return float(value) if value is not None else float("inf")
 
-    deployable = [item for item in candidates if item["stable"] and error(item) <= threshold]
+def effective_relative_l2(item: dict[str, Any]) -> float | None:
+    """Measured ``max_rel_l2`` plus the reference's own discretization estimate.
+
+    ``None`` when the measured error is missing or the estimate could not be
+    computed (``reference_error_unresolved``), so nobody mistakes an unknown
+    for zero.
+    """
+    measured = (item.get("metrics") or {}).get("max_rel_l2")
+    if measured is None or item.get("reference_error_unresolved"):
+        return None
+    estimate = item.get("reference_error_estimate")
+    return float(measured) + (float(estimate) if estimate is not None else 0.0)
+
+
+def _effective_error(item: dict[str, Any]) -> float:
+    value = effective_relative_l2(item)
+    return float(value) if value is not None else float("inf")
+
+
+def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[str, Any], bool, str]:
+    deployable = [
+        item for item in candidates if item["stable"] and _effective_error(item) <= threshold
+    ]
     if deployable:
-        chosen = min(deployable, key=lambda item: (item["order"], error(item)))
-        return chosen, True, "smallest stable order under deployable_rel_l2"
+        chosen = min(deployable, key=lambda item: (item["order"], _effective_error(item)))
+        return chosen, True, (
+            "smallest stable order under deployable_rel_l2 including the "
+            "reference discretization estimate"
+        )
     stable = [item for item in candidates if item["stable"]]
     if stable:
-        chosen = min(stable, key=lambda item: (error(item), item["order"]))
-        return chosen, False, "no candidate under deployable_rel_l2; best stable candidate selected"
+        chosen = min(stable, key=lambda item: (_effective_error(item), item["order"]))
+        return chosen, False, (
+            "no candidate under deployable_rel_l2 including the reference "
+            "discretization estimate; best stable candidate selected"
+        )
     chosen = min(
         candidates,
         key=lambda item: (
@@ -888,9 +1086,11 @@ def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[st
     return chosen, False, "no stable candidate; closest to stable selected, do not deploy"
 
 
-def fit(source: Path, params: dict) -> dict[str, Any]:
+def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[str, Any]:
     config = settings(params)
     total_started = time.perf_counter()
+    progress = _Progress(progress_path)
+    progress.write("load", source=str(source))
     system = load_state_space(source)
     fom_report = describe(system)
     fom = standardize(system)
@@ -937,6 +1137,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     poles, poles_source = fom_poles(a_std, dense_limit)
     if poles_source == "unavailable":
         poles = None
+    progress.write("basis", order=n, method=method, orders=orders)
     v_big = np.zeros((n, 0))
     basis_columns = 0
     shift_attempts: list[dict[str, Any]] = []
@@ -1008,9 +1209,11 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     pole_magnitude, omega_max, fastest_source = fastest_pole_magnitude(a_std, poles, dense_limit)
     steps, dt, sampling = sampling_plan(horizon, config["steps"], omega_max)
 
+    progress.write("truth", samples_done=0, samples_total=steps, substeps=None)
     truth_started = time.perf_counter()
     truth, truth_meta = reference_response(
         a_std, b_dense, c_dense, d_dense, dt, steps, dense_limit, pole_magnitude,
+        config["truth_budget_seconds"], config["truth_substeps"], progress,
     )
     truth_seconds = time.perf_counter() - truth_started
     truth_live = truth[:, live, :]
@@ -1025,6 +1228,14 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                 krylov_orders.append(order)
             else:
                 orders_dropped[str(order)] = f"krylov: basis has {basis_columns} columns"
+    candidates_total = len(krylov_orders) + (len(orders) if method in ("irka", "both") else 0)
+
+    def note_candidate() -> None:
+        progress.write(
+            "rollout", candidates_done=len(candidates), candidates_total=candidates_total,
+        )
+
+    note_candidate()
     for order in krylov_orders:
         started = time.perf_counter()
         try:
@@ -1038,6 +1249,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                 "stable": False, "error": f"{type(error).__name__}: {error}",
                 "metrics": dict(_NONE_METRICS), "seconds": time.perf_counter() - started,
             })
+            note_candidate()
             continue
         candidates.append({
             "order": order, "method": "krylov", "a": a_r, "b": b_r, "c": c_r, "d": d_r,
@@ -1045,6 +1257,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             "stable": abscissa is not None and abscissa < 0.0,
             "seconds": time.perf_counter() - started, "irka": None,
         })
+        note_candidate()
     if method in ("irka", "both"):
         stage_v = v_big[:, :stage_order] if needs_stage else None
         for order in orders:
@@ -1064,6 +1277,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                     "metrics": dict(_NONE_METRICS),
                     "seconds": time.perf_counter() - started,
                 })
+                note_candidate()
                 continue
             candidates.append({
                 "order": order, "method": "irka", "a": a_r, "b": b_r, "c": c_r, "d": d_r,
@@ -1071,6 +1285,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                 "stable": abscissa is not None and abscissa < 0.0,
                 "seconds": time.perf_counter() - started, "irka": irka_info,
             })
+            note_candidate()
     built = [item for item in candidates if "error" not in item]
     if not built:
         reasons = "; ".join(f"order {item['order']}: {item['error']}" for item in candidates) or "no orders requested"
@@ -1078,6 +1293,17 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             reasons += "; dropped: " + "; ".join(f"order {k}: {v}" for k, v in orders_dropped.items())
         raise StateSpaceError(f"no candidate could be built ({reasons})")
 
+    # The reference's own BDF2 error is estimated per candidate on the ROM
+    # (same scheme, same substeps); an exact reference has nothing to estimate.
+    truth_substeps = truth_meta["truth_substeps_per_sample"]
+    for item in built:
+        item["reference_error_estimate"] = _reference_error_estimate(
+            item["a"], item["b"], item["c"], item["d"], item["prediction"], dt, dense_limit,
+            truth_substeps,
+        )
+        item["reference_error_unresolved"] = (
+            truth_substeps is not None and item["reference_error_estimate"] is None
+        )
     chosen, selected_deployable, selection_reason = _select(built, config["deployable_rel_l2"])
     r = chosen["order"]
     a_r, b_r, c_r, d_r = chosen["a"], chosen["b"], chosen["c"], chosen["d"]
@@ -1085,10 +1311,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     b_full[:, live] = b_r
     d_full = d_dense.copy()
     zoh_check = _implicit_euler_deviation(a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit)
-    reference_error_estimate = _reference_error_estimate(
-        a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit,
-        truth_meta["truth_substeps_per_sample"],
-    )
+    reference_error_estimate = chosen["reference_error_estimate"]
     poles_sel = np.linalg.eigvals(a_r)
     channels: list[dict[str, Any]] = []
     for input_index, input_name in enumerate(fom.input_names):
@@ -1110,6 +1333,8 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             "order": item["order"], "method": item["method"], "stable": item["stable"],
             "max_rel_l2": item["metrics"]["max_rel_l2"],
             "mean_rel_l2": item["metrics"]["mean_rel_l2"],
+            "reference_error_estimate": item.get("reference_error_estimate"),
+            "effective_relative_l2": effective_relative_l2(item),
             "seconds": round(float(item["seconds"]), 3),
             "spectral_abscissa": item["spectral_abscissa"],
             **({"error": item["error"]} if item.get("error") else {}),
@@ -1126,17 +1351,34 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             f"{samples_per_period:.1f} samples per period (minimum {_MIN_SAMPLES_PER_PERIOD}); "
             "the measured error is under-resolved"
         )
+    if reference_error_estimate is not None and reference_error_estimate > 0.5 * config["deployable_rel_l2"]:
+        deployable_vetoes.append(
+            f"reference discretization error estimate {reference_error_estimate:.3g} cannot "
+            f"resolve deployable_rel_l2 {config['deployable_rel_l2']:.3g}; raise "
+            "truth_budget_seconds (or the fit_surrogate timeout) for more BDF2 substeps"
+        )
+    if chosen.get("reference_error_unresolved"):
+        deployable_vetoes.append(
+            "the BDF2 reference rollout on the selected ROM diverged, so the "
+            "reference's discretization error could not be estimated"
+        )
     if deployable_vetoes:
         selected_deployable = False
         selection_reason = f"{selection_reason}; vetoed: {'; '.join(deployable_vetoes)}"
     warnings: list[str] = []
     truth_substeps = truth_meta["truth_substeps_per_sample"]
     if truth_meta["truth_substeps_capped"]:
-        pole_step = truth_meta["truth_pole_step"]
         warnings.append(
-            f"validation reference capped: {truth_substeps} backward-Euler substeps per sample"
-            + (f" (|p| h = {float(pole_step):.3g})" if pole_step else "")
-            + f"; the truth is coarser than the target |p| h = {_SUBSTEP_POLE_TARGET:g}"
+            f"validation reference capped at {truth_substeps} BDF2 substeps per sample "
+            f"(wall-clock budget {float(truth_meta['truth_budget_seconds']):g} s, {steps} steps x "
+            f"{float(truth_meta['truth_t_solve']):.3g} s per solve); check "
+            "reference_error_estimate before trusting a small relative_l2"
+        )
+    if truth_meta["truth_budget_exceeded"]:
+        warnings.append(
+            f"explicit truth_substeps={truth_substeps} exceeds the truth budget "
+            f"({float(truth_meta['truth_budget_seconds']):g} s); the fitter timeout may "
+            "kill the rollout"
         )
     validation_rel_l2 = chosen["metrics"]["relative_l2"]
     if (
@@ -1150,6 +1392,8 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             f"discretization error estimate {reference_error_estimate:.3g}; the measured "
             "error is not resolved by the reference"
         )
+    validation = dict(chosen["metrics"])
+    validation["effective_relative_l2"] = effective_relative_l2(chosen)
     projection = {
         "method": chosen["method"],
         "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
@@ -1169,17 +1413,23 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "horizon_rule": horizon_rule, "poles_source": poles_source,
         "reference_discretization": reference_discretization,
         "truth_substeps_per_sample": truth_meta["truth_substeps_per_sample"],
+        "truth_substeps_rule": truth_meta["truth_substeps_rule"],
         "truth_pole_step": truth_meta["truth_pole_step"],
         "truth_substeps_capped": bool(truth_meta["truth_substeps_capped"]),
+        "truth_budget_seconds": truth_meta["truth_budget_seconds"],
+        "truth_t_solve": truth_meta["truth_t_solve"],
+        "truth_t_factor": truth_meta["truth_t_factor"],
+        "truth_budget_exceeded": bool(truth_meta["truth_budget_exceeded"]),
         "truth": f"{reference_discretization}_unit_step_on_full_order_model",
         "truth_seconds": round(float(truth_seconds), 3),
         "krylov_basis_columns": basis_columns,
         "reference_error_estimate": reference_error_estimate,
         **({
             "reference_error_note": (
-                "backward-Euler rollout of the selected ROM with the reference's own "
-                "substeps, compared against its exact ZOH response; a proxy for the "
-                "reference's discretization error, not for the ROM error"
+                "BDF2 rollout of the selected ROM with the reference's own substeps, "
+                "compared against its exact ZOH response; a proxy for the reference's "
+                "discretization error, not for the ROM error; added to max_rel_l2 by "
+                "validation.effective_relative_l2 and the deployability decision"
             ),
         } if reference_error_estimate is not None else {}),
     }
@@ -1218,7 +1468,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "live_inputs": live,
         "dead_inputs": dead,
         "channels": channels,
-        "validation": chosen["metrics"],
+        "validation": validation,
         "order_scan": order_scan,
         "official_comparison": vendor_comparison(
             system, truth_live, live, dt, steps, dense_limit,
@@ -1237,6 +1487,12 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             ),
             "validation_scheme": f"{reference_discretization}_on_fom; exact_zoh_on_candidates",
             "validation_rel_l2": chosen["metrics"]["relative_l2"],
+            "validation_effective_relative_l2": validation["effective_relative_l2"],
+            "reference_error_estimate": reference_error_estimate,
+            "truth_substeps_per_sample": truth_meta["truth_substeps_per_sample"],
+            "truth_substeps_rule": truth_meta["truth_substeps_rule"],
+            "truth_budget_seconds": truth_meta["truth_budget_seconds"],
+            "truth_seconds": round(float(truth_seconds), 3),
             "deployable_threshold": config["deployable_rel_l2"],
             "candidates": len(built),
             "failed_candidates": len(candidates) - len(built),
@@ -1252,11 +1508,16 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "poles_real": np.real(poles_sel), "poles_imag": np.imag(poles_sel),
         "live_inputs": np.asarray(live, dtype=np.int64),
     }
+    progress.write(
+        "fit_complete", selected_order=r, selected_deployable=selected_deployable,
+        relative_l2=validation.get("relative_l2"),
+        effective_relative_l2=validation.get("effective_relative_l2"),
+    )
     return {
         "model": model,
         "arrays": arrays,
         "modelica": modelica_lti_source(a_r, b_full, c_r, d_full),
-        "validation": chosen["metrics"],
+        "validation": validation,
     }
 
 
@@ -1267,11 +1528,23 @@ def main() -> None:
     parser.add_argument("--params", default="")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    result = fit(args.data_dir, parse_params(args.params))
     output_dir = args.output_dir.expanduser().resolve()
+    progress_path = output_dir / "progress.json"
+    try:
+        result = fit(args.data_dir, parse_params(args.params), progress_path)
+    except (StateSpaceError, ValueError) as exc:
+        _Progress(progress_path).write("failed", error=str(exc))
+        if args.json_out:
+            write_result(args.json_out, {"status": "error", "route": "F", "error": str(exc)})
+        raise
     output_dir.mkdir(parents=True, exist_ok=True)
     fit_json = output_dir / "fit_model.json"
     fit_npz = output_dir / "fit_model.npz"
+    progress = _Progress(progress_path)
+    progress.write(
+        "export", selected_order=result["model"]["selected_order"],
+        selected_deployable=result["model"]["selected_deployable"],
+    )
     write_fit_result(result["model"], result["arrays"], fit_json, fit_npz)
     (output_dir / "LTI_ROM.mo").write_text(result["modelica"], encoding="utf8")
     if args.json_out:
@@ -1293,6 +1566,12 @@ def main() -> None:
             "deployable_vetoes": result["model"]["deployable_vetoes"],
             "train_metrics": result["model"]["train_metrics"],
         })
+    progress.write(
+        "done", selected_order=result["model"]["selected_order"],
+        selected_deployable=result["model"]["selected_deployable"],
+        relative_l2=result["validation"].get("relative_l2"),
+        effective_relative_l2=result["validation"].get("effective_relative_l2"),
+    )
     print(f"Route F {result['model']['method']} ROM (order {result['model']['selected_order']}) "
           f"written to {fit_json}")
 

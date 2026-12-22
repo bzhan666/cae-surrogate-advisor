@@ -44,6 +44,7 @@ ALLOWED_PARAMS: dict[str, set[str]] = {
         "method", "orders", "shift", "shifts", "steps", "horizon_factor",
         "horizon", "deployable_rel_l2", "ordering", "irka_tol", "irka_maxit",
         "irka_dense_limit", "irka_stage_factor", "irka_projection",
+        "truth_budget_seconds", "truth_substeps",
     },
     "dmd": {"rank", "deployable_rel_l2"},
     "arx": {
@@ -176,10 +177,21 @@ def missing_libraries(route: str, method: str) -> list[str]:
     return [name for name in required if not cae_runtime.installed(name)]
 
 
-def fitter_params(raw: str, parsed: dict, strip_method: bool = True) -> str:
-    if not strip_method or "method" not in parsed:
+def fitter_params(
+    raw: str, parsed: dict, strip_method: bool = True, extra: dict[str, Any] | None = None,
+) -> str:
+    """Parameter text for the fitter: the raw text unless it must be rebuilt.
+
+    Rebuilt (as JSON) when ``method`` has to be stripped or ``extra`` keys
+    (server-side defaults such as Route F's truth budget) have to be added.
+    """
+    extra = dict(extra or {})
+    if (not strip_method or "method" not in parsed) and not extra:
         return raw
-    remaining = {key: value for key, value in parsed.items() if key != "method"}
+    remaining = {
+        key: value for key, value in parsed.items() if not (strip_method and key == "method")
+    }
+    remaining.update(extra)
     return json.dumps(remaining, allow_nan=False) if remaining else ""
 
 
@@ -272,6 +284,11 @@ def run_fitter(
             "fit_dir": str(fit_dir),
             "report_tail": diagnostic[-4000:],
         }
+        if payload.get("error"):
+            failure["error"] = str(payload["error"])
+        progress = read_json_if_exists(fit_dir / "progress.json")
+        if progress:
+            failure["progress"] = progress
         missing = cae_runtime.missing_from_diagnostic(diagnostic)
         if missing:
             failure["error"] = "missing required libraries for this route"

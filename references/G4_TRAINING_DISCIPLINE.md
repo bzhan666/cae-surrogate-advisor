@@ -89,14 +89,30 @@ the reference.
   when the application defines one.
 - **Reference vs package discretization**: the fitter validates with
   exact zero-order hold on the FOM up to 1000 states (one matrix
-  exponential per horizon); larger systems fall back to implicit-Euler
-  substeps and record `reference_discretization`. Candidates always roll
-  out with exact ZOH, the same integrator as the package, so the validated
-  object is the deployed object. `train_metrics.implicit_euler_deviates_from_package_by`
-  measures how far a fallback reference is from the package and is a
-  deployability veto. `deployable_vetoes` lists every reason a numerically
+  exponential per horizon); larger systems fall back to second-order
+  BDF2 substeps (two backward-Euler half steps start the recursion, then
+  one sparse solve per substep) and record
+  `reference_discretization="bdf2_substeps"`. The substep count comes
+  from a wall-clock budget (`truth_budget_seconds`, by default half of
+  the `fit_surrogate` timeout) divided by the measured solve time, or
+  from an explicit `truth_substeps=`; a precheck refuses to start when
+  even one substep per step cannot fit the budget. Candidates always
+  roll out with exact ZOH, the same integrator as the package, so the
+  validated object is the deployed object. First-order implicit Euler
+  was retired because its truth error is proportional to 1/substeps: on
+  a 1600-state heat model it needed 64 substeps to reach 2.8e-5 while
+  BDF2 reached 3.1e-6 with 4 at the same cost per substep.
+  `train_metrics.reference_error_estimate` runs the same BDF2 scheme on
+  the ROM and measures how much truth error contaminates the measured
+  relL2; `validation.effective_relative_l2 = max_rel_l2 + estimate` is
+  what the deployable threshold is applied to, and a veto is added when
+  the estimate exceeds half the threshold or cannot be resolved.
+  `implicit_euler_deviates_from_package_by` is informational only (it
+  tells a Modelica integrator how far backward Euler is from the
+  package). `deployable_vetoes` lists every reason a numerically
   acceptable candidate was refused (fewer than 10 samples per fastest
-  period, reference gap above the deployable threshold).
+  period, reference error estimate above half the threshold or
+  unresolvable).
 - **IRKA**: `irka_projection="orth"` (default) leaves the projected `E`
   different from identity, so return to standard form with a linear solve
   and reject the candidate when `cond(E) > 1e12`. Real shifts on real

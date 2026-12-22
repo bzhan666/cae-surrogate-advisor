@@ -157,26 +157,38 @@ attached as the vendor baseline.
    fall back to the slowest stable pole) and/or pyMOR IRKA (`irka_projection`
    `orth|biorth`; a stage basis keeps IRKA feasible on large systems), then
    validates every candidate against the full-order unit-step response
-   (exact ZOH up to 1000 states, otherwise backward-Euler substeps; the
-   grid resolves the fastest oscillation with at least 20 samples per
-   period, up to 50,000 steps) on `T_end = 6 / |slowest stable pole|`
+   (exact ZOH up to 1000 states; otherwise second-order BDF2 substeps, with
+   the substep count sized by a wall-clock budget of half the call
+   `timeout` or pinned by `truth_substeps=`; a budget that cannot afford
+   one substep fails before the rollout starts). The grid resolves the
+   fastest oscillation with at least 20 samples per period, up to 50,000
+   steps, on `T_end = 6 / |slowest stable pole|`
    (shift-invert ARPACK for large sparse FOMs). The smallest candidate under the
-   deployable threshold wins; unstable or non-finite candidates are
-   rejected and listed in `failed_candidates`.
+   deployable threshold wins, where the compared error is
+   `validation.effective_relative_l2 = max_rel_l2 + reference_error_estimate`;
+   unstable or non-finite candidates are rejected and listed in
+   `failed_candidates`.
 3. Any vendor `.red` ROM is simulated on the same grid and reported under
    `metrics.official_comparison` next to its recorded fidelity, so the
    open-source ROM and the vendor ROM carry comparable numbers.
 4. The result exports as `continuous_lti_state_space`: `fit_model.{json,npz}`
    + `LTI_ROM.mo`, and a package with ONNX / torch on request. The package
    uses exact ZOH, and the validation truth is exact ZOH on the full-order
-   model (backward-Euler substeps only above 1000 states). Fewer than 10
-   samples per fastest period is a `deployable` veto;
+   model (BDF2 substeps only above 1000 states). Fewer than 10 samples per
+   fastest period is a `deployable` veto. When the truth is BDF2 substeps,
+   `projection.reference_error_estimate` repeats the same rollout on the
+   selected ROM against its exact ZOH as a proxy for the reference's own
+   error; the estimate is added to `max_rel_l2` before the deployability
+   decision, and an estimate above half the threshold is a veto ("cannot
+   resolve"), so a reference too coarse to certify the threshold never
+   ships as deployable. `projection.truth_substeps_rule` says whether the
+   count came from the budget (`wall_clock_budget`), from `truth_substeps=`
+   (`explicit_parameter`) or from the exact reference (`exact_reference`).
    `implicit_euler_deviates_from_package_by` is recorded for Modelica
-   integrators that default to implicit Euler (informational). When the truth
-   is backward-Euler substeps, `projection.reference_error_estimate` repeats
-   the same rollout on the selected ROM against its exact ZOH as a proxy for
-   the reference's own error, and `model.warnings` says when that estimate
-   exceeds the measured `validation.relative_l2`. The domain guard is
+   integrators that default to implicit Euler (informational, not a veto).
+   `progress.json` beside the fit result tracks `load` / `basis` / `truth` /
+   `rollout` / `fit_complete` / `export` / `done` and is attached to the
+   fitter error when the call times out. The domain guard is
    `time_domain_only`: the
    ROM is validated for the identified unit-step response on the exported
    time range, not for arbitrary inputs.
@@ -256,6 +268,19 @@ Setuptools never prunes `build/`: before cutting a release, delete stale
 `build/`, `dist/` and `*.egg-info/` directories (or build from a clean
 checkout). Otherwise modules removed or renamed in an earlier build are
 packaged next to the current ones.
+
+### Skill install
+
+The repository root is the skill directory: clone or copy it into the
+agent's skills folder (for Codex `~/.codex/skills/cae-surrogate-advisor`)
+so that `SKILL.md` stays at the root next to `cae_surrogate_advisor/` and
+`references/`. Register the MCP server through the `cae-advisor-mcp` entry
+point after `pip install .`, which does not depend on the client's working
+directory; `python -m cae_surrogate_advisor.cae_server` only works when the
+checkout is on `sys.path`. When a tool rewrites `SKILL.md` or another skill
+file programmatically, use Python `Path.write_text(..., encoding="utf-8")`:
+a PowerShell pipeline adds a BOM or swallows trailing newlines and breaks
+the YAML front matter.
 
 ## Test
 

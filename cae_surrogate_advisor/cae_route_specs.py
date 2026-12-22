@@ -147,9 +147,11 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
             "needs a stage basis on large systems, and with projection='orth' "
             "the projected E is not identity, so reduce the generalized form "
             "before reading the spectrum.",
-            "Validate against the full-order unit-step response (implicit Euler, "
-            "one sparse LU per horizon) per input/output pair; report relL2 and "
-            "the reduced spectrum.",
+            "Validate against the full-order unit-step response (exact ZOH up "
+            "to 1000 states, then budgeted BDF2 substeps with one sparse solve "
+            "per substep) per input/output pair; select on effective relL2 "
+            "(measured plus reference error estimate) and report the reduced "
+            "spectrum.",
             "Export the reduced state space as npz + Modelica and report the "
             "vendor .red fidelity when present.",
         ),

@@ -143,6 +143,40 @@ def _finished(job_dir):
     return state if state.get("status") != "running" else None
 
 
+_MGN_PROBE = r"""
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("route_d_mgn_probe", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+try:
+    operator = module._import_operator()
+except Exception as exc:
+    print("ERR:" + type(exc).__name__ + ": " + str(exc))
+    sys.exit(0)
+print("OK:" + operator.__name__)
+"""
+
+
+def _probe_mgn_operator(template_path):
+    """Resolve MeshGraphNet in a subprocess; returns (class name or None, error).
+
+    The suite process must not import the GPU stack: a torch/physicsnemo
+    import here would make the remaining checks depend on it and hide the
+    very failure this probe is meant to name.
+    """
+    returncode, stdout, stderr = cae_runtime.cae_runtime_run(
+        [sys.executable, "-c", _MGN_PROBE, str(template_path)], timeout=300,
+    )
+    lines = [line.strip() for line in str(stdout or "").splitlines() if line.strip()]
+    last = lines[-1] if lines else ""
+    if last.startswith("OK:"):
+        return last[3:], ""
+    if last.startswith("ERR:"):
+        return None, last[4:]
+    tail = (str(stderr or "").strip() or str(stdout or "").strip())[-400:]
+    return None, f"probe returncode {returncode}: {tail}"
+
+
 class _FakeDocker:
     """Puts a fake ``docker`` first on PATH and resets the probe cache."""
 
@@ -767,12 +801,8 @@ def run(ctx):
                   np.linalg.norm(features[:, :3], axis=1), features[:, 3]))
               and bool(np.all(features[:, 3] > 0)),
               str(features.shape))
-        operator = None
-        operator_error = ""
-        try:
-            operator = template._import_operator()
-        except ImportError as exc:
-            operator_error = str(exc)
+        operator_name, operator_error = _probe_mgn_operator(
+            cae_runtime.scripts_dir() / "route_d_templates" / "mgn.py")
         # Which runtime is missing depends on the machine (CI's no-mcp job
         # has torch but no physicsnemo; others lack torch_scatter).
         missing_runtime_named = any(
@@ -781,10 +811,9 @@ def run(ctx):
                          "MeshGraphNet")
         )
         check("mgn template resolves MeshGraphNet or names the missing runtime",
-              (operator is not None and operator.__name__ == "MeshGraphNet")
-              or missing_runtime_named,
-              (operator.__name__ if operator else operator_error)[:200])
-        if operator is None:
+              operator_name == "MeshGraphNet" or missing_runtime_named,
+              (operator_name or operator_error)[:200])
+        if operator_name is None:
             check("mgn template trains and exports end to end",
                   None, operator_error[:160])
         else:
@@ -794,8 +823,10 @@ def run(ctx):
                 architecture="mgn", params=mgn_params,
             )
             route_d.run_training(str(mgn_job))
-            state = _wait_until(lambda: _finished(mgn_job), 300) \
+            wait_started = time.time()
+            state = _wait_until(lambda: _finished(mgn_job), 600) \
                 or route_d.job_status(str(mgn_job))
+            waited_s = round(time.time() - wait_started, 1)
             arch = (
                 json.loads((mgn_job / "architecture.json").read_text(
                     encoding="utf-8-sig"))
@@ -805,15 +836,37 @@ def run(ctx):
                 (mgn_job / "train.log").read_text(errors="replace")[-600:]
                 if (mgn_job / "train.log").is_file() else ""
             )
+            result_path = mgn_job / "result.json"
+            result_error_tail = ""
+            if result_path.is_file():
+                try:
+                    result_payload = json.loads(
+                        result_path.read_text(encoding="utf-8-sig"))
+                    result_error_tail = str(
+                        result_payload.get("error")
+                        or (result_payload.get("validation") or {}).get("warning")
+                        or ""
+                    )[-800:]
+                except (OSError, ValueError) as exc:
+                    result_error_tail = f"result.json unreadable: {exc}"
+            arch_ok = arch.get("architecture") == "mgn" \
+                and arch.get("builder") == "entry_mgn:build_model"
+            graph_ok = arch.get("graph", {}).get("construction") == "knn" \
+                and arch.get("graph", {}).get("k_neighbors") == 4
             check("mgn template trains and writes the delivery contract",
                   state.get("status") in ("completed", "not_deployable")
-                  and arch.get("architecture") == "mgn"
-                  and arch.get("builder") == "entry_mgn:build_model"
-                  and arch.get("graph", {}).get("construction") == "knn"
-                  and arch.get("graph", {}).get("k_neighbors") == 4
+                  and arch_ok and graph_ok
                   and (mgn_job / "checkpoint.pt").is_file()
                   and (mgn_job / "data_stats.pt").is_file(),
-                  log)
+                  json.dumps({
+                      "status": state.get("status"), "runner": state.get("runner"),
+                      "returncode": state.get("returncode"),
+                      "arch_ok": arch_ok, "graph_ok": graph_ok,
+                      "checkpoint": (mgn_job / "checkpoint.pt").is_file(),
+                      "data_stats": (mgn_job / "data_stats.pt").is_file(),
+                      "result_error_tail": result_error_tail,
+                      "log_tail": log[-400:], "waited_s": waited_s,
+                  }))
             if state.get("status") in ("completed", "not_deployable"):
                 mgn_package = work / "surrogate_package_mgn"
                 mgn_imported = route_d.import_fit_result(

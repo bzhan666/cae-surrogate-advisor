@@ -399,9 +399,12 @@ Dev-machine artefacts (not shipped): `boom_mgn/crash_probe.py`,
 
 Three datasets on the dev machine (scipy + pyMOR), run through
 `fit_surrogate(route="F", params="method=both")`. Validation is the
-full-order unit-step response (implicit Euler) per input/output pair; the
-package was additionally checked against the exact-ZOH full-order model.
-Numbers below are `max_rel_l2` over input/output pairs.
+full-order unit-step response per input/output pair (exact ZOH up to
+1000 states, budgeted BDF2 substeps on larger systems since v0.25.1;
+the 186k MotorShaft row below was measured with the earlier
+implicit-Euler reference and is being re-measured); the package always
+rolls out with exact ZOH. Numbers below are `max_rel_l2` over
+input/output pairs.
 
 | Dataset | Full order | Krylov ladder | IRKA ladder | Vendor ROMs (simulated) | Selected |
 |---|---|---|---|---|---|
@@ -430,10 +433,15 @@ Lessons:
    fallback the Krylov solve fails on a perfectly reducible model.
 4. **Reference discretization gap.** The synthetic fixture is small
    enough for exact ZOH, so the fitter's truth and the package agree to
-   1.0e-6. The old implicit-Euler truth differed from the package by
-   1.2e-2; that gap is now measured by
-   `implicit_euler_deviates_from_package_by` and vetoes deployment
-   instead of being mistaken for ROM error.
+   1.0e-6. The implicit-Euler truth differed from the package by 1.2e-2,
+   and its first-order error scales with 1/substeps: on a 1600-state
+   heat model BE needed 64 substeps to reach 2.8e-5 while BDF2 reached
+   3.1e-6 with 4. v0.25.1 therefore replaced it with budgeted BDF2
+   substeps. `implicit_euler_deviates_from_package_by` remains an
+   informational diagnostic for Modelica integrators; the deployable
+   decision uses `effective_relative_l2 = max_rel_l2 +
+   reference_error_estimate` and vetoes when the estimate exceeds half
+   the threshold, instead of mistaking truth error for ROM error.
 5. **Dead input.** The synthetic fixture has one zero `B` column: it is
    listed in `dead_inputs`, gets `selected_order: 0` in `channels`, and
    does not dilute the metric.

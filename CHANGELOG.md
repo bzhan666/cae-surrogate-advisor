@@ -1,5 +1,99 @@
 # Changelog
 
+## v0.25.1 - 2026-12-22（Route F 参考真值 BE→BDF2：墙钟预算、误差估计进 deployable、progress.json；Route D 冒烟可诊断性）
+
+### Fixed
+
+- Route F 大系统的参考真值从一阶隐式欧拉改为**二阶 BDF2 子步**
+  （`route_f_projection.py` `step_response` / `reference_response`）。一阶格式
+  的真值误差严格 ∝ 1/S，本机 n=1600 二维热模型（40×40 五点 Laplacian，
+  dt=0.01，600 步，精确解用 `zoh_step_response`）实测：
+
+  | S | 1 | 2 | 4 | 8 | 64 |
+  |---|---|---|---|---|---|
+  | BE | 1.76e-3 | - | 4.4e-4 | 2.2e-4 | 2.8e-5 |
+  | BDF2 | 4.9e-5 | 1.2e-5 | 3.1e-6 | 7.7e-7 | - |
+
+  同样每子步一次 sparse solve，S=4 时 BDF2 准 143 倍；BDF2 S=4 比 BE S=64 还准
+  9 倍而耗时 0.21 s vs 3.05 s。opencode 在 n=10,000 热模型上按 0.55 s/solve
+  外推 186k 阶 MotorShaft：BE 即使给 5.9 h 也只到 5e-5 量级，所以换格式而
+  不是加预算。实现：两个 BE 半步（`I − h/2·A`，局部 O(h³)）启动，之后
+  `(3I − 2hA)x_{k+1} = 4x_k − x_{k−1} + 2h·b`；两次 `splu`，每子步一次回代。
+  `reference_discretization="bdf2_substeps"`；n ≤ min(1000, dense_limit) 仍是
+  精确 ZOH（`exact_reference`）。
+- 子步数不再由 Gershgorin 圆盘的 `wanted` 推（那只反映最快模态，与真值误差
+  无关），改为**墙钟预算**：`splu` 后计时一次探针 solve，
+  `S = clip(floor(budget / (steps × t_solve)), 1, 64)`，`truth_substeps_rule`
+  = `wall_clock_budget`；显式 `truth_substeps=` 覆盖时 = `explicit_parameter`。
+  预算来自新参数 `truth_budget_seconds`，`cae_fitting.py` 在 route F 未显式
+  传入时按 `0.5 × fit_surrogate timeout` 传给脚本。新增**预检**：连一子步都
+  放不进预算（`steps × t_solve + 2 × t_factor > budget`）立即返回
+  `status: error`，消息带数字（"truth needs ≥ N s at 1 substep; raise timeout
+  / lower steps / shorten horizon"），不再跑满 timeout 再被杀。
+  `truth_budget_seconds` / `truth_t_solve` / `truth_t_factor` /
+  `truth_budget_exceeded` / `truth_substeps_capped` 如实上报。
+- `reference_error_estimate` 进 deployable 判定。每个候选用**同一 BDF2 格式**
+  在 ROM 上跑一遍估真值误差（v0.25.0 的代理是 ROM 上 BE vs ZOH，参考格式换了
+  之后它不再是正确代理；本机实测 est/gap：n=40 夹具 1.15、n=1600 fit 1.04）；
+  `validation.effective_relative_l2 = max_rel_l2 + est`，`_select` 按 effective
+  判门槛和排序；`est > threshold/2` 或 ROM 上 BDF2 发散无法解析 →
+  `deployable_vetoes` 追加 "reference discretization error X cannot resolve
+  threshold Y; raise truth_budget_seconds (or the fit_surrogate timeout) for more
+  BDF2 substeps"。此前 v0.25.0 的 est 只 warning 不 veto，点输出那次报着
+  "measured error is not resolved by the reference" 仍 `deployable=True`。
+  `implicit_euler_deviates_from_package_by` 保留但改为 informational（它是给默认
+  implicit Euler 的 Modelica 积分器的诊断，不再参与 deployable）。
+- Route F 新增 `fit_dir/progress.json`：阶段 load / basis / truth / rollout /
+  export / fit_complete / done / failed，truth 阶段每 10 个样本 flush
+  `{phase, samples_done, samples_total, substeps, t_solve}`；`run_fitter` 失败
+  时把 progress 内容并入 error payload（`progress` 字段）。超时被杀时能直接
+  看到 "killed in truth rollout, 120/600 samples, S=4"，不再只有 log 尾巴。
+- Route D 冒烟（`test_route_d_docker.py` MGN 段）：in-process
+  `template._import_operator()` 探测改为 `python -c` 子进程（套件进程不再
+  import GPU 栈，顺手排除一个变量）；等待 300 → 600 s；失败 detail 从只有
+  log 尾巴改为 JSON `{status, runner, returncode, arch_ok, graph_ok,
+  checkpoint, data_stats, result_error_tail(800), log_tail(400), waited_s}`。
+  容器里失败的真实原因要靠这个 JSON 回传，拿到之前不按"二次导入"猜修。
+
+### Added
+
+- `cae_fit_common.ALLOWED_PARAMS["F"]` 新增 `truth_budget_seconds`（>0）、
+  `truth_substeps`（None 或 ≥1）。
+- `README.md` Install 段新增 "Skill install"：仓库根即 skill 目录，
+  `cae-advisor-mcp` 入口与 cwd 无关；程序化改写 skill 文件用 Python
+  `Path.write_text(encoding="utf-8")`，不要 PowerShell 管道（BOM /
+  `-NoNewline` 吞字符）。
+- 测试（`test_route_f.py`，29/29）：n=1600 热模型断言
+  `err(BDF2,S=4) < err(BE,S=64)/4` 且 `< err(BDF2,S=1)/4`；
+  `truth_substeps=4` → rule `explicit_parameter`、S=4、capped False、
+  `0.2 ≤ est/gap ≤ 5`、est > threshold/2 → veto "cannot resolve"、
+  `deployable=False`、effective == max + est、progress 末态 `fit_complete`；
+  `truth_budget_seconds=1e-9` → `StateSpaceError` 含 "truth budget" 和
+  "600 steps"；n=40 夹具检查改名 "budgeted BDF2 truth"。
+
+### Changed
+
+- 文档同步：`README.md` Route F 段；`HANDOFF.md` `metrics.projection` /
+  `train_metrics` 字段表；`references/G2_ROUTE_SELECTION.md`、
+  `G4_TRAINING_DISCIPLINE.md`（删掉 "Gershgorin bounds the BE substep size"）、
+  `CASE_STUDIES_EXTENDED.md`（S11 注明 186k MotorShaft 行是旧 implicit-Euler
+  真值测的、待重测，lesson 4 改写）；`cae_route_specs.py` Route F 文案；
+  `test_route_f.py` 两处把 fixture 真值说成 implicit Euler 的过期注释。
+
+### Not verified here
+
+- MotorShaft 186k 本体：本机没有该数据，"0.55 s/solve" 和 "BDF2 S=4 → 22 min"
+  是 opencode 在 n=10,000 热模型上测的常数外推，阶数不变但误差常数会不同。
+  需开发机用默认 timeout 跑一次，回传 `truth_seconds` / `truth_t_solve` /
+  `reference_error_estimate` / `effective_relative_l2`。
+- opencode 提的 "S=8 est ≤ 3e-7" 是 n=10,000、dt=0.01 的数字；本机 n=1600
+  夹具 dt 不同，不可硬套，所以测试断言的是 est/gap 比值而不是绝对值。
+- Docker 容器里 Route D MGN 失败的真实原因：本机没有 Docker，
+  `test_route_d_docker.py` 的 JSON detail 要等开发机回传。同时请把
+  `cae_docker_probe.py` 的输出块（`runtime{cgroup_cpu_quota, thread_pools}`
+  和镜像内栈版本）附进 TEST_REPORT.md。
+- MGN e2e 本机仍 SKIP（torch_scatter 残缺），由 CI `mgn-cpu` job 覆盖。
+
 ## v0.25.0 - 2026-12-22（opencode v0.24.1 九条清单：首用即撞的 3 个 bug、按字段的预检契约 v2、Route F 参考误差估算、CI 真跑 MGN）
 
 ### Fixed

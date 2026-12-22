@@ -234,12 +234,10 @@ def run(ctx):
     )
 
     # ---- Package-level inference: unit step on the live input reproduces
-    # the fitter's response (ZOH vs the implicit-Euler validation), the
-    # dead input changes nothing, and the time domain guard fires.
-    # Full validation horizon. The fitter's step_response uses implicit
-    # Euler, whose fast-mode discretisation error the fitter reports; that
-    # error must not be mistaken for package error, so the package is also
-    # compared against the exact-ZOH full-order response.
+    # the fitter's response (the truth here is exact ZOH, the scheme the
+    # package deploys), the dead input changes nothing, and the time domain
+    # guard fires.  The package is also compared against an independently
+    # computed exact-ZOH full-order response.
     steps = 600
     unit = [1.0] * (steps + 1)
     request = {"inputs": {"force": unit, "unused": [0.0] * (steps + 1)}}
@@ -256,9 +254,9 @@ def run(ctx):
         if reference_response is not None and predicted.size == reference_response.shape[0]
         else 1.0
     )
-    # Exact-ZOH reference from the full-order fixture: the fitter's
-    # step_response uses implicit Euler, whose fast-mode discretisation
-    # error (reported by the fitter) must not be mistaken for package error.
+    # Exact-ZOH reference from the full-order fixture, computed
+    # independently of the fitter so a regression in the fitter's own
+    # reference rollout cannot hide behind the same code path.
     fom_error = 1.0
     if package_dir.is_dir() and npz_file.is_file() and predicted.size == steps + 1:
         from scipy.linalg import expm  # noqa: PLC0415
@@ -729,8 +727,8 @@ def run(ctx):
     # clustered spectrum and ran for a quarter of an hour before giving up,
     # so the horizon fell back to Ritz values of an unstable candidate.  The
     # dominant poles now come from shift-invert, |p| from Gershgorin, the
-    # truth from backward-Euler substeps, and the ROM is compared with the
-    # exact ZOH response of the same FOM.
+    # truth from second-order BDF2 substeps sized by a wall-clock budget, and
+    # the ROM is compared with the exact ZOH response of the same FOM.
     n_h = 40
     a_h = sp.diags([np.ones(n_h - 1), -2 * np.ones(n_h), np.ones(n_h - 1)],
                    [-1, 0, 1], format="csr")
@@ -764,33 +762,155 @@ def run(ctx):
         exact_h = projection.zoh_step_response(fom.A, fom.B, fom.C, fom.D, heat_dt, heat_steps)
         heat_true = projection.relative_l2(heat_arrays["step_response"], exact_h)
         heat_gap = projection.relative_l2(heat_arrays["fom_step_response"], exact_h)
-    # v0.25 item 8: the reference's own BE-substep error is estimated by
+    # v0.25 item 8 / v0.25.1: the reference's own BDF2 error is estimated by
     # repeating the same rollout on the selected ROM against its exact ZOH.
     # On this fixture the estimate must land within a factor of a few of the
     # true FOM gap, and the capped reference must be surfaced as a warning.
     heat_estimate = heat_projection.get("reference_error_estimate")
     heat_warnings = [str(item) for item in heat_model.get("warnings") or []]
-    check("route F sizes a large sparse FOM from shift-invert poles and a BE-substep truth",
+    heat_validation = heat_model.get("validation") or {}
+    check("route F sizes a large sparse FOM from shift-invert poles and a budgeted BDF2 truth",
           not heat_error
           and isinstance(heat_model.get("selected_deployable"), bool)
           and heat_projection.get("poles_source") == "arpack_shift_invert_near_imaginary_axis"
           and heat_projection.get("fastest_pole_source") == "gershgorin_bound_plus_dominant_poles"
           and abs(float(heat_projection.get("horizon", 0.0)) * slowest - 6.0) < 1e-6
-          and heat_projection.get("reference_discretization") == "implicit_euler_substeps"
+          and heat_projection.get("reference_discretization") == "bdf2_substeps"
           and int(heat_projection.get("truth_substeps_per_sample") or 0) >= 1
           and heat_projection.get("truth_substeps_capped") is True
+          and heat_projection.get("truth_substeps_rule") == "wall_clock_budget"
+          and float(heat_projection.get("truth_budget_seconds") or 0.0) == 900.0
+          and isinstance(heat_projection.get("truth_t_solve"), float)
+          and heat_projection.get("truth_budget_exceeded") is False
           and heat_true is not None and heat_gap is not None
           and heat_gap < 1e-3
           and heat_estimate is not None and heat_gap > 0.0
           and 0.2 <= float(heat_estimate) / heat_gap <= 5.0
+          and float(heat_estimate) <= 5e-6
           and any("validation reference capped" in item for item in heat_warnings)
-          and float(heat_model.get("validation", {}).get("relative_l2") or 0.0)
+          and abs(float(heat_validation.get("effective_relative_l2") or -1.0)
+                  - (float(heat_validation.get("max_rel_l2") or 0.0) + float(heat_estimate))) < 1e-12
+          and float(heat_validation.get("relative_l2") or 0.0)
           <= 3.0 * max(heat_true, 1e-12),
           heat_error or json.dumps({
               "deployable": heat_model.get("selected_deployable"),
               "horizon": heat_projection.get("horizon"),
-              "reported": (heat_model.get("validation") or {}).get("relative_l2"),
+              "reported": heat_validation.get("relative_l2"),
               "true": heat_true, "truth_gap": heat_gap, "estimate": heat_estimate,
               "warnings": heat_warnings,
               "substeps": heat_projection.get("truth_substeps_per_sample"),
+              "rule": heat_projection.get("truth_substeps_rule"),
               "seconds": (heat_model.get("train_metrics") or {}).get("total_seconds")})[:400])
+
+    # ---- v0.25.1: first-order BE cannot reach 1e-4 on a large FOM at any
+    # affordable substep count, so the reference is now second-order BDF2
+    # (two BE half steps to start) at the same cost per substep.  On a
+    # 1600-state 2D heat model, 4 BDF2 substeps must beat 64 BE substeps by
+    # more than the 4x margin the order difference predicts.
+    side = 40
+    n_2d = side * side
+    lap_1d = sp.diags([np.ones(side - 1), -2 * np.ones(side), np.ones(side - 1)],
+                      [-1, 0, 1], format="csr")
+    eye_side = sp.identity(side, format="csr")
+    lap_2d = (sp.kron(eye_side, lap_1d) + sp.kron(lap_1d, eye_side)).tocsr()
+    b_2d = np.zeros((n_2d, 1))
+    b_2d[0, 0] = 1.0
+    c_2d = np.zeros((2, n_2d))
+    c_2d[0, 0] = 1.0
+    c_2d[1, :] = 1.0 / n_2d
+    d_2d = np.zeros((2, 1))
+    dt_2d, steps_2d = 0.01, 600
+    exact_2d = projection.zoh_step_response(lap_2d, b_2d, c_2d, d_2d, dt_2d, steps_2d)
+    be_64 = projection.relative_l2(
+        projection.step_response(lap_2d, b_2d, c_2d, d_2d, dt_2d, steps_2d, 4,
+                                 substeps=64, scheme="backward_euler"),
+        exact_2d,
+    )
+    bdf2_4 = projection.relative_l2(
+        projection.step_response(lap_2d, b_2d, c_2d, d_2d, dt_2d, steps_2d, 4,
+                                 substeps=4, scheme="bdf2"),
+        exact_2d,
+    )
+    bdf2_1 = projection.relative_l2(
+        projection.step_response(lap_2d, b_2d, c_2d, d_2d, dt_2d, steps_2d, 4,
+                                 substeps=1, scheme="bdf2"),
+        exact_2d,
+    )
+    check("route F BDF2 reference beats backward Euler by more than its order on a 1600-state FOM",
+          bdf2_4 < be_64 / 4.0 and bdf2_4 < bdf2_1 / 4.0 and bdf2_4 > 0.0,
+          json.dumps({"bdf2_s1": bdf2_1, "bdf2_s4": bdf2_4, "be_s64": be_64}))
+
+    # The same model through fit(): an explicit truth_substeps pins the
+    # count (rule explicit_parameter), the ROM-based estimate must track the
+    # true FOM gap, and an estimate that cannot resolve the threshold must
+    # veto deployment even though the fit itself succeeded.
+    heat2d_path = work / "heat2d_1600.npz"
+    payload_2d: dict = {"B": b_2d, "C": c_2d, "D": d_2d}
+    for name, value in save_npz_keys("csr", lap_2d).items():
+        payload_2d[f"A_{name}"] = value
+    np.savez(heat2d_path, **payload_2d)
+    heat2d_error = ""
+    heat2d_model: dict = {}
+    heat2d_arrays: dict = {}
+    progress_path = work / "progress_2d" / "progress.json"
+    try:
+        heat2d_fit = projection.fit(
+            heat2d_path, projection.parse_params(
+                "orders=4,8;irka_dense_limit=4;truth_substeps=4"),
+            progress_path=progress_path,
+        )
+        heat2d_model = heat2d_fit["model"]
+        heat2d_arrays = heat2d_fit["arrays"]
+    except Exception as exc:  # noqa: BLE001
+        heat2d_error = f"{type(exc).__name__}: {exc}"
+    heat2d_projection = heat2d_model.get("projection") or {}
+    heat2d_gap = heat2d_estimate = None
+    if heat2d_arrays:
+        fom_2d = state_space.standardize(state_space.load_state_space(heat2d_path))
+        exact_fit = projection.zoh_step_response(
+            fom_2d.A, fom_2d.B, fom_2d.C, fom_2d.D,
+            float(heat2d_projection["dt"]), int(heat2d_projection["steps"]),
+        )
+        heat2d_gap = projection.relative_l2(heat2d_arrays["fom_step_response"], exact_fit)
+        heat2d_estimate = heat2d_projection.get("reference_error_estimate")
+    heat2d_vetoes = [str(item) for item in heat2d_model.get("deployable_vetoes") or []]
+    heat2d_validation = heat2d_model.get("validation") or {}
+    progress_payload = {}
+    if progress_path.is_file():
+        progress_payload = json.loads(progress_path.read_text(encoding="utf8"))
+    check("route F explicit truth_substeps reports its rule, tracks the FOM gap and vetoes an unresolved threshold",
+          not heat2d_error
+          and heat2d_projection.get("reference_discretization") == "bdf2_substeps"
+          and heat2d_projection.get("truth_substeps_rule") == "explicit_parameter"
+          and int(heat2d_projection.get("truth_substeps_per_sample") or 0) == 4
+          and heat2d_projection.get("truth_substeps_capped") is False
+          and heat2d_gap is not None and heat2d_estimate is not None
+          and 0.2 <= float(heat2d_estimate) / heat2d_gap <= 5.0
+          and float(heat2d_estimate) > 0.5e-4
+          and heat2d_model.get("selected_deployable") is False
+          and any("cannot resolve" in item for item in heat2d_vetoes)
+          and abs(float(heat2d_validation.get("effective_relative_l2") or -1.0)
+                  - (float(heat2d_validation.get("max_rel_l2") or 0.0) + float(heat2d_estimate))) < 1e-12
+          and progress_payload.get("phase") == "fit_complete"
+          and progress_payload.get("selected_order") == heat2d_model.get("selected_order"),
+          heat2d_error or json.dumps({
+              "rule": heat2d_projection.get("truth_substeps_rule"),
+              "substeps": heat2d_projection.get("truth_substeps_per_sample"),
+              "gap": heat2d_gap, "estimate": heat2d_estimate,
+              "vetoes": heat2d_vetoes, "deployable": heat2d_model.get("selected_deployable"),
+              "effective": heat2d_validation.get("effective_relative_l2"),
+              "max_rel_l2": heat2d_validation.get("max_rel_l2"),
+              "progress": progress_payload.get("phase")})[:400])
+
+    # A truth budget that cannot afford a single substep must fail before
+    # the rollout starts, with the numbers in the message.
+    precheck_error = ""
+    try:
+        projection.fit(heat2d_path, projection.parse_params(
+            "orders=4,8;irka_dense_limit=4;truth_budget_seconds=1e-9"))
+    except Exception as exc:  # noqa: BLE001
+        precheck_error = f"{type(exc).__name__}: {exc}"
+    check("route F refuses a truth budget that cannot afford one BDF2 substep",
+          precheck_error.startswith("StateSpaceError") and "truth budget" in precheck_error
+          and "600 steps" in precheck_error,
+          precheck_error or "fit returned without raising")

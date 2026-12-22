@@ -182,11 +182,11 @@ Return keys added on top of the shared fit payload (`status`, `route`,
 | Key | Meaning |
 |---|---|
 | `metrics.order_scan` | every candidate: `order`, `method`, `stable`, `max_rel_l2`, `mean_rel_l2`, `seconds`, `spectral_abscissa`, optional `error` / `irka` (`converged`, `iterations`, `conv_crit_last`, `reduced_e_condition_number`) |
-| `metrics.projection` | `shifts`, `shift_rule`, `horizon`, `steps`, `dt`, `horizon_rule`, `poles_source`, `steps_requested`, `dt_rule`, `samples_per_fastest_period`, `steps_capped`, `fastest_pole_source`, `reference_discretization` (`exact_zoh_expm` / `implicit_euler_substeps`), `truth`, `truth_substeps_per_sample`, `truth_substeps_capped`, `orders_dropped`, `deployable_vetoes`, `stage_order` |
+| `metrics.projection` | `shifts`, `shift_rule`, `horizon`, `steps`, `dt`, `horizon_rule`, `poles_source`, `steps_requested`, `dt_rule`, `samples_per_fastest_period`, `steps_capped`, `fastest_pole_source`, `reference_discretization` (`exact_zoh_expm` / `bdf2_substeps`), `truth`, `truth_substeps_per_sample`, `truth_substeps_rule` (`exact_reference` / `wall_clock_budget` / `explicit_parameter`), `truth_substeps_capped`, `truth_budget_seconds`, `truth_t_solve`, `truth_t_factor`, `truth_budget_exceeded`, `truth_seconds`, `reference_error_estimate`, `orders_dropped`, `deployable_vetoes`, `stage_order` |
 | `metrics.official_comparison` | `status` (`compared` / `no_vendor_baseline` / `missing`), `vendors[]` (name, order, `simulated`, `max_rel_l2`, nominal fidelity) and `best_max_rel_l2` |
 | `metrics.dead_inputs` | zero columns of `B`; `channels[]` marks them `dead_input: true`, `selected_order: 0` |
 | `metrics.fom` | full order, input/output counts, sparsity, `E_form`, standardization |
-| `metrics.train_metrics` | `implicit_euler_deviates_from_package_by`, `dt_times_max_abs_pole`, `validation_scheme`, `candidates`, `failed_candidates`, `total_seconds` |
+| `metrics.train_metrics` | `implicit_euler_deviates_from_package_by`, `dt_times_max_abs_pole`, `validation_scheme`, `validation_rel_l2`, `validation_effective_relative_l2`, `reference_error_estimate`, `truth_substeps_per_sample`, `truth_substeps_rule`, `truth_budget_seconds`, `truth_seconds`, `deployable_threshold`, `candidates`, `failed_candidates`, `total_seconds` |
 | `deployables` | `LTI_ROM.mo` copied into `package/model/` |
 
 The packaged `domain_guard` is `time_domain_only`: the ROM reproduces the
@@ -194,8 +194,19 @@ unit-step response on `[0, horizon]`; no amplitude range was sampled, so
 amplitude linearity is the caller's check. `validation` is the selected
 candidate's exact-ZOH rollout against `reference_discretization` on the
 full-order model (`exact_zoh_expm` up to 1000 states, otherwise
-`implicit_euler_substeps`); when the fallback reference is used,
-`implicit_euler_deviates_from_package_by` is a deployability veto.
+`bdf2_substeps`: second-order BDF2 on `dt / truth_substeps_per_sample`,
+started by two backward-Euler half steps, one sparse solve per substep).
+`effective_relative_l2 = max_rel_l2 + reference_error_estimate` is the
+number the deployable threshold is compared against; the estimate is the
+same BDF2 rollout on the selected ROM versus its exact ZOH, and it is a
+veto when it exceeds half the threshold or could not be computed.
+`deployable_vetoes` therefore comes from `samples_per_fastest_period < 10`
+or from the reference estimate; `implicit_euler_deviates_from_package_by`
+is informational only (it describes a Modelica integrator that defaults to
+implicit Euler). `fit_model.json` is written next to `progress.json`,
+whose last `phase` is one of `load` / `basis` / `truth` / `rollout` /
+`fit_complete` / `export` / `done` / `failed`; `run_fitter` attaches it to
+the error payload when the fitter is killed by the timeout.
 
 ## Release hygiene
 
