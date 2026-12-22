@@ -43,7 +43,8 @@ if args[:1] == ["version"]:
     print("24.0.7")
     sys.exit(0)
 if args[:1] == ["images"]:
-    print("nvcr.io/nvidia/physicsnemo/physicsnemo:26.03")
+    if not (state / "no_image").exists():
+        print("nvcr.io/nvidia/physicsnemo/physicsnemo:26.03")
     print("<none>:<none>")
     print("alpine:latest")
     sys.exit(0)
@@ -437,10 +438,20 @@ def run(ctx):
         real_feasibility = cae_runtime.route_feasibility
 
         def _no_native(refresh_docker: bool = False) -> dict[str, Any]:
+            # What route_feasibility would return on a machine without the
+            # native stack: execution_mode follows the image, not the
+            # (complete) stack of the machine running the tests.
             routes = dict(real_feasibility(refresh_docker=refresh_docker))
+            route_d_status = routes["D"]
             routes["D"] = {
-                **routes["D"], "feasible_native": False,
+                **route_d_status, "feasible_native": False,
                 "missing_min": ["torch", "physicsnemo"],
+                "execution_mode": (
+                    "docker"
+                    if route_d_status.get("feasible_via_docker")
+                    and route_d_status["docker"].get("image_present")
+                    else None
+                ),
             }
             return routes
 
@@ -454,6 +465,45 @@ def run(ctx):
               and "running inside Docker image" in note
               and "torch" in note and "physicsnemo:26.03" in note,
               json.dumps({"mode": mode, "note": note}))
+
+        # Daemon reachable but the image is not pulled: auto must stay
+        # native (no implicit multi-GB download) and say how to proceed.
+        (fake.state / "no_image").write_text("", encoding="utf8")
+        cae_docker.reset_cache()
+        try:
+            no_image_docker = cae_docker.docker_status()
+            no_image_feasibility = _no_native(refresh_docker=True)["D"]
+            cae_runtime.route_feasibility = _no_native
+            try:
+                mode, info, note = route_d._select_runner("auto")
+            finally:
+                cae_runtime.route_feasibility = real_feasibility
+            note_text = mcp_mod._docker_note({"D": no_image_feasibility})
+            check(
+                "runner='auto' never pulls: a reachable daemon without the "
+                "image stays native",
+                no_image_docker.get("status") == "ok"
+                and no_image_docker.get("image_present") is False
+                and no_image_feasibility.get("feasible") is True
+                and no_image_feasibility.get("feasible_native") is False
+                and no_image_feasibility.get("feasible_via_docker") is True
+                and no_image_feasibility.get("execution_mode") is None
+                and no_image_feasibility.get("docker", {}).get("image_present")
+                is False
+                and mode == "native" and info is None
+                and "not pulled" in note
+                and no_image_docker["pull_command"] in note
+                and "runner='docker'" in note
+                and "not pulled" in note_text
+                and no_image_docker["pull_command"] in note_text,
+                json.dumps({
+                    "docker": no_image_docker,
+                    "feasibility": no_image_feasibility,
+                    "auto": [mode, note], "note": note_text,
+                })[:700])
+        finally:
+            (fake.state / "no_image").unlink(missing_ok=True)
+            cae_docker.reset_cache()
 
         slow_entry = work / "docker_slow_entry.py"
         slow_entry.write_text(test_route_d.SLOW_ENTRY, encoding="utf8")

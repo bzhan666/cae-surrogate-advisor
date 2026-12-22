@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.24.1 - 2026-12-22（`runner="auto"` 不再隐式拉取镜像；Route D smoke 不再因首个作业失败而中止）
+
+### Fixed
+
+- v0.24.0 的 CI（11 个 job）全部挂在 Smoke suite，根因是 `run_training(runner="auto")`
+  的回退规则："原生栈不完整 + Docker daemon 可达"就走 Docker。GitHub 的 ubuntu 和
+  windows runner 都自带 Docker 但没有 PhysicsNeMo 镜像，于是 `auto` 对每个测试作业
+  隐式执行 `docker run` 去拉多 GB 镜像：ubuntu 上拉取挂住直到测试 30 s 超时，Windows
+  上 `docker run` 立刻失败且不写 `result.json`，随后 `test_route_d.py` 末尾无条件读
+  `result.json` 抛 `FileNotFoundError`，整个套件中止。这也是设计问题：`auto` 不该在
+  调用方不知情时触发大流量下载。现在 `auto` 只在 daemon 可达 **且镜像已在本地**时
+  走 Docker；daemon 可达但镜像缺失时保持原生启动（`train.log` 带出真实的 import
+  错误），note 写明 `docker pull ...` 和显式 `runner="docker"` 两条路；`runner="docker"`
+  仍是允许隐式拉取的显式路径。
+- `route_feasibility["D"].execution_mode` 与 `auto` 的实际行为对齐：原生可行 →
+  `native`；否则 daemon 可达且镜像已在本地 → `docker`；否则 `None`。
+  `feasible_via_docker` 仍表示 daemon 可达（拉镜像即可用），`feasible` 不变。
+  `env_probe.docker_note`、`plan_training` 的 `reason` / `gaps` / `docker_needed`
+  同步：镜像未拉取时明确写出拉取命令和 `runner="docker"`，不再提示 "pull first"
+  却又声称 `auto` 会走 Docker。
+- `test_route_d.py`：首个 Route D 作业失败时记录一条带 `train.log` 尾部的 FAIL 并
+  结束该模块，后续模块继续运行；此前会在复制作业 / 读 `result.json` 时抛异常，
+  整个 smoke 套件中止且看不到失败原因。
+- 新增测试 `runner='auto' never pulls`：假 Docker 以 `state/no_image` 标记模拟
+  "daemon 可达、镜像缺失"，断言 `auto` 保持 native、note 含拉取命令、
+  `execution_mode` 为 `None`、`feasible_via_docker` 为 `True`。
+- `SKILL.md` 的 `version` 从 0.23.0 补同步到 0.24.1（v0.24.0 漏改）。
+
 ## v0.24.0 - 2026-12-22（Route D Docker 执行路径 + 内置 MGN 模板 + time_index=all 预检）
 
 ### Added

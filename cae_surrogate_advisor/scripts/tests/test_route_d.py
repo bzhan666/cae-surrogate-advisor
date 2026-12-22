@@ -150,6 +150,19 @@ def run(ctx):
           and state.get("returncode") is None
           and state.get("result", {}).get("deployable") is True,
           json.dumps(state.get("result", {}))[:200])
+    # Everything below copies this job or reads its result.json.  A failed
+    # first run must show train.log and stop this module, not crash the
+    # whole suite on a missing file.
+    if state.get("status") not in ("completed", "not_deployable") \
+            or not (route_d_dir / "result.json").is_file():
+        log_path = route_d_dir / "train.log"
+        log_tail = (
+            log_path.read_text(errors="replace")[-1500:]
+            if log_path.is_file() else "<no train.log>"
+        )
+        check("route d first job writes result.json (later checks need it)",
+              False, json.dumps(state)[:600] + " | " + log_tail)
+        return
     rerun = route_d.run_training(str(route_d_dir))
     check("route d run_training explains how to rerun a finished job",
           rerun.get("status") in ("completed", "not_deployable")

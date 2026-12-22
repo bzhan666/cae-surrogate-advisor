@@ -80,8 +80,11 @@ start a process.
    at `/work`, data read-only at `/data`) and starts the PhysicsNeMo image
    `nvcr.io/nvidia/physicsnemo/physicsnemo:26.03` with the same detach rules;
    `auto` keeps the native stack when it is complete and falls back to the
-   image otherwise. `job.json` records the chosen `runner` (image, container,
-   gpus). `import_fit_result` and `cancel_training` follow the recorded mode.
+   image otherwise - but only when the image is already pulled; `auto` never
+   downloads it (a reachable daemon without the image starts natively and the
+   note names `docker pull ...`; `runner="docker"` is the explicit pull path).
+   `job.json` records the chosen `runner` (image, container, gpus).
+   `import_fit_result` and `cancel_training` follow the recorded mode.
    A job left `running` by a dead process is finalized and restarted in the
    same call. `wait=True` blocks up to `timeout` seconds and does not kill
    the job on expiry.

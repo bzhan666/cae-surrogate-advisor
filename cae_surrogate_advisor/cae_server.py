@@ -237,12 +237,8 @@ def _docker_note(routes: dict) -> str:
             "is an alternative"
         )
     if mode == "docker":
-        pull = (
-            "" if status["docker"].get("image_present")
-            else f" (pull first: {status['docker']['pull_command']})"
-        )
         return (
-            f"route {route} runs in Docker image {image}{pull}; the native "
+            f"route {route} runs in Docker image {image}; the native "
             "PhysicsNeMo stack is not installed"
         )
     docker_status = status["docker"].get("status")
@@ -250,6 +246,15 @@ def _docker_note(routes: dict) -> str:
         why = "the docker CLI was not found on PATH"
     elif docker_status == "error":
         why = f"the docker daemon is not reachable ({status['docker'].get('error')})"
+    elif status.get("feasible_via_docker"):
+        missing = ", ".join(status.get("missing_min") or []) or "the native stack"
+        return (
+            f"route {route} has no ready mode here: {missing} missing and "
+            f"Docker image {image} is not pulled - run "
+            f"\"{status['docker'].get('pull_command')}\" then call "
+            "run_training(runner='auto'), or pass runner='docker' to pull as "
+            "part of the job"
+        )
     else:
         why = f"docker status is {docker_status}"
     missing = ", ".join(status.get("missing_min") or []) or "the native stack"

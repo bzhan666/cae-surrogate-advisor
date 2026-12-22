@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-  version: 0.23.0
+version: 0.24.1
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -64,8 +64,9 @@ sample folders, `"mgn"` for MeshGraphNet over a k-NN point graph); without
 either `run_training` refuses the job and `gaps` says so.
 `route_feasibility["D"]` reports `feasible_native` and `feasible_via_docker`:
 Route D is runnable when the native PhysicsNeMo stack is installed **or** the
-Docker daemon answers with the PhysicsNeMo image, and
-`run_training(runner="auto")` picks one. With `params="time_index=all"` every
+Docker daemon answers; `execution_mode` is `docker` only when the image is
+already pulled, because `run_training(runner="auto")` never downloads it -
+pass `runner="docker"` to pull as part of the job. With `params="time_index=all"` every
 VTP sample must share the same time steps and point count; the scaffold
 refuses the job and names the samples that differ.
 Route F takes a state-space input instead of a dataset directory: a `.mat`
@@ -128,7 +129,8 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
   subprocess fitter and export immediately. Route D is an explicit
   asynchronous job: `scaffold_training` -> `run_training` -> `job_status` ->
   `import_fit_result` (`run_training(runner="auto")` uses the native stack or
-  the PhysicsNeMo Docker image); Route F runs the projection fitter on a state-space
+  an already-pulled PhysicsNeMo Docker image, never pulls; `runner="docker"`
+  may); Route F runs the projection fitter on a state-space
   input (`.mat` / `.npz` / `.red`). Without `output`, a successful
   fit is kept in a temp directory and flagged `cleanup: "caller"`; the caller
   decides whether to keep or remove it.

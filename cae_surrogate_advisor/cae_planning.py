@@ -579,11 +579,15 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                     reason += (
                         f"; the native stack is not installed - run_training("
                         f"runner='docker') uses image {docker['image']}"
-                        + (
-                            ""
-                            if docker.get("image_present")
-                            else f" (pull first: {docker['pull_command']})"
-                        )
+                    )
+                elif availability.get("feasible_via_docker"):
+                    docker = availability["docker"]
+                    reason += (
+                        f"; the native stack is not installed and Docker image "
+                        f"{docker['image']} is not pulled - run "
+                        f"\"{docker['pull_command']}\" then run_training("
+                        "runner='auto'), or pass runner='docker' to pull as "
+                        "part of the job"
                     )
                 matched: dict[str, Any] = {
                     "route": route,
@@ -826,8 +830,9 @@ def plan_training_impl(
             "note": (
                 "scaffold writes config.json/train.py/job.json; run_training "
                 "starts the async job natively or in the PhysicsNeMo container "
-                "(runner='auto' picks docker when the native stack is "
-                "missing) and import_fit_result packages the checkpoint as "
+                "(runner='auto' picks docker when the native stack is missing "
+                "and the image is already pulled; it never pulls - "
+                "runner='docker' does) and import_fit_result packages the checkpoint as "
                 "a neural_operator package with the same runner"
             ),
         }
@@ -873,11 +878,17 @@ def plan_training_impl(
             "native stack missing ("
             + ", ".join(availability["missing_min"])
             + f"); run_training(runner='docker') uses image {docker['image']}"
-            + (
-                ""
-                if docker.get("image_present")
-                else f" - pull it first: {docker['pull_command']}"
-            )
+            + "; to run natively instead: "
+            + "; ".join(availability["install_commands"])
+        )
+    elif availability.get("feasible_via_docker"):
+        docker = availability["docker"]
+        gaps.append(
+            "native stack missing ("
+            + ", ".join(availability["missing_min"])
+            + f") and Docker image {docker['image']} is not pulled - run "
+            + f"\"{docker['pull_command']}\" then run_training(runner='auto'), "
+            + "or pass runner='docker' to pull as part of the job"
             + "; to run natively instead: "
             + "; ".join(availability["install_commands"])
         )
@@ -886,7 +897,10 @@ def plan_training_impl(
             "install route dependencies: "
             + "; ".join(availability["install_commands"])
         )
-    if availability["primary_missing"] and availability.get("execution_mode") != "docker":
+    if (
+        availability["primary_missing"]
+        and not availability.get("feasible_via_docker")
+    ):
         gaps.append(
             "primary open-source stack missing ("
             + ", ".join(availability["primary_missing"])
@@ -969,7 +983,8 @@ def plan_training_impl(
         "execution_mode": availability.get("execution_mode"),
         "docker_needed": bool(
             ROUTE_LIBRARIES_DETAIL[route]["docker_needed"]
-            and availability.get("execution_mode") == "docker"
+            and availability.get("feasible_via_docker")
+            and not availability.get("feasible_native")
         ),
         "acceptance_checklist": acceptance_checklist(route),
         "gaps": gaps,

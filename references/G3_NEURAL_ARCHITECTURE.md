@@ -106,7 +106,8 @@ must deliver.
      non-deployable
 3. `run_training(job_dir, runner="auto")` starts `train.py` as a detached
    subprocess, natively or inside the PhysicsNeMo Docker image when the native
-   stack is missing;
+   stack is missing and the image is already pulled (`auto` never pulls;
+   `runner="docker"` does);
    `job_status(job_dir)` polls liveness and a log tail; the generated runner
    writes `result.json` with `completed`, `not_deployable` or `error`.
 4. `import_fit_result(job_dir, output)` packages the checkpoint as a

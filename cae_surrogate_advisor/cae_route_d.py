@@ -23,7 +23,9 @@ Execution mode
 ``run_training(runner=...)`` picks where ``train.py`` runs: natively with the
 server interpreter, or inside the PhysicsNeMo container image through the
 local Docker daemon.  ``auto`` prefers the native stack and falls back to
-Docker when it is incomplete.  Docker jobs mount the job directory at
+Docker when it is incomplete *and the image is already present locally*;
+``auto`` never pulls a multi-GB image behind the caller's back (pass
+``runner="docker"`` for that).  Docker jobs mount the job directory at
 ``/work`` and the data directory read-only at ``/data``; the pid in job.json
 is the Docker CLI, and ``cancel_training`` stops the container by name first.
 """
@@ -313,7 +315,8 @@ instead of editing config.json or train.py.
 
 or through MCP: run_training -> job_status -> import_fit_result
 (runner="native" | "docker" | "auto"; auto picks Docker when the native
-PhysicsNeMo stack is missing and a Docker daemon is reachable).
+PhysicsNeMo stack is missing, a Docker daemon is reachable and the image is
+already pulled; it never pulls the image itself - runner="docker" does).
 Use cancel_training to stop a running job.
 
 In Docker the job directory is mounted at /work and the data directory
@@ -946,8 +949,11 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
     """Resolve ``runner`` against the native stack and Docker.
 
     Returns ``(mode, docker_status_or_None, note)``.  ``auto`` never refuses
-    to start: without Docker it runs natively and lets train.log carry the
-    import error, so the user sees the real failure once.
+    to start and never pulls an image: Docker is used only when the image is
+    already local.  A reachable daemon without the image keeps the native
+    path (train.log then carries the real import error) and the note names
+    the pull command, so the user decides about the download.  ``docker`` is
+    the explicit request and may pull.
     """
     if runner == "native":
         return "native", None, ""
@@ -958,16 +964,21 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
     missing = ", ".join(feasibility.get("missing_min") or []) or "unknown packages"
     if feasibility.get("feasible_native"):
         return "native", None, ""
-    if docker["status"] == "ok":
-        image = docker["recommended_image"]
-        pull = (
-            "" if docker.get("image_present")
-            else f"; {docker['pull_command']} runs first when the image is absent"
-        )
+    image = docker["recommended_image"]
+    if docker["status"] == "ok" and docker.get("image_present"):
         return (
             "docker", docker,
             f"native Route D stack is incomplete ({missing}); running inside "
-            f"Docker image {image}{pull}",
+            f"Docker image {image}",
+        )
+    if docker["status"] == "ok":
+        return (
+            "native", None,
+            f"native Route D stack is incomplete ({missing}); Docker is "
+            f"reachable but image {image} is not pulled, so runner='auto' "
+            "stays native instead of downloading it - run "
+            f"\"{docker['pull_command']}\" and retry, or pass "
+            "runner='docker' to pull as part of the job",
         )
     return (
         "native", None,
@@ -1044,9 +1055,10 @@ def run_training(
 
     ``runner``: ``native`` runs train.py with this interpreter, ``docker``
     runs it inside the PhysicsNeMo image, ``auto`` prefers the native stack
-    and falls back to Docker when that stack is incomplete.  ``docker_gpus``
-    is passed to ``docker run --gpus`` verbatim (``all``, ``0``,
-    ``device=0,1``) or ``none`` for CPU-only.
+    and falls back to Docker when that stack is incomplete and the image is
+    already present locally; ``auto`` never pulls the image, ``docker`` may.
+    ``docker_gpus`` is passed to ``docker run --gpus`` verbatim (``all``,
+    ``0``, ``device=0,1``) or ``none`` for CPU-only.
     """
     if timeout < 1:
         return _error("timeout must be at least 1 second")

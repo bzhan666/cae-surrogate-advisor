@@ -43,9 +43,12 @@ starts `docker run --rm --name <container> [--gpus ...] --ipc=host -v ...
 rules; the recorded pid is the Docker CLI, and `job.json.runner` carries
 `{mode, image, gpus, container, executable, config}`. `auto` keeps the native
 stack when `route_feasibility["D"].feasible_native` is true, otherwise uses
-the image when the daemon answers, otherwise still starts natively so
-`train.log` shows the real import error. `runner="docker"` without a usable
-daemon is an error with `docker.install_hint`. The thread caps in the
+the image only when the daemon answers *and* the image is already local
+(`route_feasibility["D"].execution_mode == "docker"`); a reachable daemon
+without the image never triggers a pull under `auto` - the job starts
+natively so `train.log` shows the real import error and the note names the
+pull command. `runner="docker"` is the explicit path that may pull. Without a
+usable daemon it is an error with `docker.install_hint`. The thread caps in the
 generated `train.py` read the cgroup quota (`cpu.max`, v1 `cfs_quota_us`) or
 the affinity mask and leave the libraries alone when neither is visible.
 
