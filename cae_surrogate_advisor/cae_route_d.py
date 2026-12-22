@@ -62,6 +62,19 @@ Architecture = Literal[
 ]
 Runner = Literal["auto", "native", "docker"]
 
+# pip distribution names.  PhysicsNeMo ships as ``nvidia-physicsnemo`` (the
+# import name stays ``physicsnemo``); ``pip install physicsnemo`` is not the
+# 2.x package.  torch-scatter has no PyPI wheels for current torch builds:
+# it must come from the PyG index matching the installed torch, see
+# PYG_WHEEL_INDEX_NOTE.
+NEMO_REQUIREMENT = "nvidia-physicsnemo>=2.0"
+PYG_WHEEL_INDEX_NOTE = (
+    "# torch-scatter / torch-sparse wheels are built per torch version; pip "
+    "only builds them from source without this index:\n"
+    "#   pip install torch-scatter -f "
+    "https://data.pyg.org/whl/torch-<torch-version>+<cpu|cu124>.html\n"
+)
+
 # Architectures with a self-contained template; scaffolded as entry_<name>.py.
 BUILTIN_TEMPLATES = {
     "geotransolver_crash": "geotransolver_crash.py",
@@ -69,11 +82,11 @@ BUILTIN_TEMPLATES = {
 }
 BUILTIN_REQUIREMENTS = {
     "geotransolver_crash": (
-        "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
+        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\npyvista>=0.43\n"
     ),
     "mgn": (
-        "torch>=2.0\nnumpy>=1.24\nphysicsnemo>=2.0\npyvista>=0.43\n"
-        "torch_geometric>=2.4\ntorch_scatter\n"
+        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\npyvista>=0.43\n"
+        f"torch-geometric>=2.4\n{PYG_WHEEL_INDEX_NOTE}torch-scatter>=2.1\n"
     ),
 }
 
@@ -89,7 +102,9 @@ ARCHITECTURE_GUIDANCE: dict[str, str] = {
         "Built-in executable template: MeshGraphNets-style local message "
         "passing over a k-NN graph of the sample points; for unstructured "
         "near-field stress and wall quantities. Needs torch_geometric + "
-        "torch_scatter (present in the PhysicsNeMo container image)."
+        "torch_scatter (present in the PhysicsNeMo container image); on a "
+        "native stack install nvidia-physicsnemo, torch-geometric and "
+        "torch-scatter from the PyG wheel index for the running torch."
     ),
     "transolver": "Global attention for long-range coupling and integrated loads.",
     "bsms_mgn": "Multiscale message passing when local and global features both matter.",
@@ -614,12 +629,14 @@ def _resolve_entrypoint(data_root: Path, value: str) -> tuple[str, bool]:
     )
 
 
-def _precheck_timestamps(data_root: Path, parsed: dict) -> dict | None:
+def _precheck_timestamps(data_root: Path, parsed: dict, timeout: int) -> dict | None:
     """When ``time_index="all"``, verify every sample has the same steps.
 
     Runs ``route_d_precheck.py`` in a subprocess (pyvista only, no torch).
     Returns None when the check does not apply, otherwise the precheck
-    contract: ``status`` is ``ok``, ``inconsistent`` or ``unavailable``.
+    contract: ``status`` is ``ok``, ``inconsistent``, ``unavailable`` or
+    ``unsupported``.  ``timeout`` bounds the scan; crash-sized sample sets
+    are read from the XML tags (~1 GB/s), so it only matters on slow disks.
     """
     if str(parsed.get("time_index", "")).strip().lower() != "all":
         return None
@@ -631,7 +648,7 @@ def _precheck_timestamps(data_root: Path, parsed: dict) -> dict | None:
                 sys.executable, str(script),
                 "--data-dir", str(data_root), "--json-out", str(result_json),
             ],
-            timeout=900,
+            timeout=timeout,
         )
         try:
             structured = read_result(result_json)
@@ -664,6 +681,22 @@ def _describe_time_mismatch(precheck: dict) -> str:
         )
     if len(rows) > 4:
         parts.append(f"(+{len(rows) - 4} more samples)")
+    fields = precheck.get("field_inconsistent") or []
+    for row in fields[:6]:
+        missing = ", ".join(f"{float(v):g}" for v in row.get("missing") or [])
+        extra = ", ".join(f"{float(v):g}" for v in row.get("extra") or [])
+        kind = str(row.get("kind") or "")
+        if kind == "field_absent":
+            field_detail = "field absent (missing the whole field)"
+        elif kind == "extra_field":
+            field_detail = "field not in the reference sample"
+        elif kind == "extra_step":
+            field_detail = f"unexpected t={extra}"
+        else:
+            field_detail = f"missing t={missing}" + (f", unexpected t={extra}" if extra else "")
+        parts.append(f"{row.get('sample')}: field {row.get('field')!r} {field_detail}")
+    if len(fields) > 6:
+        parts.append(f"(+{len(fields) - 6} more field differences)")
     points = precheck.get("point_count_mismatch") or []
     for row in points[:4]:
         parts.append(
@@ -686,8 +719,14 @@ def scaffold_training(
     training_entrypoint: str = "",
     params: str = "",
     response_format: Literal["compact", "report"] = "compact",
+    precheck_timeout: int = 900,
 ) -> dict:
-    """Write a self-contained Route D job directory; never starts training."""
+    """Write a self-contained Route D job directory; never starts training.
+
+    ``precheck_timeout`` bounds the ``time_index="all"`` sample scan (seconds).
+    """
+    if precheck_timeout < 1:
+        return _error("precheck_timeout must be at least 1 second")
     if architecture not in ARCHITECTURE_GUIDANCE:
         return _error(
             f"unknown architecture {architecture!r}; "
@@ -726,11 +765,11 @@ def scaffold_training(
         parsed = parse_params(params)
     except ValueError as exc:
         return _error(str(exc))
-    precheck = _precheck_timestamps(data_root, parsed)
+    precheck = _precheck_timestamps(data_root, parsed, precheck_timeout)
     if precheck and precheck.get("status") == "inconsistent":
         return _error(
-            "time_index='all' needs the same time steps and point count in "
-            "every sample; " + _describe_time_mismatch(precheck),
+            "time_index='all' needs every field at the same time steps and "
+            "one point count in every sample; " + _describe_time_mismatch(precheck),
             precheck=precheck,
         )
 

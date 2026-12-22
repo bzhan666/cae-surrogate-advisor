@@ -308,6 +308,9 @@ def run_fitter(
         "returncode": 0,
         "report_tail": diagnostic[-4000:],
     }
+    model_warnings = [str(item) for item in (model_payload.get("warnings") or []) if item]
+    if model_warnings:
+        result["warnings"] = model_warnings
     if deployable is False:
         result["status"] = "not_deployable"
         result["export_skipped_reason"] = (

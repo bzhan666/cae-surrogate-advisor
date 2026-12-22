@@ -666,9 +666,24 @@ def run(ctx):
               scaffold_ok.get("status") == "scaffolded"
               and scaffold_ok.get("precheck", {}).get("status") == "ok"
               and scaffold_ok["precheck"].get("time_count") == 2
+              and scaffold_ok["precheck"].get("fields") == ["disp", "stress_vm"]
+              and scaffold_ok["precheck"].get("reference_field_times")
+                  == {"disp": [0.01, 0.12], "stress_vm": [0.01, 0.12]}
+              and scaffold_ok["precheck"].get("scan", {}).get("method") == "xml_tags"
+              and scaffold_ok["precheck"].get("scan", {}).get("fallback_samples") == []
+              and scaffold_ok["precheck"].get("field_inconsistent") == []
               and "warning" not in scaffold_ok
               and (work / "precheck_ok_job" / "entry_mgn.py").is_file(),
               json.dumps(scaffold_ok)[:300])
+        check("time_index='all' precheck names the field behind each missing step",
+              [(row["sample"], row["field"], row["kind"], row["missing"])
+               for row in bad.get("field_inconsistent") or []]
+                  == [("case_2", "disp", "missing_step", [0.12]),
+                      ("case_2", "stress_vm", "missing_step", [0.12])]
+              and "field 'disp' missing t=0.12" in str(scaffold_bad.get("error"))
+              and "field 'stress_vm' missing t=0.12" in str(scaffold_bad.get("error")),
+              json.dumps({"fields": bad.get("field_inconsistent"),
+                          "error": scaffold_bad.get("error")})[:500])
     else:
         check("time_index='all' precheck blocks samples with different steps",
               None, "pyvista required")
@@ -703,7 +718,7 @@ def run(ctx):
           and mgn_scaffold.get("executable") is True
           and (mgn_dir / "entry_mgn.py").is_file()
           and all(name in requirements for name in (
-              "physicsnemo", "torch_geometric", "torch_scatter"))
+              "nvidia-physicsnemo", "torch-geometric", "torch-scatter"))
           and mgn_config.get("architecture") == "mgn"
           and mgn_config.get("params", {}).get("k_neighbors") == 4
           and "MeshGraphNet" in str(mgn_scaffold.get("architecture_guidance"))
@@ -832,8 +847,36 @@ def run(ctx):
                       and bool(np.all(np.isfinite(
                           np.asarray(fields, dtype=float)))),
                       json.dumps(mgn_imported)[:300] + " | " + mgn_out[-300:])
+                # v0.25: torch_scatter is imported inside physicsnemo, so only
+                # the template declaration can put it into the package.
+                mgn_manifest_path = mgn_package / "metadata" / "manifest.json"
+                mgn_manifest = (
+                    json.loads(mgn_manifest_path.read_text(encoding="utf-8-sig"))
+                    if mgn_manifest_path.is_file() else {}
+                )
+                mgn_runtime = mgn_manifest.get("inference", {}).get("runtime_requirements", {})
+                mgn_req_path = mgn_package / "inference" / "requirements.txt"
+                mgn_req_lines = (
+                    mgn_req_path.read_text(encoding="utf8").splitlines()
+                    if mgn_req_path.is_file() else []
+                )
+                mgn_by_name = {
+                    str(item.get("distribution")): item
+                    for item in mgn_runtime.get("packages") or []
+                }
+                check("mgn package declares torch-scatter for the runtime",
+                      mgn_by_name.get("torch-scatter", {}).get("declared") is True
+                      and str(mgn_runtime.get("source", "")).endswith("+template_declared")
+                      and "torch-scatter" in mgn_req_lines
+                      and "nvidia-physicsnemo" in mgn_req_lines
+                      and "template_declared" in str(mgn_runtime.get("source_note", "")),
+                      json.dumps({"source": mgn_runtime.get("source"),
+                                  "packages": mgn_runtime.get("packages"),
+                                  "requirements": mgn_req_lines})[:400])
     else:
         check("mgn k-NN graph is symmetric, loop-free and k-bounded",
               None, "torch required")
         check("mgn template trains and exports end to end",
+              None, "torch required")
+        check("mgn package declares torch-scatter for the runtime",
               None, "torch required")

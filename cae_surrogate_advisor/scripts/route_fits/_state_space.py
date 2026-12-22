@@ -12,8 +12,9 @@ Accepted layouts
                (``A_data``/``A_indices``/``A_indptr``/``A_shape`` and an
                optional ``A_format`` = csc/csr/bsr -- without it a non-square
                matrix is inferred from ``len(indptr)`` (rows+1 -> csr,
-               cols+1 -> csc) and a square one is rejected as ambiguous; a
-               file written by
+               cols+1 -> csc), a symmetric square one is accepted (CSR and CSC
+               then read the same operator) and any other square one is
+               rejected as ambiguous; a file written by
                ``scipy.sparse.save_npz`` itself, with unprefixed keys, is read
                as A) or the Twin Builder structured COO triplets (fields
                ``row``/``col``/``data`` plus ``attributes.json`` or
@@ -126,8 +127,9 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
     prefix reads a file written by ``scipy.sparse.save_npz`` itself.  Without
     ``<prefix>format`` a non-square matrix is inferred from ``len(indptr)``:
     ``rows + 1`` (and not ``cols + 1``) means csr, the other way round csc.
-    A square matrix is ambiguous (CSR and CSC indptr have the same length)
-    and is rejected instead of silently loading ``A`` transposed.
+    A square matrix is ambiguous (CSR and CSC indptr have the same length): a
+    symmetric one reads identically either way and is accepted, any other is
+    rejected instead of silently loading ``A`` transposed.
     """
     prefix = f"{key}_" if prefix is None else prefix
     required = [f"{prefix}{part}" for part in ("data", "indices", "indptr", "shape")]
@@ -137,7 +139,12 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
             f"sparse matrix {key!r} is missing {missing}; expected the "
             "A_data/A_indices/A_indptr/A_shape layout of scipy.sparse.save_npz"
         )
-    shape = tuple(int(item) for item in payload[f"{prefix}shape"])
+    shape_items = np.asarray(payload[f"{prefix}shape"]).reshape(-1)
+    if shape_items.size != 2:
+        raise StateSpaceError(
+            f"sparse matrix {key!r} has shape {shape_items.tolist()}; expected a 2-D matrix"
+        )
+    shape = (int(shape_items[0]), int(shape_items[1]))
     indptr_length = int(np.asarray(payload[f"{prefix}indptr"]).size)
     format_key = f"{prefix}format"
     if format_key in payload.files:
@@ -148,23 +155,41 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
     elif indptr_length == shape[1] + 1 and indptr_length != shape[0] + 1:
         fmt = "csc"
     else:
+        candidate = _build_sparse(payload, prefix, "csr", shape, key)
+        if (candidate - candidate.T).nnz == 0:
+            return candidate
         raise StateSpaceError(
-            f"sparse matrix {key!r} is ambiguous: it has no {format_key!r} and its "
-            f"indptr length {indptr_length} fits both csr and csc for shape {shape}; add "
-            f"{format_key} (csc/csr/bsr) to the file"
+            f"sparse matrix {key!r} is ambiguous: it has no {format_key!r}, its "
+            f"indptr length {indptr_length} fits both csr and csc for shape {shape} and "
+            f"the matrix is not symmetric; add {format_key} (csc/csr/bsr) to the file"
         )
     if fmt not in _SPARSE_FORMATS:
         raise StateSpaceError(
             f"sparse matrix {key!r} uses format {fmt!r}; re-save it with "
             f"format='csc' or 'csr' (supported: {', '.join(_SPARSE_FORMATS)})"
         )
+    return _build_sparse(payload, prefix, fmt, shape, key)
+
+
+def _build_sparse(payload: Any, prefix: str, fmt: str, shape: tuple[int, int], key: str) -> Any:
+    """Call ``scipy.sparse.<fmt>_matrix`` and turn any scipy complaint into a
+    ``StateSpaceError`` (for example a ``bsr`` file whose data is not 3-D), so
+    directory loading can try the next candidate and the caller sees which
+    matrix failed."""
     builder = getattr(sp, f"{fmt}_matrix")
-    return builder(
-        (np.asarray(payload[f"{prefix}data"], dtype=float),
-         np.asarray(payload[f"{prefix}indices"], dtype=np.int64),
-         np.asarray(payload[f"{prefix}indptr"], dtype=np.int64)),
-        shape=shape,
-    ).tocsc()
+    try:
+        matrix = builder(
+            (np.asarray(payload[f"{prefix}data"], dtype=float),
+             np.asarray(payload[f"{prefix}indices"], dtype=np.int64),
+             np.asarray(payload[f"{prefix}indptr"], dtype=np.int64)),
+            shape=shape,
+        )
+    except Exception as error:
+        raise StateSpaceError(
+            f"sparse matrix {key!r} could not be rebuilt as {fmt} from its "
+            f"data/indices/indptr arrays: {type(error).__name__}: {error}"
+        ) from error
+    return matrix.tocsc()
 
 
 def load_npz_arrays(payload: Any) -> tuple[dict[str, Any], dict]:

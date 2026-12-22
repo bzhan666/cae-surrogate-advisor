@@ -68,9 +68,10 @@ start a process.
    (MeshGraphNet over a k-NN point graph) copies a built-in template into the
    job and needs no entrypoint (crash-style VTP sample folders:
    `params.json` + `<field>_t<time>` point arrays). With
-   `params="time_index=all"` every sample must carry the same time steps and
-   point count; `scaffold_training` refuses the job and names the samples
-   that differ. Any other architecture requires `training_entrypoint`;
+   `params="time_index=all"` every field of every sample must carry the same
+   time steps and one point count; `scaffold_training` refuses the job and
+   names the sample and the field behind each difference (`precheck_timeout`
+   caps the scan). Any other architecture requires `training_entrypoint`;
    without one the job is scaffolded but marked non-executable. The job
    `README.md` documents the `config.json` schema and a minimal `run(config)`
    entrypoint.
@@ -168,10 +169,15 @@ attached as the vendor baseline.
 4. The result exports as `continuous_lti_state_space`: `fit_model.{json,npz}`
    + `LTI_ROM.mo`, and a package with ONNX / torch on request. The package
    uses exact ZOH, and the validation truth is exact ZOH on the full-order
-   model (implicit-Euler substeps only above 1000 states). The fitter reports
-   `implicit_euler_deviates_from_package_by` as a deployability veto, so a
-   reference that disagrees with the package can never certify a ROM. The
-   domain guard is `time_domain_only`: the
+   model (backward-Euler substeps only above 1000 states). Fewer than 10
+   samples per fastest period is a `deployable` veto;
+   `implicit_euler_deviates_from_package_by` is recorded for Modelica
+   integrators that default to implicit Euler (informational). When the truth
+   is backward-Euler substeps, `projection.reference_error_estimate` repeats
+   the same rollout on the selected ROM against its exact ZOH as a proxy for
+   the reference's own error, and `model.warnings` says when that estimate
+   exceeds the measured `validation.relative_l2`. The domain guard is
+   `time_domain_only`: the
    ROM is validated for the identified unit-step response on the exported
    time range, not for arbitrary inputs.
 
@@ -265,7 +271,11 @@ absent, and runs the full suite to cover the Route D direct-call contract.
 An `installed wheel` job builds the wheel, installs it, asserts the package
 resolves to site-packages, and runs the full suite from outside the checkout
 with `CAE_SMOKE_TEST_INSTALLED=1`, so the packaged layout is tested the way
-`pip install` delivers it. A tag is only pushed after that run is green.
+`pip install` delivers it. A `PhysicsNeMo CPU` job installs torch CPU,
+`nvidia-physicsnemo` and the PyG scatter wheels and runs the Route D template
+modules, so the GeoTransolver and MeshGraphNet end-to-end checks train,
+import and predict for real instead of skipping. A tag is only pushed after
+that run is green.
 
 ## License
 

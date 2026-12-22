@@ -24,10 +24,13 @@ decoder output is reshaped to ``[N, T, C]`` and rescaled by the per-channel
 training RMS, so the exported model takes physical coordinates/parameters
 and returns physical fields.
 
-The template only imports stdlib, numpy, scipy, torch and physicsnemo;
-pyvista is needed for VTP input.  MeshGraphNet additionally needs
-torch_geometric and torch_scatter (both are in the PhysicsNeMo container
-image); ``_import_operator`` reports that requirement when PyG is absent.
+The template only imports stdlib, numpy, scipy, torch and physicsnemo (pip
+name ``nvidia-physicsnemo``); pyvista is needed for VTP input.  MeshGraphNet
+additionally needs torch_geometric and torch_scatter (both are in the
+PhysicsNeMo container image); ``_import_operator`` reports that requirement
+when PyG is absent, and ``extra_runtime_requirements`` names them for the
+exported package.  torch_scatter wheels come from the PyG index matching the
+installed torch (https://data.pyg.org/whl/), not from PyPI.
 """
 from __future__ import annotations
 
@@ -43,6 +46,16 @@ from typing import Any
 
 import numpy as np
 import torch
+
+# pip distributions the exported package needs that an import scan of this
+# file cannot see (torch_scatter is imported inside physicsnemo).  Read with
+# AST by import_neural_operator.py and merged into
+# inference/requirements.txt and manifest runtime_requirements.packages.
+extra_runtime_requirements = [
+    "nvidia-physicsnemo",
+    "torch-geometric",
+    "torch-scatter",
+]
 
 DEFAULTS: dict[str, Any] = {
     "epochs": 1,
@@ -161,12 +174,20 @@ def _same_steps(left: list[float], right: list[float]) -> bool:
     )
 
 
+def _format_steps(steps: dict[str, list[float]]) -> str:
+    return ", ".join(
+        f"{field}={[float(s) for s in steps[field]]}" for field in sorted(steps)
+    )
+
+
 def _load_vtp_sample(
     mesh_path: Path,
     params_path: Path,
     time_index: Any,
     field_filter: set[str],
-) -> tuple[np.ndarray, np.ndarray, list[str], dict[str, Any], list[float]]:
+) -> tuple[
+    np.ndarray, np.ndarray, list[str], dict[str, Any], list[float], dict[str, list[float]]
+]:
     try:
         import pyvista as pv  # noqa: PLC0415
     except ImportError as exc:  # pragma: no cover - environment dependent
@@ -197,6 +218,7 @@ def _load_vtp_sample(
         )
     times = sorted(set().union(*(group.keys() for group in grouped.values())))
     selected = _select_times(times, time_index)
+    field_steps = {field: sorted(group.keys()) for field, group in grouped.items()}
     channels: list[str] = []
     step_blocks: list[np.ndarray] = []
     for step in selected:
@@ -205,7 +227,13 @@ def _load_vtp_sample(
         for field in sorted(grouped):
             if step not in grouped[field]:
                 raise ValueError(
-                    f"{mesh_path}: field {field!r} has no step t{step}"
+                    f"{mesh_path}: field {field!r} has no step t{step}; the "
+                    "fields of this sample cover different time steps ("
+                    + _format_steps(field_steps)
+                    + f"); selected steps {[float(s) for s in selected]} "
+                    f"(time_index={time_index!r}). Every field must be present "
+                    "at every selected step: export all fields at all steps, or "
+                    "restrict fields=<subset> / time_index=<one step>"
                 )
             array = np.asarray(grouped[field][step], dtype=np.float64)
             if array.ndim == 1:
@@ -228,7 +256,7 @@ def _load_vtp_sample(
         step_blocks.append(np.concatenate(field_arrays, axis=1))
     # [N, T, C]: one block per time step, fields/components inside it.
     values = np.stack(step_blocks, axis=1)
-    return coords, values, channels, _read_json(params_path), selected
+    return coords, values, channels, _read_json(params_path), selected, field_steps
 
 
 def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
@@ -252,13 +280,17 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
     param_rows: list[list[float]] = []
     targets: list[np.ndarray] = []
     time_values: list[float] = []
+    reference_name = ""
+    reference_steps: dict[str, list[float]] = {}
     for mesh_path, params_path in samples:
-        sample_coords, values, sample_channels, params, _times = _load_vtp_sample(
-            mesh_path, params_path, time_index, field_filter
+        sample_coords, values, sample_channels, params, _times, field_steps = (
+            _load_vtp_sample(mesh_path, params_path, time_index, field_filter)
         )
         if coords is None:
             coords = sample_coords
             channels = sample_channels
+            reference_name = mesh_path.parent.name or mesh_path.stem
+            reference_steps = field_steps
             params_keys = list(params.keys())
             params_names = list(params_keys)
             ignored_param_keys = [
@@ -278,8 +310,10 @@ def _load_vtp_dataset(data_dir: Path, config: dict) -> dict[str, Any]:
             if not _same_steps(_times, time_values):
                 raise ValueError(
                     f"{mesh_path}: time steps {[float(s) for s in _times]} "
-                    f"differ from {time_values} of the first sample; every "
-                    "sample must carry the same '<field>_t<time>' arrays"
+                    f"differ from {time_values} of sample {reference_name!r}; "
+                    "per-field steps: " + _format_steps(field_steps)
+                    + " (reference: " + _format_steps(reference_steps) + "); "
+                    "every sample must carry the same '<field>_t<time>' arrays"
                 )
             if sample_coords.shape != coords.shape:
                 raise ValueError(

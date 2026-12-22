@@ -680,6 +680,34 @@ def run(ctx):
         sq_error = f"{type(exc).__name__}: {exc}"
     if "A_format" not in sq_error or "ambiguous" not in sq_error:
         n3_failures.append(f"square no-format: {sq_error or 'loaded silently'}")
+    # A symmetric square matrix reads the same as CSR and CSC, so it must be
+    # accepted without a format key instead of being called ambiguous.
+    a_sym = np.array([[-2.0, 1.0], [1.0, -3.0]])
+    payload_sym: dict = {"B": b_s, "C": c_s}
+    for name, value in save_npz_keys("csr", sp.csr_matrix(a_sym)).items():
+        if name != "format":
+            payload_sym[f"A_{name}"] = value
+    npz_sym = work / "symmetric_no_format.npz"
+    np.savez(npz_sym, **payload_sym)
+    try:
+        fom_sym = state_space.load_state_space(npz_sym)
+        if not np.allclose(fom_sym.A.toarray(), a_sym):
+            n3_failures.append(f"symmetric no-format read as {fom_sym.A.toarray()!r}")
+    except Exception as exc:  # noqa: BLE001
+        n3_failures.append(f"symmetric no-format: {type(exc).__name__}: {exc}")
+    # ``A_format = bsr`` with one-dimensional data is not a BSR matrix; the
+    # loader must say so as a StateSpaceError, not leak a scipy ValueError.
+    payload_bsr = dict(payload_sq)
+    payload_bsr["A_format"] = np.array("bsr")
+    npz_bsr = work / "bsr_bad_data.npz"
+    np.savez(npz_bsr, **payload_bsr)
+    bsr_error = ""
+    try:
+        state_space.load_state_space(npz_bsr)
+    except Exception as exc:  # noqa: BLE001
+        bsr_error = f"{type(exc).__name__}: {exc}"
+    if not bsr_error.startswith("StateSpaceError") or "bsr" not in bsr_error or "'A'" not in bsr_error:
+        n3_failures.append(f"bsr bad data: {bsr_error or 'loaded silently'}")
     b_52 = sp.csr_matrix(rng.standard_normal((5, 2)))
     payload_b: dict = {"A": np.diag([-1.0, -2.0, -3.0, -4.0, -5.0]), "C": np.ones((1, 5))}
     for name, value in save_npz_keys("csr", b_52).items():
@@ -693,7 +721,8 @@ def run(ctx):
             n3_failures.append("rect CSR without format read transposed")
     except Exception as exc:  # noqa: BLE001
         n3_failures.append(f"rect no-format: {type(exc).__name__}: {exc}")
-    check("route F loads sparse D and infers rectangular CSR without a format key",
+    check("route F loads sparse D, accepts a symmetric square matrix without a format key, "
+          "refuses an asymmetric one and wraps a malformed bsr file",
           not n3_failures, "; ".join(n3_failures)[:300])
 
     # ---- Large sparse FOM: ARPACK in regular mode never converged on a
@@ -735,6 +764,12 @@ def run(ctx):
         exact_h = projection.zoh_step_response(fom.A, fom.B, fom.C, fom.D, heat_dt, heat_steps)
         heat_true = projection.relative_l2(heat_arrays["step_response"], exact_h)
         heat_gap = projection.relative_l2(heat_arrays["fom_step_response"], exact_h)
+    # v0.25 item 8: the reference's own BE-substep error is estimated by
+    # repeating the same rollout on the selected ROM against its exact ZOH.
+    # On this fixture the estimate must land within a factor of a few of the
+    # true FOM gap, and the capped reference must be surfaced as a warning.
+    heat_estimate = heat_projection.get("reference_error_estimate")
+    heat_warnings = [str(item) for item in heat_model.get("warnings") or []]
     check("route F sizes a large sparse FOM from shift-invert poles and a BE-substep truth",
           not heat_error
           and isinstance(heat_model.get("selected_deployable"), bool)
@@ -746,12 +781,16 @@ def run(ctx):
           and heat_projection.get("truth_substeps_capped") is True
           and heat_true is not None and heat_gap is not None
           and heat_gap < 1e-3
+          and heat_estimate is not None and heat_gap > 0.0
+          and 0.2 <= float(heat_estimate) / heat_gap <= 5.0
+          and any("validation reference capped" in item for item in heat_warnings)
           and float(heat_model.get("validation", {}).get("relative_l2") or 0.0)
           <= 3.0 * max(heat_true, 1e-12),
           heat_error or json.dumps({
               "deployable": heat_model.get("selected_deployable"),
               "horizon": heat_projection.get("horizon"),
               "reported": (heat_model.get("validation") or {}).get("relative_l2"),
-              "true": heat_true, "truth_gap": heat_gap,
+              "true": heat_true, "truth_gap": heat_gap, "estimate": heat_estimate,
+              "warnings": heat_warnings,
               "substeps": heat_projection.get("truth_substeps_per_sample"),
               "seconds": (heat_model.get("train_metrics") or {}).get("total_seconds")})[:400])

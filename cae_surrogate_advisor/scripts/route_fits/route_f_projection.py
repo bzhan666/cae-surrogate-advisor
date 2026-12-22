@@ -813,24 +813,57 @@ def vendor_comparison(
     }
 
 
-def _implicit_euler_deviation(
+def _euler_deviation(
     a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
-    prediction: np.ndarray, dt: float, dense_limit: int,
+    prediction: np.ndarray, dt: float, dense_limit: int, substeps: int = 1,
 ) -> float | None:
     """How far a backward-Euler rollout strays from the packaged ZOH response.
 
-    Informational for Modelica integrators that default to implicit Euler;
-    it is no longer the validation number, which now compares the package's
-    own discretization with the FOM.  ``None`` when the Euler rollout diverges.
+    ``substeps`` is passed through to :func:`step_response`.  ``None`` when the
+    Euler rollout diverges.
     """
     samples = int(prediction.shape[0])
     try:
-        euler = step_response(a_r, b_r, c_r, d_r, dt, samples - 1, dense_limit)
+        euler = step_response(
+            a_r, b_r, c_r, d_r, dt, samples - 1, dense_limit, substeps=substeps,
+        )
     except StateSpaceError:
         return None
     if not (np.isfinite(euler).all() and np.isfinite(prediction).all()):
         return None
     return relative_l2(euler.reshape(samples, -1), prediction.reshape(samples, -1))
+
+
+def _implicit_euler_deviation(
+    a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
+    prediction: np.ndarray, dt: float, dense_limit: int,
+) -> float | None:
+    """One-step implicit Euler against the package; informational for Modelica.
+
+    Modelica integrators that default to implicit Euler see this offset; it is
+    no longer the validation number, which now compares the package's own
+    discretization with the FOM.
+    """
+    return _euler_deviation(a_r, b_r, c_r, d_r, prediction, dt, dense_limit, substeps=1)
+
+
+def _reference_error_estimate(
+    a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
+    prediction: np.ndarray, dt: float, dense_limit: int, substeps: int | None,
+) -> float | None:
+    """Proxy for the reference's own discretization error.
+
+    When the truth is backward-Euler on ``substeps`` per sample, the same
+    rollout is repeated on the selected ROM and compared with its exact ZOH
+    response.  The ROM tracks the FOM closely, so the Euler-vs-ZOH gap on the
+    ROM is a fair stand-in for the gap on the FOM.  ``None`` when the truth is
+    exact (nothing to estimate) or the rollout diverges.
+    """
+    if not substeps or substeps < 1:
+        return None
+    return _euler_deviation(
+        a_r, b_r, c_r, d_r, prediction, dt, dense_limit, substeps=int(substeps),
+    )
 
 def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[str, Any], bool, str]:
     def error(item: dict[str, Any]) -> float:
@@ -1052,6 +1085,10 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     b_full[:, live] = b_r
     d_full = d_dense.copy()
     zoh_check = _implicit_euler_deviation(a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit)
+    reference_error_estimate = _reference_error_estimate(
+        a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit,
+        truth_meta["truth_substeps_per_sample"],
+    )
     poles_sel = np.linalg.eigvals(a_r)
     channels: list[dict[str, Any]] = []
     for input_index, input_name in enumerate(fom.input_names):
@@ -1092,6 +1129,27 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     if deployable_vetoes:
         selected_deployable = False
         selection_reason = f"{selection_reason}; vetoed: {'; '.join(deployable_vetoes)}"
+    warnings: list[str] = []
+    truth_substeps = truth_meta["truth_substeps_per_sample"]
+    if truth_meta["truth_substeps_capped"]:
+        pole_step = truth_meta["truth_pole_step"]
+        warnings.append(
+            f"validation reference capped: {truth_substeps} backward-Euler substeps per sample"
+            + (f" (|p| h = {float(pole_step):.3g})" if pole_step else "")
+            + f"; the truth is coarser than the target |p| h = {_SUBSTEP_POLE_TARGET:g}"
+        )
+    validation_rel_l2 = chosen["metrics"]["relative_l2"]
+    if (
+        reference_error_estimate is not None
+        and validation_rel_l2 is not None
+        and float(validation_rel_l2) > 0.0
+        and reference_error_estimate > float(validation_rel_l2)
+    ):
+        warnings.append(
+            f"validation relative_l2 {float(validation_rel_l2):.3g} is below the reference "
+            f"discretization error estimate {reference_error_estimate:.3g}; the measured "
+            "error is not resolved by the reference"
+        )
     projection = {
         "method": chosen["method"],
         "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
@@ -1116,6 +1174,14 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "truth": f"{reference_discretization}_unit_step_on_full_order_model",
         "truth_seconds": round(float(truth_seconds), 3),
         "krylov_basis_columns": basis_columns,
+        "reference_error_estimate": reference_error_estimate,
+        **({
+            "reference_error_note": (
+                "backward-Euler rollout of the selected ROM with the reference's own "
+                "substeps, compared against its exact ZOH response; a proxy for the "
+                "reference's discretization error, not for the ROM error"
+            ),
+        } if reference_error_estimate is not None else {}),
     }
     model: dict[str, Any] = {
         "model_type": "continuous_lti_state_space",
@@ -1148,6 +1214,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "selected_deployable": selected_deployable,
         "selection_reason": selection_reason,
         "deployable_vetoes": deployable_vetoes,
+        "warnings": warnings,
         "live_inputs": live,
         "dead_inputs": dead,
         "channels": channels,

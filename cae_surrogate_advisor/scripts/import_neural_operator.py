@@ -51,6 +51,13 @@ _REQUIREMENT_SOURCE_NOTES = {
         "distribution requires is not repeated) and excluding torch's "
         "dependency closure including extras"
     ),
+    "template_declared": (
+        "distributions the training template declares in its top-level "
+        "``extra_runtime_requirements`` list because they are imported "
+        "inside the operator library (for example torch-scatter inside "
+        "MeshGraphNet) and therefore never show up in an import scan; "
+        "version_tested is null when the export machine lacks the package"
+    ),
 }
 
 
@@ -275,6 +282,11 @@ def _forward_smoke(torch, model, arch: dict) -> dict:
     return {"status": "ok", "outputs": _describe(raw)}
 
 
+def _requirement_source_note(source: str) -> str:
+    notes = [_REQUIREMENT_SOURCE_NOTES.get(part, "") for part in source.split("+")]
+    return " + ".join(note for note in notes if note)
+
+
 def _normalized_requirement(name: str) -> str:
     match = _REQUIREMENT_NAME.match(name.strip())
     return (match.group(0) if match else name.strip()).lower().replace("_", "-")
@@ -348,10 +360,48 @@ def _importable_by_name(name: str) -> bool:
         return False  # virtual or compile-time module without a spec
 
 
+def _template_declared_requirements(builder_file: Path | None) -> list[str]:
+    """``extra_runtime_requirements`` from the builder source, read with AST.
+
+    The builder is the training template copied into the job; the assignment
+    must be a literal list/tuple of strings at module level.  Anything else is
+    ignored so a template cannot make the exporter execute code here."""
+    if builder_file is None or not Path(builder_file).is_file():
+        return []
+    try:
+        tree = ast.parse(
+            Path(builder_file).read_text(encoding="utf-8-sig"), filename=str(builder_file)
+        )
+    except (OSError, SyntaxError, ValueError):
+        return []
+    for node in tree.body:
+        targets: list[ast.expr]
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+        if not any(isinstance(item, ast.Name) and item.id == "extra_runtime_requirements"
+                   for item in targets):
+            continue
+        if not isinstance(value, (ast.List, ast.Tuple)):
+            return []
+        specs: list[str] = []
+        for element in value.elts:
+            if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                specs.append(element.value.strip())
+        return [item for item in specs if item]
+    return []
+
+
 def _runtime_requirements(
     before: set[str],
     local_dirs: tuple[Path, ...] = (),
     static_files: tuple[Path, ...] = (),
+    declared: tuple[str, ...] = (),
 ) -> dict:
     """Root third-party distributions the portable package needs beyond torch.
 
@@ -367,6 +417,10 @@ def _runtime_requirements(
     inference time (for example ``physicsnemo`` for the GeoTransolver
     template). Only roots are kept: a distribution that another listed
     distribution already requires is installed with it.
+
+    ``declared`` are distributions the template names in
+    ``extra_runtime_requirements``; they are added when an import scan cannot
+    see them and marked ``declared`` in the package record.
     """
     top_levels = {module.split(".", 1)[0] for module in set(sys.modules) - before}
     observed = sorted(
@@ -437,6 +491,25 @@ def _runtime_requirements(
                 "distribution": distribution,
                 "version_tested": version,
             }
+    declared_keys: list[str] = []
+    for spec in declared:
+        text = str(spec).strip()
+        key = _normalized_requirement(text)
+        if not key or key in roots or key in excluded:
+            continue
+        try:
+            version = importlib.metadata.version(key)
+        except importlib.metadata.PackageNotFoundError:
+            version = None
+        roots[key] = {
+            "module": None,
+            "distribution": text,
+            "version_tested": version,
+            "declared": True,
+        }
+        declared_keys.append(key)
+    if declared_keys:
+        source = f"{source}+template_declared"
     closures = {key: _dependency_closure({key}) for key in roots}
     packages = [
         roots[key] for key in sorted(roots)
@@ -561,8 +634,8 @@ def _write_metadata(
             "output_format": "JSON",
             "runtime_requirements": {
                 "source": runtime_requirements.get("source") or "observed_imports",
-                "source_note": _REQUIREMENT_SOURCE_NOTES.get(
-                    runtime_requirements.get("source") or "observed_imports", ""
+                "source_note": _requirement_source_note(
+                    runtime_requirements.get("source") or "observed_imports"
                 ),
                 "packages": runtime_requirements.get("packages") or [],
                 "unresolved_modules": runtime_requirements.get("unresolved_modules") or [],
@@ -678,6 +751,7 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
         before_modules,
         (job_dir, Path(__file__).resolve().parent),
         static_files=static_files,
+        declared=tuple(_template_declared_requirements(builder_file)),
     )
     exports = {
         "pt": {

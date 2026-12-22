@@ -4,7 +4,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import re
 import shutil
+import sys
 import time
 
 from linearity_common import baseline_warning
@@ -89,7 +91,8 @@ def run(ctx):
           and builtin.get("executable") is True
           and (builtin_dir / "entry_geotransolver_crash.py").is_file()
           and (builtin_dir / "train.py").is_file()
-          and "physicsnemo" in requirements
+          and "nvidia-physicsnemo" in requirements
+          and re.search(r"(?<![-\w])physicsnemo>=", requirements) is None
           and config.get("architecture") == "geotransolver_crash"
           and config.get("params", {}).get("epochs") == 1
           and isinstance(config.get("params", {}).get("n_hidden"), int),
@@ -113,6 +116,36 @@ def run(ctx):
           and str(custom.get("training_entrypoint", "")).endswith(
               "custom_crash_entry.py"),
           str(custom.get("training_entrypoint")))
+
+    # 1.6: libraries the operator imports internally (torch_scatter inside
+    # MeshGraphNet) never show up in an import scan of the builder, so the
+    # template declares them and the importer merges the declaration into the
+    # package requirements.  No torch needed for this part.
+    from cae_surrogate_advisor.scripts import (  # noqa: PLC0415
+        import_neural_operator as importer,
+    )
+
+    declared_geo = importer._template_declared_requirements(
+        builtin_dir / "entry_geotransolver_crash.py")
+    declared_mgn = importer._template_declared_requirements(
+        cae_runtime.scripts_dir() / "route_d_templates" / "mgn.py")
+    merged = importer._runtime_requirements(
+        set(sys.modules),
+        declared=("torch-scatter", "cae-uninstalled-pkg-xyz", "torch", "numpy"),
+    )
+    merged_by_name = {
+        str(item.get("distribution")): item for item in merged.get("packages") or []
+    }
+    check("route d template declares extra runtime requirements and the importer merges them",
+          declared_geo == ["nvidia-physicsnemo"]
+          and declared_mgn == ["nvidia-physicsnemo", "torch-geometric", "torch-scatter"]
+          and importer._template_declared_requirements(work / "missing.py") == []
+          and str(merged.get("source", "")).endswith("+template_declared")
+          and merged_by_name.get("torch-scatter", {}).get("declared") is True
+          and merged_by_name.get("cae-uninstalled-pkg-xyz", {}).get("version_tested") is None
+          and "torch" not in merged_by_name and "numpy" not in merged_by_name,
+          json.dumps({"geo": declared_geo, "mgn": declared_mgn,
+                      "merged": merged})[:400])
 
     # 1.5 (real layout): SHIFT-Crash arrays are stamped t0.120, not t12, and
     # time_index="all" must keep [N, T, C] ordered per step, not per field.
@@ -206,9 +239,69 @@ def run(ctx):
               json.dumps({"names": text_ds["params_names"],
                           "ignored": text_ds["ignored_param_keys"],
                           "shape": list(text_ds["params"].shape)}))
+
+        # v0.25 item 4/5: a field exported at fewer steps than the others is
+        # invisible to a union-of-stamps check (every sample lists t0.010 and
+        # t0.120) but fails in _load_vtp_sample.  Precheck, template and
+        # scaffold must agree on the sample and the field.
+        from cae_surrogate_advisor.scripts import route_d_precheck
+
+        ragged_root = work / "crash_vtp_ragged"
+        for index in range(2):
+            sample_dir = ragged_root / f"case_{index}"
+            sample_dir.mkdir(parents=True)
+            mesh = pv.PolyData(
+                np.random.default_rng(index).normal(size=(12, 3)).astype(np.float32)
+            )
+            for (field, stamp), value in stamp_values.items():
+                if index == 1 and (field, stamp) == ("stress_vm", "0.010"):
+                    continue
+                mesh.point_data[f"{field}_t{stamp}"] = np.full(
+                    12, value + index, dtype=np.float32
+                )
+            mesh.save(str(sample_dir / "case.vtp"))
+            (sample_dir / "params.json").write_text(
+                json.dumps({"thickness": 1.0 + index}), encoding="utf8"
+            )
+        ragged_precheck = route_d_precheck.check(ragged_root)
+        ragged_error = ""
+        try:
+            template._load_vtp_dataset(
+                ragged_root, {"params": {"time_index": "all"}}
+            )
+        except ValueError as exc:
+            ragged_error = str(exc)
+        ragged_scaffold = route_d.scaffold_training(
+            data_dir=str(ragged_root), output=str(work / "ragged_job"),
+            architecture="geotransolver_crash", params="time_index=all",
+        )
+        remedy = template._load_vtp_dataset(
+            ragged_root, {"params": {"time_index": "all", "fields": "disp"}}
+        )
+        check("a field with fewer steps is refused by precheck, template and scaffold alike",
+              ragged_precheck.get("status") == "inconsistent"
+              and ragged_precheck.get("scan", {}).get("method") == "xml_tags"
+              and ragged_precheck.get("fields") == ["disp", "stress_vm"]
+              and [(row["sample"], row["field"], row["kind"], row["missing"])
+                   for row in ragged_precheck.get("field_inconsistent") or []]
+                  == [("case_1", "stress_vm", "missing_step", [0.01])]
+              and "case_1" in ragged_error
+              and "field 'stress_vm' has no step t0.01" in ragged_error
+              and "stress_vm=[0.12]" in ragged_error
+              and ragged_scaffold.get("status") != "scaffolded"
+              and ragged_scaffold.get("precheck", {}).get("status") == "inconsistent"
+              and "field 'stress_vm' missing t=0.01" in str(ragged_scaffold.get("error"))
+              and "case_1" in str(ragged_scaffold.get("error"))
+              and not (work / "ragged_job" / "job.json").exists()
+              and remedy["channels"] == ["disp_0"]
+              and remedy["targets"].shape == (2, 12, 2, 1),
+              json.dumps({"precheck": ragged_precheck, "error": ragged_error,
+                          "scaffold": ragged_scaffold})[:600])
     else:
         check("route d template reads float time stamps from vtp", None,
               "torch + pyvista required")
+        check("a field with fewer steps is refused by precheck, template and scaffold alike",
+              None, "torch + pyvista required")
 
     # 1.4: progress.json is surfaced with an extrapolated total.
     (builtin_dir / "progress.json").write_text(json.dumps({

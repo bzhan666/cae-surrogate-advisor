@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.24.1
+version: 0.25.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -67,8 +67,8 @@ Route D is runnable when the native PhysicsNeMo stack is installed **or** the
 Docker daemon answers; `execution_mode` is `docker` only when the image is
 already pulled, because `run_training(runner="auto")` never downloads it -
 pass `runner="docker"` to pull as part of the job. With `params="time_index=all"` every
-VTP sample must share the same time steps and point count; the scaffold
-refuses the job and names the samples that differ.
+field of every VTP sample must share the same time steps and one point count; the
+scaffold refuses the job and names the sample and the field behind each difference.
 Route F takes a state-space input instead of a dataset directory: a `.mat`
 (A/B/C[/D][/E]), a `.npz` (dense or CSR triplets) or a Twin Builder ROM
 Builder `.red` container; a sibling `.red` in the same directory is attached

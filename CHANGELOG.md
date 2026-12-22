@@ -1,5 +1,78 @@
 # Changelog
 
+## v0.25.0 - 2026-12-22（opencode v0.24.1 九条清单：首用即撞的 3 个 bug、按字段的预检契约 v2、Route F 参考误差估算、CI 真跑 MGN）
+
+### Fixed
+
+- 内置模板 `requirements.txt` 里的发行版名字：`physicsnemo>=2.0` →
+  `nvidia-physicsnemo>=2.0`（PyPI 上没有叫 `physicsnemo` 的发行版，照着装 pip
+  直接报错）；`torch_scatter` → `torch-scatter>=2.1` 并注明 torch-scatter 的 wheel
+  只在 PyG index 上（`pip install torch-scatter -f https://data.pyg.org/whl/torch-<ver>+<cpu|cu...>.html`）；
+  torch_geometric 以发行版名 `torch-geometric>=2.4` 列出。没有用
+  `nvidia-physicsnemo[gnns]`：那个 extra 拉 natten（要编译）、wandb、mlflow、
+  torch-sparse、torch-cluster，远超模板需要。测试断言 `nvidia-physicsnemo` 存在
+  且没有裸 `physicsnemo>=`。
+- smoke 套件崩溃隔离：某个测试模块的 `run(ctx)` 抛异常时，记一条带完整
+  traceback 的 FAIL，继续跑完剩余模块；末尾打印 skip 名单（带原因）；新增
+  `--only a,b` 只跑指定模块。此前一个模块崩溃会让整个套件在那里停住。
+- 模板声明运行时依赖：两个内置模板顶层 `extra_runtime_requirements` 字面量，
+  `import_fit_result` 用 AST 读它（不执行模板代码），合并进
+  `inference/requirements.txt` 和 manifest `runtime_requirements.packages`，
+  `source` 标 `observed_imports+template_declared`。此前 torch-scatter 只在
+  physicsnemo 内部 import，静态扫描看不到，包里的 requirements 漏掉它，部署机
+  照着装就 import 失败。
+- `route_d_precheck.py` 重写，按**字段**比较时间戳集合。此前只比较样本级的
+  并集：某个字段少导出一步完全不可见，直到训练时 `_load_vtp_sample` 才抛错，
+  而且 `job_status` 的 log tail 是空的（模板不写 stdout），用户只能看到
+  `status: failed, rc=1`。现在契约 v2 新增 `fields`、`reference_field_times`、
+  `field_inconsistent[{sample, field, kind, missing, extra}]`（kind ∈
+  missing_step / extra_step / field_absent / extra_field）和
+  `scan{method, seconds, fallback_samples}`；旧字段 `inconsistent` 保留，这是
+  新增字段，不是破坏性变更。扫描改为流式 XML 标签读取（1 MB 块，只看标签名
+  和 `Name` 属性，不解析二进制）：10 样本 × 300k 点 × 12 步 = 590 MB 的数据集
+  0.29 s（1212 MB/s）对 pyvista `pv.read` 5.1 s，结果一致；多 Piece 或没有
+  `Name` 的文件才回退 pyvista，`scan.method` 记录走了哪条路。
+  `scaffold_training` 新增 `precheck_timeout`（默认 900 s，`>=1`）。
+- 模板报错与预检对齐：`_load_vtp_sample` 的缺步错误带
+  `sample / field / missing / field_steps / selected_steps / time_index`，并给出
+  补救路径（补齐导出、`fields=<subset>` 或 `time_index=<单步>`）；跨样本不一致
+  带 `reference_name` 和双方 per-field steps。预检、模板、scaffold 三处对同一个
+  夹具报同一个样本和字段，有测试锁定。
+- CHANGELOG v0.23.4 对 `implicit_euler_deviates_from_package_by` 的描述改为
+  "recorded (informational)"，与代码一致：它不参与 `deployable` veto，veto 只看
+  `samples_per_fastest_period`。
+- `_state_space.py`：没有 `A_format` 的对称方阵放行（CSR 和 CSC 的 indptr 长度
+  相同，对称矩阵两种读法结果一样，此前被当作歧义拒绝）；bsr 构造失败包成
+  `StateSpaceError`；`shape` 不是二维时明确报错。
+- Route F `projection` 新增 `reference_error_estimate`：真值是 backward-Euler
+  子步时，用同样的子步数把选中 ROM 做 BE rollout，与它自己的精确 ZOH 比较，
+  作为参考自身离散化误差的代理（ROM 紧跟 FOM，所以 ROM 上的 Euler-vs-ZOH
+  差距是 FOM 同一差距的合理估计）。heat 夹具：估算 9.36e-05 对 FOM 真实
+  gap 9.46e-05。精确真值或 rollout 发散时为 `None`。`model.warnings`：
+  `truth_substeps_capped` 时提示真值比目标 `|p| h` 粗；估算值大于
+  `validation.relative_l2` 时提示"测到的误差被参考自身的误差淹没，未分辨"。
+  `deployable_vetoes` 不动。`fit_surrogate` 透传 `warnings`，`status=ok` 时顶层
+  `warning` 也带这句话（此前只有 `not_deployable` 才有 warning）。
+- CI 新增 `mgn-cpu` job（ubuntu / Python 3.11）：torch 2.6.0 CPU +
+  `nvidia-physicsnemo>=2.0,<2.1` + `torch_geometric` + PyG index 上的
+  `torch-scatter` 预编译 wheel，先断言 `graph_types.PYG_AVAILABLE`，再跑
+  `--only route-d-template,route-d-docker`。此前没有任何 CI job 同时装 torch 和
+  physicsnemo，GeoTransolver 和 MeshGraphNet 两条 e2e 在 CI 里永远是 SKIP，只有
+  本机手工跑过；现在两条都在 CI 真跑（训练 1 epoch → import → 包内 predict）。
+
+### Changed
+
+- `scaffold_training` 新增 `precheck_timeout: int = 900`。
+- `run_smoke_tests.py` 新增 `--only <module>[,<module>...]`。
+- mypy 修掉上一版遗留的 8 个类型错误（`_state_space` 的 shape 元组、
+  `cae_route_d` 的 `detail` 复用、`import_neural_operator` 的 AST 分支和
+  list/tuple）。
+
+### Not verified here
+
+- MGN e2e 本机仍 SKIP（本机 torch_scatter 残缺，`PYG_AVAILABLE=False`），由 CI
+  `mgn-cpu` job 覆盖；本机没有 Docker，Docker 路径仍只在 CI 和开发机验证。
+
 ## v0.24.1 - 2026-12-22（`runner="auto"` 不再隐式拉取镜像；Route D smoke 不再因首个作业失败而中止）
 
 ### Fixed
@@ -101,8 +174,10 @@ Docker 路径用一个替身 `docker` CLI 验证（参数列表、挂载、容�
   states use the exact ZOH response as truth, larger ones backward-Euler
   substeps with `|p| h` near 0.02 within a 40,000-solve budget; candidates
   are advanced with `discretize_zoh`; the spectral abscissa is checked
-  before any rollout; `implicit_euler_deviates_from_package_by` and fewer
-  than 10 samples per fastest period are `deployable` vetoes. `projection`
+  before any rollout; fewer than 10 samples per fastest period is a
+  `deployable` veto, while `implicit_euler_deviates_from_package_by` is
+  recorded for Modelica integrators that default to implicit Euler
+  (informational). `projection`
   reports `samples_per_fastest_period`, `reference_discretization`,
   `truth_substeps_per_sample` and `truth_substeps_capped`.
 - Route F, N2: default parameters on a zeta = 5 % structure crashed the

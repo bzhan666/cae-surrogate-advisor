@@ -168,12 +168,15 @@ def fit_surrogate(
         result["package_dir"] = None
         result["cleanup"] = "server"
     status = str(result.get("status"))
+    model_warnings = [str(item) for item in result.get("warnings") or []]
     if status == "not_deployable":
         if response_format == "compact":
             result.pop("report_tail", None)
         result["warning"] = result.get("export_skipped_reason") or (
             "fit completed but the selected model is not deployable"
         )
+        if model_warnings:
+            result["warning"] += "; " + "; ".join(model_warnings)
     elif status != "ok":
         tail = str(result.pop("report_tail", "") or "")
         if tail:
@@ -181,6 +184,10 @@ def fit_surrogate(
                 result["error_tail"] = tail
             else:
                 result["report_tail"] = tail
+    elif model_warnings:
+        if response_format == "compact":
+            result.pop("report_tail", None)
+        result["warning"] = "; ".join(model_warnings)
     elif response_format == "compact":
         result.pop("report_tail", None)
     if response_format == "compact":
