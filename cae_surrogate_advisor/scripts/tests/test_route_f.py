@@ -150,7 +150,7 @@ def run(ctx):
         ))
         and train.get("failed_candidates") == 0
         and train.get("candidates") == (8 if have_pymor else 4)
-        and train.get("validation_scheme", "").startswith("implicit_euler_on_fom"),
+        and train.get("validation_scheme", "").startswith("exact_zoh_expm_on_fom"),
         json.dumps({key: fit.get(key) for key in (
             "status", "deployable", "error", "error_tail")})[:200]
         + " | scan=" + json.dumps([
@@ -166,15 +166,19 @@ def run(ctx):
         and projection_meta.get("steps") == 600
         and abs(float(projection_meta.get("dt", 0.0)) - 0.01) < 1e-9
         and projection_meta.get("shift_rule") == "default_zero"
-        and projection_meta.get("truth", "").startswith("implicit_euler")
-        and (projection_meta.get("package_step_check_zoh_vs_implicit_euler") is None
-             or True)
-        and isinstance(train.get("package_step_check_zoh_vs_implicit_euler"), float)
-        and 0.0 <= train["package_step_check_zoh_vs_implicit_euler"] < 0.05
+        and projection_meta.get("truth", "").startswith("exact_zoh")
+        and projection_meta.get("reference_discretization") == "exact_zoh_expm"
+        and projection_meta.get("samples_per_fastest_period") is not None
+        and projection_meta["samples_per_fastest_period"] >= 10
+        and projection_meta.get("steps_capped") is False
+        and projection_meta.get("deployable_vetoes", []) == []
+        and fit.get("deployable_vetoes", []) == []
+        and isinstance(train.get("implicit_euler_deviates_from_package_by"), float)
+        and train["implicit_euler_deviates_from_package_by"] >= 0.0
         and isinstance(train.get("dt_times_max_abs_pole"), float),
         json.dumps({"projection": {key: projection_meta.get(key) for key in (
             "horizon", "steps", "dt", "horizon_rule")},
-            "zoh": train.get("package_step_check_zoh_vs_implicit_euler")}),
+            "zoh": train.get("implicit_euler_deviates_from_package_by")}),
     )
     check(
         "route F official comparison simulates the .red vendor ROM",
@@ -460,12 +464,15 @@ def run(ctx):
     integ_attempts = integ_projection.get("shift_attempts") or []
     check("route F retries a Krylov shift that lands on a full-order pole",
           not shift_error
-          and integ_projection.get("shift_rule") == "dominant_stable_pole_offset_left"
+          and integ_projection.get("shift_rule") == "dominant_stable_pole_halved"
           and integ_projection.get("krylov_basis_columns", 0) >= 8
           and integ_model.get("selected_order") == 8
           and bool(integ_attempts)
           and integ_attempts[0].get("rule") == "default_zero"
-          and "singular" in str(integ_attempts[0].get("error")),
+          and "singular" in str(integ_attempts[0].get("error"))
+          and any(item.get("rule") == "dominant_stable_pole_halved"
+                  and item.get("columns", 0) >= 8 and "error" not in item
+                  for item in integ_attempts),
           shift_error or json.dumps({
               "rule": integ_projection.get("shift_rule"),
               "columns": integ_projection.get("krylov_basis_columns"),
@@ -512,3 +519,239 @@ def run(ctx):
     check("route F still refuses an explicit order above the full order",
           ">= the full order 5" in explicit_error and "lower orders" in explicit_error,
           explicit_error[:200])
+
+    # ---- N1: the validation truth must be the discretization the package
+    # deploys.  A 5 %-damped 20-state structure used to pass at 1e-9 because
+    # the FOM truth and every candidate were integrated with the same
+    # over-damped backward Euler; against exact ZOH the same ROM was 1e-3.
+    zeta = 0.05
+    a_modal = np.zeros((20, 20))
+    for index, omega in enumerate(np.linspace(0.5, 5.0, 10)):
+        sigma = zeta * omega
+        a_modal[2 * index:2 * index + 2, 2 * index:2 * index + 2] = [
+            [-sigma, omega], [-omega, -sigma]]
+    rng_modal = np.random.default_rng(5)
+    b_modal = rng_modal.standard_normal((20, 1))
+    c_modal = rng_modal.standard_normal((2, 20))
+    modal_path = work / "modal_damped.npz"
+    np.savez(modal_path, A=a_modal, B=b_modal, C=c_modal)
+    modal_fit = mcp_mod.fit_surrogate(
+        route="F", data_dir=str(modal_path),
+        params="method=krylov;orders=16;deployable_rel_l2=1e-2",
+        output=str(work / "fit_f_modal"),
+    )
+    modal_metrics = modal_fit.get("metrics") or {}
+    modal_validation = modal_metrics.get("validation") or {}
+    modal_projection = modal_metrics.get("projection") or {}
+    modal_dir = Path(str(modal_fit.get("fit_dir") or ""))
+    rom_prediction: np.ndarray | None = None
+    fom_truth: np.ndarray | None = None
+    if (modal_dir / "fit_model.npz").is_file():
+        with np.load(modal_dir / "fit_model.npz", allow_pickle=False) as payload:
+            rom_prediction = np.asarray(payload["step_response"], dtype=float)
+            fom_truth = np.asarray(payload["fom_step_response"], dtype=float)
+    reported_modal = modal_validation.get("relative_l2")
+    true_error = truth_gap = None
+    if (rom_prediction is not None and fom_truth is not None
+            and float(modal_projection.get("dt", 0.0)) > 0.0):
+        dt_modal = float(modal_projection["dt"])
+        ad_modal, bd_modal = projection.discretize_zoh(a_modal, b_modal, dt_modal)
+        state_m = np.zeros((20, 1))
+        exact = np.empty((rom_prediction.shape[0], 1, 2))
+        exact[0] = (c_modal @ state_m).T
+        for step in range(rom_prediction.shape[0] - 1):
+            state_m = ad_modal @ state_m + bd_modal
+            exact[step + 1] = (c_modal @ state_m).T
+        truth_gap = projection.relative_l2(
+            fom_truth.reshape(fom_truth.shape[0], -1), exact.reshape(exact.shape[0], -1))
+        true_error = projection.relative_l2(
+            rom_prediction.reshape(rom_prediction.shape[0], -1),
+            exact.reshape(exact.shape[0], -1))
+    check(
+        "route F validates against the exact ZOH truth the package deploys",
+        modal_fit.get("status") in ("ok", "not_deployable")
+        and modal_projection.get("reference_discretization") == "exact_zoh_expm"
+        and modal_projection.get("samples_per_fastest_period", 0.0) >= 10
+        and (modal_fit.get("metrics") or {}).get("deployable_vetoes") == []
+        and truth_gap is not None and truth_gap < 1e-9
+        and isinstance(reported_modal, float) and true_error is not None
+        and reported_modal <= 3.0 * max(true_error, 1e-12)
+        and true_error <= 3.0 * max(reported_modal, 1e-12)
+        and (modal_fit.get("deployable") is not True or reported_modal < 1e-2),
+        json.dumps({"status": modal_fit.get("status"), "reported": reported_modal,
+                    "truth_gap": truth_gap, "true_error": true_error,
+                    "steps": modal_projection.get("steps"),
+                    "spp": modal_projection.get("samples_per_fastest_period")})[:300],
+    )
+
+    # ---- N2: the same structure under an ill-conditioned similarity
+    # transform is the default-parameter case that used to raise out of the
+    # scan with ``array must not contain infs or NaNs``.  An unstable
+    # candidate must be skipped, never sink the fit.
+    n2_failures = []
+    for seed in (27, 44):
+        rng_t = np.random.default_rng(seed)
+        transform = np.eye(20) + 2.0 * rng_t.standard_normal((20, 20))
+        try:
+            inverse = np.linalg.inv(transform)
+        except np.linalg.LinAlgError:
+            n2_failures.append(f"seed {seed}: singular transform")
+            continue
+        transformed = work / f"ill_conditioned_{seed}.npz"
+        np.savez(transformed, A=transform @ a_modal @ inverse, B=transform @ b_modal,
+                 C=c_modal @ inverse)
+        try:
+            ill_fit = mcp_mod.fit_surrogate(
+                route="F", data_dir=str(transformed),
+                output=str(work / f"fit_f_ill_{seed}"),
+            )
+            ill_status = ill_fit.get("status")
+            ill_validation = (ill_fit.get("metrics") or {}).get("validation") or {}
+        except Exception as exc:  # noqa: BLE001
+            ill_status = f"{type(exc).__name__}: {exc}"
+            ill_validation = {}
+        if ill_status not in ("ok", "not_deployable"):
+            n2_failures.append(f"seed {seed}: {ill_status}")
+        elif (ill_validation.get("relative_l2") or 0.0) > 1e6:
+            n2_failures.append(
+                f"seed {seed}: rel_l2 {ill_validation['relative_l2']:.3g}")
+    check("route F default parameters survive an ill-conditioned 5 % structure",
+          not n2_failures, "; ".join(n2_failures)[:300])
+
+    # ---- N6: orders that cannot be built are reported, not silently
+    # dropped: above the full order, or above the Krylov basis width.
+    rank_path = work / "rank_deficient.npz"
+    np.savez(rank_path, A=np.diag([-1.0, -1.0, -2.0, -3.0]),
+             B=np.array([[1.0], [0.0], [1.0], [0.0]]), C=np.ones((1, 4)))
+    dropped: dict = {}
+    dropped_error = ""
+    try:
+        dropped_model = projection.fit(
+            rank_path, projection.parse_params("orders=2,3,9;steps=20"))["model"]
+        dropped = dropped_model.get("projection", {}).get("orders_dropped") or {}
+    except Exception as exc:  # noqa: BLE001
+        dropped_error = f"{type(exc).__name__}: {exc}"
+    check("route F records orders dropped by the full order or the basis width",
+          not dropped_error
+          and dropped.get("9", "").startswith("order >= full order 4")
+          and dropped.get("3", "").startswith("krylov: basis has 2 columns")
+          and "2" not in dropped,
+          dropped_error or json.dumps(dropped)[:200])
+
+    # ---- N3: sparse D must load, a square matrix without ``_format`` must
+    # be refused instead of read transposed, and a rectangular one is
+    # inferred from the indptr length.
+    from scipy.io import savemat  # noqa: PLC0415
+
+    a_s = np.array([[-1.0, 0.5], [0.0, -2.0]])
+    b_s = np.eye(2)
+    c_s = np.eye(2)
+    d_sparse = sp.csr_matrix(np.array([[0.0, 1.0], [0.0, 0.0]]))
+    n3_failures = []
+    payload_n3: dict = {"A": a_s, "B": b_s, "C": c_s}
+    for name, value in save_npz_keys("csr", d_sparse).items():
+        payload_n3[f"D_{name}"] = value
+    npz_d = work / "sparse_d.npz"
+    np.savez(npz_d, **payload_n3)
+    try:
+        fom_d = state_space.load_state_space(npz_d)
+        if not np.allclose(fom_d.D, d_sparse.toarray()):
+            n3_failures.append(f"npz sparse D read as {fom_d.D!r}")
+    except Exception as exc:  # noqa: BLE001
+        n3_failures.append(f"npz sparse D: {type(exc).__name__}: {exc}")
+    mat_d = work / "sparse_d.mat"
+    savemat(mat_d, {"A": a_s, "B": b_s, "C": c_s, "D": sp.csc_matrix(d_sparse)})
+    try:
+        fom_d = state_space.load_mat(mat_d)
+        if not np.allclose(fom_d.D, d_sparse.toarray()):
+            n3_failures.append(f"mat sparse D read as {fom_d.D!r}")
+    except Exception as exc:  # noqa: BLE001
+        n3_failures.append(f"mat sparse D: {type(exc).__name__}: {exc}")
+    payload_sq: dict = {"B": b_s, "C": c_s}
+    for name, value in save_npz_keys("csr", sp.csr_matrix(a_s)).items():
+        if name != "format":
+            payload_sq[f"A_{name}"] = value
+    npz_sq = work / "square_no_format.npz"
+    np.savez(npz_sq, **payload_sq)
+    sq_error = ""
+    try:
+        state_space.load_state_space(npz_sq)
+    except Exception as exc:  # noqa: BLE001
+        sq_error = f"{type(exc).__name__}: {exc}"
+    if "A_format" not in sq_error or "ambiguous" not in sq_error:
+        n3_failures.append(f"square no-format: {sq_error or 'loaded silently'}")
+    b_52 = sp.csr_matrix(rng.standard_normal((5, 2)))
+    payload_b: dict = {"A": np.diag([-1.0, -2.0, -3.0, -4.0, -5.0]), "C": np.ones((1, 5))}
+    for name, value in save_npz_keys("csr", b_52).items():
+        if name != "format":
+            payload_b[f"B_{name}"] = value
+    npz_b = work / "rect_no_format.npz"
+    np.savez(npz_b, **payload_b)
+    try:
+        fom_b = state_space.load_state_space(npz_b)
+        if not np.allclose(fom_b.B.toarray(), b_52.toarray()):
+            n3_failures.append("rect CSR without format read transposed")
+    except Exception as exc:  # noqa: BLE001
+        n3_failures.append(f"rect no-format: {type(exc).__name__}: {exc}")
+    check("route F loads sparse D and infers rectangular CSR without a format key",
+          not n3_failures, "; ".join(n3_failures)[:300])
+
+    # ---- Large sparse FOM: ARPACK in regular mode never converged on a
+    # clustered spectrum and ran for a quarter of an hour before giving up,
+    # so the horizon fell back to Ritz values of an unstable candidate.  The
+    # dominant poles now come from shift-invert, |p| from Gershgorin, the
+    # truth from backward-Euler substeps, and the ROM is compared with the
+    # exact ZOH response of the same FOM.
+    n_h = 40
+    a_h = sp.diags([np.ones(n_h - 1), -2 * np.ones(n_h), np.ones(n_h - 1)],
+                   [-1, 0, 1], format="csr")
+    b_h = np.zeros((n_h, 1))
+    b_h[0, 0] = 1.0
+    c_h = np.zeros((2, n_h))
+    c_h[0, 0] = 1.0
+    c_h[1, -1] = 1.0
+    heat_path = work / "heat_sparse.npz"
+    heat_payload: dict = {"B": b_h, "C": c_h}
+    for name, value in save_npz_keys("csr", a_h).items():
+        heat_payload[f"A_{name}"] = value
+    np.savez(heat_path, **heat_payload)
+    heat_error = ""
+    heat_model: dict = {}
+    heat_arrays: dict = {}
+    try:
+        heat_fit = projection.fit(heat_path, projection.parse_params(
+            "orders=4,8;irka_dense_limit=4"))
+        heat_model = heat_fit["model"]
+        heat_arrays = heat_fit["arrays"]
+    except Exception as exc:  # noqa: BLE001
+        heat_error = f"{type(exc).__name__}: {exc}"
+    heat_projection = heat_model.get("projection") or {}
+    slowest = 4.0 * np.sin(np.pi / (2 * (n_h + 1))) ** 2
+    heat_true = heat_gap = None
+    if heat_arrays:
+        heat_dt = float(heat_projection.get("dt", 0.0))
+        heat_steps = int(heat_projection.get("steps", 0))
+        fom = state_space.standardize(state_space.load_state_space(heat_path))
+        exact_h = projection.zoh_step_response(fom.A, fom.B, fom.C, fom.D, heat_dt, heat_steps)
+        heat_true = projection.relative_l2(heat_arrays["step_response"], exact_h)
+        heat_gap = projection.relative_l2(heat_arrays["fom_step_response"], exact_h)
+    check("route F sizes a large sparse FOM from shift-invert poles and a BE-substep truth",
+          not heat_error
+          and isinstance(heat_model.get("selected_deployable"), bool)
+          and heat_projection.get("poles_source") == "arpack_shift_invert_near_imaginary_axis"
+          and heat_projection.get("fastest_pole_source") == "gershgorin_bound_plus_dominant_poles"
+          and abs(float(heat_projection.get("horizon", 0.0)) * slowest - 6.0) < 1e-6
+          and heat_projection.get("reference_discretization") == "implicit_euler_substeps"
+          and int(heat_projection.get("truth_substeps_per_sample") or 0) >= 1
+          and heat_projection.get("truth_substeps_capped") is True
+          and heat_true is not None and heat_gap is not None
+          and heat_gap < 1e-3
+          and float(heat_model.get("validation", {}).get("relative_l2") or 0.0)
+          <= 3.0 * max(heat_true, 1e-12),
+          heat_error or json.dumps({
+              "deployable": heat_model.get("selected_deployable"),
+              "horizon": heat_projection.get("horizon"),
+              "reported": (heat_model.get("validation") or {}).get("relative_l2"),
+              "true": heat_true, "truth_gap": heat_gap,
+              "substeps": heat_projection.get("truth_substeps_per_sample"),
+              "seconds": (heat_model.get("train_metrics") or {}).get("total_seconds")})[:400])

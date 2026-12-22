@@ -121,6 +121,9 @@ truncation ROM. Its input is a first-order LTI system, not a dataset: a
 `.mat` (`A/B/C[/D][/E]`), a `.npz` (dense or CSR triplets, plus optional
 `input_names`, `output_names`, `sample_time`) or a Twin Builder ROM Builder
 `.red` container (zip with `project_config.json` + `data.npz` / `rom0.npz`).
+Without `<key>_format`, a non-square sparse matrix is inferred from
+`len(indptr)` (rows+1 -> csr, cols+1 -> csc) and a square one is rejected
+as ambiguous; set `A_format` explicitly for square matrices.
 A directory is resolved as `.mat` -> `.npz` -> `.red`; a sibling `.red` is
 attached as the vendor baseline.
 
@@ -133,8 +136,10 @@ attached as the vendor baseline.
    fall back to the slowest stable pole) and/or pyMOR IRKA (`irka_projection`
    `orth|biorth`; a stage basis keeps IRKA feasible on large systems), then
    validates every candidate against the full-order unit-step response
-   (implicit Euler, one sparse LU per horizon) on `T_end = 6 / |slowest
-   stable pole|` with `dt = T_end / 600`. The smallest candidate under the
+   (exact ZOH up to 1000 states, otherwise backward-Euler substeps; the
+   grid resolves the fastest oscillation with at least 20 samples per
+   period, up to 50,000 steps) on `T_end = 6 / |slowest stable pole|`
+   (shift-invert ARPACK for large sparse FOMs). The smallest candidate under the
    deployable threshold wins; unstable or non-finite candidates are
    rejected and listed in `failed_candidates`.
 3. Any vendor `.red` ROM is simulated on the same grid and reported under
@@ -142,9 +147,11 @@ attached as the vendor baseline.
    open-source ROM and the vendor ROM carry comparable numbers.
 4. The result exports as `continuous_lti_state_space`: `fit_model.{json,npz}`
    + `LTI_ROM.mo`, and a package with ONNX / torch on request. The package
-   uses exact ZOH; the fitter reports `package_step_check_zoh_vs_implicit_euler`
-   so the reference's own discretisation error is visible (it can exceed the
-   ROM error on stiff systems). The domain guard is `time_domain_only`: the
+   uses exact ZOH, and the validation truth is exact ZOH on the full-order
+   model (implicit-Euler substeps only above 1000 states). The fitter reports
+   `implicit_euler_deviates_from_package_by` as a deployability veto, so a
+   reference that disagrees with the package can never certify a ROM. The
+   domain guard is `time_domain_only`: the
    ROM is validated for the identified unit-step response on the exported
    time range, not for arbitrary inputs.
 

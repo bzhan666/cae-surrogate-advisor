@@ -13,6 +13,7 @@ The job contract written by ``scaffold_training`` / ``train.py`` is:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import importlib
 import importlib.metadata
@@ -37,6 +38,20 @@ _RUNTIME_FILES = ("load_model.py", "predict.py")
 _BASE_REQUIREMENTS = ("torch>=2.0", "numpy>=1.24")
 _EXCLUDED_TOP_LEVELS = frozenset({"cae_surrogate_advisor"})
 _REQUIREMENT_NAME = re.compile(r"^[A-Za-z0-9._-]+")
+_DOTTED_MODULE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_REQUIREMENT_SOURCE_NOTES = {
+    "static_imports": (
+        "top-level modules imported by the shipped runtime files "
+        "(builder.py, load_model.py, predict.py), reduced to roots and "
+        "excluding torch's declared dependencies"
+    ),
+    "observed_imports": (
+        "top-level modules imported while building and smoke-testing the "
+        "model, reduced to roots (a distribution another listed "
+        "distribution requires is not repeated) and excluding torch's "
+        "dependency closure including extras"
+    ),
+}
 
 
 class MissingTorchError(ImportError):
@@ -265,7 +280,7 @@ def _normalized_requirement(name: str) -> str:
     return (match.group(0) if match else name.strip()).lower().replace("_", "-")
 
 
-def _requires_names(distribution: str) -> set[str]:
+def _requires_names(distribution: str, include_extras: bool = False) -> set[str]:
     try:
         requires = importlib.metadata.requires(distribution) or []
     except importlib.metadata.PackageNotFoundError:
@@ -273,12 +288,20 @@ def _requires_names(distribution: str) -> set[str]:
     return {
         _normalized_requirement(item)
         for item in requires
-        if "extra ==" not in item and "extra==" not in item
+        if include_extras or ("extra ==" not in item and "extra==" not in item)
     }
 
 
-def _dependency_closure(distributions: set[str]) -> set[str]:
-    """Installed distributions reachable from ``distributions`` (no extras)."""
+def _dependency_closure(
+    distributions: set[str], include_extras: bool = False
+) -> set[str]:
+    """Installed distributions reachable from ``distributions``.
+
+    ``include_extras=True`` also follows ``extra ==`` edges. torch imports
+    ``astunparse`` and ``dill`` unconditionally although its metadata lists
+    them as extras, so pruning against the strict closure made them look
+    like independent runtime dependencies.
+    """
     seen: set[str] = set()
     pending = list(distributions)
     while pending:
@@ -286,8 +309,35 @@ def _dependency_closure(distributions: set[str]) -> set[str]:
         if current in seen:
             continue
         seen.add(current)
-        pending.extend(_requires_names(current) - seen)
+        pending.extend(_requires_names(current, include_extras) - seen)
     return seen - distributions
+
+
+def _static_import_roots(files: tuple[Path, ...]) -> set[str]:
+    """Top-level modules named by imports in the shipped runtime sources."""
+    roots: set[str] = set()
+    for item in files:
+        path = Path(item)
+        if not path.is_file():
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    roots.add(alias.name.split(".", 1)[0])
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module:
+                    roots.add(node.module.split(".", 1)[0])
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                # Templates resolve optional backends through
+                # importlib.import_module over a tuple of dotted names.
+                candidate = node.value.strip()
+                if _DOTTED_MODULE.match(candidate):
+                    roots.add(candidate.split(".", 1)[0])
+    return roots
 
 
 def _importable_by_name(name: str) -> bool:
@@ -299,23 +349,44 @@ def _importable_by_name(name: str) -> bool:
 
 
 def _runtime_requirements(
-    before: set[str], local_dirs: tuple[Path, ...] = ()
+    before: set[str],
+    local_dirs: tuple[Path, ...] = (),
+    static_files: tuple[Path, ...] = (),
 ) -> dict:
-    """Root third-party distributions the builder imported beyond torch.
+    """Root third-party distributions the portable package needs beyond torch.
+
+    ``static_imports`` scans the shipped runtime sources and wins when it
+    finds anything: it sees imports that ``sys.modules`` misses (a template
+    that resolves ``physicsnemo`` through ``importlib.import_module``) and
+    ignores everything torch pulled in while the builder ran. Otherwise the
+    observed ``sys.modules`` diff is used, pruned with torch's dependency
+    closure *including* extras edges so extras-only dependencies such as
+    ``astunparse`` and ``dill`` do not surface as roots.
 
     The portable package must declare everything the checkpoint needs at
     inference time (for example ``physicsnemo`` for the GeoTransolver
     template). Only roots are kept: a distribution that another listed
     distribution already requires is installed with it.
     """
-    excluded = _dependency_closure({"torch"}) | {"torch", "numpy"}
     top_levels = {module.split(".", 1)[0] for module in set(sys.modules) - before}
-    names = sorted(
+    observed = sorted(
         name for name in top_levels
         if name and not name.startswith("_")
         and name not in sys.stdlib_module_names
         and name not in _EXCLUDED_TOP_LEVELS
     )
+    static = _static_import_roots(static_files)
+    static_names = [name for name in observed if name in static]
+    if static_names:
+        names = static_names
+        excluded = _dependency_closure({"torch"}) | {"torch", "numpy"}
+        source = "static_imports"
+    else:
+        names = observed
+        excluded = _dependency_closure(
+            {"torch"}, include_extras=True
+        ) | {"torch", "numpy"}
+        source = "observed_imports"
     try:
         mapping = importlib.metadata.packages_distributions()
     except Exception:  # noqa: BLE001 - broken site-packages metadata must not block export
@@ -362,7 +433,9 @@ def _runtime_requirements(
             except importlib.metadata.PackageNotFoundError:
                 version = None
             roots[key] = {
-                "module": name, "distribution": distribution, "version": version
+                "module": name,
+                "distribution": distribution,
+                "version_tested": version,
             }
     closures = {key: _dependency_closure({key}) for key in roots}
     packages = [
@@ -371,19 +444,22 @@ def _runtime_requirements(
     ]
     if not packages:
         packages = [roots[key] for key in sorted(roots)]
-    return {"packages": packages, "unresolved_modules": sorted(unresolved)}
+    return {
+        "packages": packages,
+        "unresolved_modules": sorted(unresolved),
+        "source": source,
+    }
 
 
 def _requirement_specs(packages: list[dict]) -> list[str]:
-    specs: list[str] = []
-    for item in packages:
-        if not item.get("distribution"):
-            continue
-        spec = str(item["distribution"])
-        if item.get("version"):
-            spec += f">={item['version']}"
-        specs.append(spec)
-    return specs
+    # No version floor: the exporter runs on the training machine, so its
+    # installed versions are not a valid lower bound for the runtime image.
+    # The tested version is recorded as ``version_tested`` in the manifest.
+    return [
+        str(item["distribution"])
+        for item in packages
+        if item.get("distribution")
+    ]
 
 
 def _requirements_text(packages: list[dict]) -> str:
@@ -484,11 +560,9 @@ def _write_metadata(
             "input_format": "JSON: {inputs:{name:[values]}, ood_policy?:\"clamp\"|\"error\"}",
             "output_format": "JSON",
             "runtime_requirements": {
-                "source": (
-                    "top-level modules imported while building and smoke-testing "
-                    "the model, reduced to roots (a distribution another listed "
-                    "distribution requires is not repeated) and excluding torch's "
-                    "declared dependencies"
+                "source": runtime_requirements.get("source") or "observed_imports",
+                "source_note": _REQUIREMENT_SOURCE_NOTES.get(
+                    runtime_requirements.get("source") or "observed_imports", ""
                 ),
                 "packages": runtime_requirements.get("packages") or [],
                 "unresolved_modules": runtime_requirements.get("unresolved_modules") or [],
@@ -591,8 +665,19 @@ def import_job(job_dir: Path, output_dir: Path) -> dict:
     _load_state(model, state)
     parameter_count = int(sum(parameter.numel() for parameter in model.parameters()))
     forward = _forward_smoke(torch, model, arch)
+    inference_dir = Path(__file__).with_name("neural_operator_inference")
+    static_files = tuple(
+        path for path in (
+            builder_file,
+            inference_dir / "load_model.py",
+            inference_dir / "predict.py",
+        )
+        if path is not None and Path(path).is_file()
+    )
     runtime_requirements = _runtime_requirements(
-        before_modules, (job_dir, Path(__file__).resolve().parent)
+        before_modules,
+        (job_dir, Path(__file__).resolve().parent),
+        static_files=static_files,
     )
     exports = {
         "pt": {

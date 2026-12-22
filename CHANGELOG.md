@@ -1,5 +1,82 @@
 # Changelog
 
+## v0.23.4 - 2026-12-22（opencode v0.23.3 评审修复）
+
+### Fixed
+
+- Route F validation truth, N1: the FOM reference and every candidate were
+  advanced with the same backward Euler on a grid sized by the slowest pole
+  alone, so for `omega * dt >> 1` both were over-damped identically, the
+  error cancelled and `validation.relative_l2` measured how alike two BE
+  rollouts were, not how accurate the shipped (exact-ZOH) ROM was: a 5 %
+  structure was reported at 2e-4 against a true 2e-2, unstable Krylov
+  candidates at 2.4e-9. Now the grid is capped at
+  `dt <= 2 pi / (20 * omega_max)` (up to 50,000 steps), FOMs up to 1000
+  states use the exact ZOH response as truth, larger ones backward-Euler
+  substeps with `|p| h` near 0.02 within a 40,000-solve budget; candidates
+  are advanced with `discretize_zoh`; the spectral abscissa is checked
+  before any rollout; `implicit_euler_deviates_from_package_by` and fewer
+  than 10 samples per fastest period are `deployable` vetoes. `projection`
+  reports `samples_per_fastest_period`, `reference_discretization`,
+  `truth_substeps_per_sample` and `truth_substeps_capped`.
+- Route F, N2: default parameters on a zeta = 5 % structure crashed the
+  whole fit (`ValueError: array must not contain infs or NaNs` from
+  `lu_solve`): the Krylov path had no exception guard and rolled out the
+  unstable candidate the new `auto_full_order_minus_one` default produced.
+  Unstable candidates are skipped before the rollout, the Krylov path has
+  the same guard as IRKA, and `step_response` raises `StateSpaceError` on
+  the first non-finite state.
+- Route F loader, N3: a sparse matrix without `<key>_format` was always
+  read as CSC, so a non-symmetric CSR `A` was silently transposed and a
+  rectangular CSR `B` crashed in scipy; sparse `D` was not densified. The
+  format is inferred from the indptr length, a square matrix is refused
+  with a request for `A_format`, and `D` is densified like `B`/`C`.
+- Route F, N4: the fallback shift ladder started 0.1 % left of the dominant
+  pole, which was accepted first and collapsed the basis (order-6 relL2
+  0.92 against 0.18 for the halved shift on the integrator fixture). The
+  halved shift comes first, every attempt is recorded with its column
+  count, and the widest basis wins when none reaches the wanted width.
+- Route F, N6: orders dropped by the full order or by the basis width are
+  recorded in `orders_dropped` instead of vanishing.
+- Route D, N7: `run_training` on a finished job now explains how to rerun
+  (copy the job directory, or set `job.json` status to `failed` and remove
+  `result.json`).
+- `result_contract.finite_numbers` never cleaned a NaN or inf (the identity
+  comparison was always false); it now uses `np.isfinite` and handles
+  tuples.
+- Route F, found while re-running the 10,000-state heat baseline: ARPACK in
+  regular mode (`which="LR"`/`"SR"`) never converges on a clustered
+  spectrum and burns its default `maxiter = 10 n` restarts, 13 minutes per
+  call, before `fom_poles` gave up; the horizon then came from Ritz values
+  of a possibly unstable candidate. Large sparse FOMs now search the
+  dominant poles with shift-invert around a point just left of the origin
+  (`maxiter` 1000; 0.05 s on the heat model, poles to 1e-15), bound `|p|`
+  by Gershgorin discs instead of a second ARPACK call, and size the horizon
+  from the FOM's own poles. `step_response` also crashed with a dense `A`
+  larger than `irka_dense_limit` (`ndarray.tocsc`).
+
+### Changed
+
+- Route D portable package requirements, N5: the `sys.modules` difference
+  wrote 16 unrelated entries (`Cython`, `gmpy2`, `pyOpenSSL`, `bcrypt`,
+  ...) with the dev machine's version floors into `inference/requirements.txt`.
+  Requirements are now computed from a static import scan of
+  `model/builder.py`, `load_model.py`, `predict.py` and the architecture
+  module (`manifest.runtime_requirements.source: static_imports`; the
+  observed-module scan remains the fallback), the tested version is
+  recorded as `version_tested`, and no `>=` floor is written.
+- `cae_fit_common.fit_metrics` passes `deployable_vetoes` through.
+
+### Verified
+
+- Full suite 196/197, 1 posix skip, 0 fail; `test_route_f` 26/26.
+- zeta = 5 %, n = 20: reported 0.0155 against the exact ZOH truth (gap
+  0.0), 20 samples per fastest period; the default parameters return
+  `not_deployable`, never an error.
+- n = 10,000 sparse heat conduction: 5 s wall (26 minutes in ARPACK before
+  the fix), ROM against the analytic step response 9e-9, DC gain 1e-16;
+  the reported 4.7e-7 is the BE truth's own error, i.e. conservative.
+
 ## v0.23.3 - 2026-12-21（opencode v0.23.2 评审修复）
 
 ### Fixed

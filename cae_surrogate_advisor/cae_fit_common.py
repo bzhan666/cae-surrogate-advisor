@@ -191,7 +191,7 @@ def fit_metrics(payload: dict) -> dict:
     for key in (
         "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
         "projection", "order_scan", "official_comparison", "dead_inputs",
-        "fom", "deployables",
+        "fom", "deployables", "deployable_vetoes",
     ):
         if key in payload:
             metrics[key] = payload[key]

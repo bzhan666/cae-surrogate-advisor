@@ -428,11 +428,12 @@ Lessons:
    the fitter falls back to the real part of the stable pole closest to
    the imaginary axis (-0.5501) and records `shift_rule`. Without that
    fallback the Krylov solve fails on a perfectly reducible model.
-4. **Reference discretization gap.** Synthetic package vs exact-ZOH FOM
-   1.0e-6; package vs the fitter's implicit-Euler truth 1.2e-2.
-   `package_step_check_zoh_vs_implicit_euler` = 7.3e-3 is the
-   implicit-Euler error of the ROM itself, so the gap belongs to the
-   reference, not the ROM.
+4. **Reference discretization gap.** The synthetic fixture is small
+   enough for exact ZOH, so the fitter's truth and the package agree to
+   1.0e-6. The old implicit-Euler truth differed from the package by
+   1.2e-2; that gap is now measured by
+   `implicit_euler_deviates_from_package_by` and vetoes deployment
+   instead of being mistaken for ROM error.
 5. **Dead input.** The synthetic fixture has one zero `B` column: it is
    listed in `dead_inputs`, gets `selected_order: 0` in `channels`, and
    does not dilute the metric.

@@ -770,7 +770,15 @@ def run_training(
         path, job = _finalize(path, job, None)
         restarted_stale = True
     elif status in ("completed", "not_deployable"):
-        return _status_payload(path, job, note="training already finished")
+        return _status_payload(
+            path,
+            job,
+            note=(
+                "training already finished; to rerun, copy the job directory, "
+                "or set status to \"failed\" in job.json and delete result.json, "
+                "then call run_training again"
+            ),
+        )
     if not job.get("executable"):
         return _error(
             "job has no training entrypoint; call scaffold_training again "

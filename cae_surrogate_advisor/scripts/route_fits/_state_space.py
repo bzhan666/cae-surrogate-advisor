@@ -10,7 +10,10 @@ Accepted layouts
                optional ``input_names`` / ``output_names`` char arrays.
 ``.npz``       A/B/C[/D][/E] as dense arrays, ``scipy.sparse.save_npz`` keys
                (``A_data``/``A_indices``/``A_indptr``/``A_shape`` and an
-               optional ``A_format`` = csc/csr/bsr; a file written by
+               optional ``A_format`` = csc/csr/bsr -- without it a non-square
+               matrix is inferred from ``len(indptr)`` (rows+1 -> csr,
+               cols+1 -> csc) and a square one is rejected as ambiguous; a
+               file written by
                ``scipy.sparse.save_npz`` itself, with unprefixed keys, is read
                as A) or the Twin Builder structured COO triplets (fields
                ``row``/``col``/``data`` plus ``attributes.json`` or
@@ -120,7 +123,11 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
     """Rebuild a matrix stored in the ``scipy.sparse.save_npz`` key layout.
 
     ``prefix`` defaults to ``<key>_`` (several matrices in one NPZ); an empty
-    prefix reads a file written by ``scipy.sparse.save_npz`` itself.
+    prefix reads a file written by ``scipy.sparse.save_npz`` itself.  Without
+    ``<prefix>format`` a non-square matrix is inferred from ``len(indptr)``:
+    ``rows + 1`` (and not ``cols + 1``) means csr, the other way round csc.
+    A square matrix is ambiguous (CSR and CSC indptr have the same length)
+    and is rejected instead of silently loading ``A`` transposed.
     """
     prefix = f"{key}_" if prefix is None else prefix
     required = [f"{prefix}{part}" for part in ("data", "indices", "indptr", "shape")]
@@ -130,11 +137,22 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
             f"sparse matrix {key!r} is missing {missing}; expected the "
             "A_data/A_indices/A_indptr/A_shape layout of scipy.sparse.save_npz"
         )
-    fmt = "csc"
+    shape = tuple(int(item) for item in payload[f"{prefix}shape"])
+    indptr_length = int(np.asarray(payload[f"{prefix}indptr"]).size)
     format_key = f"{prefix}format"
     if format_key in payload.files:
         raw = np.asarray(payload[format_key]).reshape(-1)[0]
         fmt = (raw.decode("ascii") if isinstance(raw, bytes) else str(raw)).strip().lower()
+    elif indptr_length == shape[0] + 1 and indptr_length != shape[1] + 1:
+        fmt = "csr"
+    elif indptr_length == shape[1] + 1 and indptr_length != shape[0] + 1:
+        fmt = "csc"
+    else:
+        raise StateSpaceError(
+            f"sparse matrix {key!r} is ambiguous: it has no {format_key!r} and its "
+            f"indptr length {indptr_length} fits both csr and csc for shape {shape}; add "
+            f"{format_key} (csc/csr/bsr) to the file"
+        )
     if fmt not in _SPARSE_FORMATS:
         raise StateSpaceError(
             f"sparse matrix {key!r} uses format {fmt!r}; re-save it with "
@@ -145,7 +163,7 @@ def _sparse_from_prefixed_keys(payload: Any, key: str, prefix: str | None = None
         (np.asarray(payload[f"{prefix}data"], dtype=float),
          np.asarray(payload[f"{prefix}indices"], dtype=np.int64),
          np.asarray(payload[f"{prefix}indptr"], dtype=np.int64)),
-        shape=tuple(int(item) for item in payload[f"{prefix}shape"]),
+        shape=shape,
     ).tocsc()
 
 
@@ -230,7 +248,10 @@ def _assemble(
         A=_as_csc(matrices["A"]),
         B=_as_csc(matrices["B"]),
         C=_as_csc(matrices["C"]),
-        D=np.asarray(matrices["D"], dtype=float),
+        D=(
+            matrices["D"].toarray() if sp.issparse(matrices["D"])
+            else np.asarray(matrices["D"], dtype=float)
+        ),
         E=_as_csc(matrices["E"]) if "E" in matrices else None,
         input_names=_names(input_names, m, "u"),
         output_names=_names(output_names, p, "y"),

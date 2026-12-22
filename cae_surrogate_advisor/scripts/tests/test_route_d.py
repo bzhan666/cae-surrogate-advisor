@@ -150,6 +150,12 @@ def run(ctx):
           and state.get("returncode") is None
           and state.get("result", {}).get("deployable") is True,
           json.dumps(state.get("result", {}))[:200])
+    rerun = route_d.run_training(str(route_d_dir))
+    check("route d run_training explains how to rerun a finished job",
+          rerun.get("status") in ("completed", "not_deployable")
+          and "copy the job directory" in str(rerun.get("note"))
+          and "result.json" in str(rerun.get("note")),
+          json.dumps(rerun)[:300])
 
     route_d_package = work / "surrogate_package_route_d"
     imported = route_d.import_fit_result(

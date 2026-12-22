@@ -164,19 +164,20 @@ Return keys added on top of the shared fit payload (`status`, `route`,
 | Key | Meaning |
 |---|---|
 | `metrics.order_scan` | every candidate: `order`, `method`, `stable`, `max_rel_l2`, `mean_rel_l2`, `seconds`, `spectral_abscissa`, optional `error` / `irka` (`converged`, `iterations`, `conv_crit_last`, `reduced_e_condition_number`) |
-| `metrics.projection` | `shifts`, `shift_rule`, `horizon`, `steps`, `dt`, `horizon_rule`, `poles_source`, `truth: implicit_euler_unit_step_on_full_order_model`, `stage_order` |
+| `metrics.projection` | `shifts`, `shift_rule`, `horizon`, `steps`, `dt`, `horizon_rule`, `poles_source`, `steps_requested`, `dt_rule`, `samples_per_fastest_period`, `steps_capped`, `fastest_pole_source`, `reference_discretization` (`exact_zoh_expm` / `implicit_euler_substeps`), `truth`, `truth_substeps_per_sample`, `truth_substeps_capped`, `orders_dropped`, `deployable_vetoes`, `stage_order` |
 | `metrics.official_comparison` | `status` (`compared` / `no_vendor_baseline` / `missing`), `vendors[]` (name, order, `simulated`, `max_rel_l2`, nominal fidelity) and `best_max_rel_l2` |
 | `metrics.dead_inputs` | zero columns of `B`; `channels[]` marks them `dead_input: true`, `selected_order: 0` |
 | `metrics.fom` | full order, input/output counts, sparsity, `E_form`, standardization |
-| `metrics.train_metrics` | `package_step_check_zoh_vs_implicit_euler`, `dt_times_max_abs_pole`, `validation_scheme`, `candidates`, `failed_candidates`, `total_seconds` |
+| `metrics.train_metrics` | `implicit_euler_deviates_from_package_by`, `dt_times_max_abs_pole`, `validation_scheme`, `candidates`, `failed_candidates`, `total_seconds` |
 | `deployables` | `LTI_ROM.mo` copied into `package/model/` |
 
 The packaged `domain_guard` is `time_domain_only`: the ROM reproduces the
 unit-step response on `[0, horizon]`; no amplitude range was sampled, so
 amplitude linearity is the caller's check. `validation` is the selected
-candidate's metric against the implicit-Euler FOM reference; the exact-ZOH
-package differs from that reference by the reference's own discretization
-error (`package_step_check_zoh_vs_implicit_euler`).
+candidate's exact-ZOH rollout against `reference_discretization` on the
+full-order model (`exact_zoh_expm` up to 1000 states, otherwise
+`implicit_euler_substeps`); when the fallback reference is used,
+`implicit_euler_deviates_from_package_by` is a deployability veto.
 
 ## Release hygiene
 

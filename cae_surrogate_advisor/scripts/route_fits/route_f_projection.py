@@ -3,9 +3,11 @@
 The input is a first-order system ``E dx/dt = A x + B u``, ``y = C x + D u``
 read from a ``.mat`` / ``.npz`` file or a Twin Builder ROM Builder ``.red``
 container.  Krylov (shift-and-invert Arnoldi) and IRKA (pyMOR) bases are
-projected onto the full-order model, every candidate is compared with the
-FOM's implicit-Euler unit-step response on a horizon set by the slowest pole,
-and the smallest stable candidate under the deployability threshold wins.
+projected onto the full-order model, every candidate is integrated with the
+same exact zero-order hold the deployed package uses and compared with the
+FOM's unit-step response (exact ZOH for small FOMs, backward-Euler substeps
+for large ones) on a grid that resolves the fastest oscillation; the
+smallest stable candidate under the deployability threshold wins.
 pyMOR is imported only inside the IRKA branch, so the Krylov path and the
 MCP process never load it.
 """
@@ -70,6 +72,26 @@ _SINGULAR_PIVOT_RATIO = 1e-12
 # |Re p| <= _UNDAMPED_RATIO * |p| marks an undamped oscillation whose decay
 # time is meaningless but whose period still bounds the validation horizon.
 _UNDAMPED_RATIO = 1e-12
+# The deployed package integrates with exact ZOH at ``sample_period``, so the
+# validation grid must resolve the fastest oscillation instead of being sized
+# by the slowest pole alone (that grid aliased the fast modes and let a 5 %
+# ROM pass as 1e-4).  Fewer samples per period than the minimum veto
+# ``deployable`` whatever the measured error is.
+_SAMPLES_PER_PERIOD = 20
+_MIN_SAMPLES_PER_PERIOD = 10
+_MAX_STEPS = 50_000
+# FOMs up to this order get an exact exponential reference; larger ones use
+# backward-Euler substeps whose |p| h stays near the target, within a solve
+# budget so a 10,000-state model does not run for minutes.
+_EXACT_REFERENCE_ORDER = 1000
+_SUBSTEP_POLE_TARGET = 0.02
+_MAX_SUBSTEPS = 64
+_TRUTH_SOLVE_BUDGET = 40_000
+# Dominant-pole search on a large sparse FOM: shift-invert this far left of
+# the origin (relative to the Gershgorin bound), and give up after this many
+# restarts instead of scipy's default ``10 n``.
+_DOMINANT_POLE_SHIFT_RATIO = 1e-9
+_ARPACK_MAXITER = 1000
 
 
 def _int(params: dict, key: str, default: int, minimum: int | None = None) -> int:
@@ -289,15 +311,45 @@ def krylov_basis(
 
 
 def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str]:
-    """Poles closest to the imaginary axis, or all poles for small dense FOMs."""
+    """Poles closest to the imaginary axis, or all poles for small dense FOMs.
+
+    ARPACK in regular mode cannot resolve a clustered end of the spectrum: a
+    10,000-state heat-conduction model keeps its dominant poles within 1e-5
+    of each other and of the origin, Lanczos never converges and burns its
+    default ``maxiter = 10 n`` restarts (a quarter of an hour) before giving
+    up.  Shift-invert around a point just left of the origin converges in a
+    few solves; a pole at the origin (integrator) only makes the pivot small,
+    never exactly singular.
+    """
     n = a_std.shape[0]
     if n <= dense_limit:
         return np.linalg.eigvals(_dense(a_std)), "dense_eigvals"
+    sigma = -_DOMINANT_POLE_SHIFT_RATIO * max(1.0, gershgorin_magnitude(a_std))
     try:
-        values = spla.eigs(a_std, k=min(8, n - 2), which="LR", return_eigenvectors=False)
-    except (spla.ArpackNoConvergence, spla.ArpackError, TypeError, ValueError):
+        values = spla.eigs(
+            a_std, k=min(8, n - 2), sigma=sigma, which="LM",
+            return_eigenvectors=False, maxiter=_ARPACK_MAXITER,
+        )
+    except (RuntimeError, spla.ArpackNoConvergence, spla.ArpackError, TypeError, ValueError):
         return np.zeros(0, dtype=complex), "unavailable"
-    return np.asarray(values, dtype=complex), "arpack_largest_real"
+    return np.asarray(values, dtype=complex), "arpack_shift_invert_near_imaginary_axis"
+
+
+def gershgorin_magnitude(a_std: Any) -> float:
+    """``max_i |a_ii| + sum_{j != i} |a_ij|``: an upper bound on every ``|p|``.
+
+    Exact for a Toeplitz Laplacian and free of eigensolves; conservative
+    (harmlessly large) for FEM matrices with a wide stiffness spread.
+    """
+    if sp.issparse(a_std):
+        matrix = a_std.tocsr()
+    else:
+        matrix = sp.csr_matrix(np.asarray(a_std, dtype=float))
+    diagonal = np.abs(matrix.diagonal())
+    if not diagonal.size:
+        return 0.0
+    radius = np.asarray(abs(matrix).sum(axis=1)).ravel() - diagonal
+    return float(np.max(diagonal + radius))
 
 
 def horizon_from_poles(poles: np.ndarray, factor: float) -> tuple[float, str]:
@@ -330,12 +382,77 @@ def horizon_from_poles(poles: np.ndarray, factor: float) -> tuple[float, str]:
     return 1.0, "default_horizon_no_poles"
 
 
+def fastest_pole_magnitude(
+    a_std: Any, known_poles: np.ndarray, dense_limit: int,
+) -> tuple[float, float, str]:
+    """Largest |p| and largest |Im p| of the FOM.
+
+    Dense FOMs use the full spectrum.  A large sparse FOM only has the
+    dominant poles from the shift-invert search in hand, so ``|p|`` is
+    bounded by the Gershgorin discs (ARPACK in regular mode cannot find the
+    fastest pole of a clustered spectrum either, and the bound is capped by
+    the solve budget anyway).  The oscillation frequency comes from the
+    dominant poles: a disc bound on ``|Im p|`` is the full disc radius, which
+    would veto every real-symmetric FOM.  Returns ``(pole_magnitude,
+    omega_max, source)``: the magnitude bounds the backward-Euler substep
+    size, the frequency sizes the validation grid.
+    """
+    n = a_std.shape[0]
+    known = np.asarray(known_poles, dtype=complex)
+    if n <= dense_limit:
+        poles = known if known.size == n else np.linalg.eigvals(_dense(a_std))
+        magnitude = float(np.max(np.abs(poles))) if poles.size else 0.0
+        omega = float(np.max(np.abs(np.imag(poles)))) if poles.size else 0.0
+        return magnitude, omega, "dense_eigvals"
+    magnitude = float(np.max(np.abs(known))) if known.size else 0.0
+    omega = float(np.max(np.abs(np.imag(known)))) if known.size else 0.0
+    return max(magnitude, gershgorin_magnitude(a_std)), omega, "gershgorin_bound_plus_dominant_poles"
+
+
+def sampling_plan(
+    horizon: float, steps_requested: int, omega_max: float,
+) -> tuple[int, float, dict[str, Any]]:
+    """Sample grid for the validation: ``horizon / steps`` with a cap on ``dt``.
+
+    ``dt`` may not exceed ``2 pi / (_SAMPLES_PER_PERIOD * omega_max)``, so the
+    fastest oscillation of the FOM is resolved on the grid the package will
+    be deployed with.  The step count is raised to meet the cap and bounded
+    by ``_MAX_STEPS``; ``samples_per_fastest_period`` is reported either way
+    because the deployability veto reads it.
+    """
+    dt_cap = 2.0 * np.pi / (_SAMPLES_PER_PERIOD * omega_max) if omega_max > 0.0 else float("inf")
+    steps = int(steps_requested)
+    capped = False
+    if horizon / steps > dt_cap:
+        steps = int(np.ceil(horizon / dt_cap))
+        if steps > _MAX_STEPS:
+            steps = _MAX_STEPS
+            capped = True
+    dt = horizon / steps
+    samples_per_period = (
+        float(2.0 * np.pi / (omega_max * dt)) if omega_max > 0.0 and dt > 0.0 else None
+    )
+    return steps, dt, {
+        "steps_requested": int(steps_requested),
+        "dt_rule": (
+            "horizon_over_requested_steps" if steps == int(steps_requested)
+            else "resolved_fastest_oscillation"
+        ),
+        "samples_per_fastest_period": samples_per_period,
+        "steps_capped": capped,
+    }
+
+
 def _fallback_shift_candidates(a_std: Any, dense_limit: int) -> list[tuple[complex, str]]:
     """Shifts left of the stable pole closest to the imaginary axis.
 
     The dominant stable pole itself is a forbidden target: ``sI - A`` is
     exactly singular there, and a shift that merely rounds onto it yields an
     LU factorization with a near-zero pivot that ``splu`` accepts silently.
+    Halving comes first: a shift 0.1 % or 1 % left of the dominant pole
+    gives a shift-invert gain of 1e3..1e4 on that pole against ~1 on the
+    next one, which collapses the basis onto a single mode (order-6 relL2
+    0.92 against 0.18 for the halved shift on the integrator fixture).
     """
     poles, source = fom_poles(a_std, dense_limit)
     if source == "unavailable" or not poles.size:
@@ -345,9 +462,9 @@ def _fallback_shift_candidates(a_std: Any, dense_limit: int) -> list[tuple[compl
         return []
     sigma = float(np.max(stable))
     return [
-        (complex(sigma - max(1e-3 * abs(sigma), 1e-6)), "dominant_stable_pole_offset_left"),
-        (complex(sigma - max(1e-2 * abs(sigma), 1e-5)), "dominant_stable_pole_offset_left_1pct"),
         (complex(sigma / 2.0), "dominant_stable_pole_halved"),
+        (complex(sigma - max(1e-2 * abs(sigma), 1e-5)), "dominant_stable_pole_offset_left_1pct"),
+        (complex(sigma - max(1e-3 * abs(sigma), 1e-6)), "dominant_stable_pole_offset_left"),
     ]
 
 
@@ -361,35 +478,104 @@ def _shift_attempt(shifts: list[complex], rule: str, **extra: Any) -> dict[str, 
 
 def step_response(
     a: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int, dense_limit: int,
+    substeps: int = 1,
 ) -> np.ndarray:
-    """Backward-Euler unit-step response with shape (steps+1, n_inputs, n_outputs)."""
+    """Backward-Euler unit-step response with shape (steps+1, n_inputs, n_outputs).
+
+    ``substeps`` backward-Euler steps of ``dt / substeps`` are taken between
+    consecutive samples.  A state that stops being finite raises
+    ``StateSpaceError`` instead of reaching ``lu_solve`` (which rejects
+    non-finite input with a bare ``ValueError``) or silently poisoning a
+    sparse solve.
+    """
     n = a.shape[0]
     m = b.shape[1]
+    h = dt / max(int(substeps), 1)
     state = np.zeros((n, m))
     out = np.empty((steps + 1, m, c.shape[0]))
     out[0] = (c @ state).T + d.T
     if steps <= 0:
         return out
     if sp.issparse(a):
-        operator = (sp.identity(n, format="csc") - dt * a).tocsc()
+        operator = (sp.identity(n, format="csc") - h * a).tocsc()
     else:
-        operator = np.eye(n) - dt * np.asarray(a, dtype=float)
+        operator = np.eye(n) - h * np.asarray(a, dtype=float)
     if n <= dense_limit:
         lu_piv = scipy.linalg.lu_factor(_dense(operator))
 
         def solve(rhs: np.ndarray) -> np.ndarray:
             return scipy.linalg.lu_solve(lu_piv, rhs)
     else:
-        factor = spla.splu(operator.tocsc())
+        factor = spla.splu(sp.csc_matrix(operator))
 
         def solve(rhs: np.ndarray) -> np.ndarray:
             return np.asarray(factor.solve(rhs))
 
-    constant = dt * b
+    constant = h * b
     for index in range(1, steps + 1):
-        state = solve(state + constant)
+        for _ in range(max(int(substeps), 1)):
+            state = solve(state + constant)
+            if not np.isfinite(state).all():
+                raise StateSpaceError(
+                    "backward-Euler rollout produced a non-finite state; the operator "
+                    "(I - h A) is singular or the response diverges on this grid"
+                )
         out[index] = (c @ state).T + d.T
     return out
+
+
+def zoh_step_response(
+    a: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int,
+) -> np.ndarray:
+    """Exact zero-order-hold unit-step response, shape (steps+1, n_inputs, n_outputs).
+
+    This is the integrator the deployed package uses, so the candidate that
+    is validated here is the candidate that ships.
+    """
+    a_dense = _dense(a)
+    ad, bd = discretize_zoh(a_dense, np.asarray(b, dtype=float), dt)
+    m = b.shape[1]
+    state = np.zeros((a_dense.shape[0], m))
+    out = np.empty((steps + 1, m, c.shape[0]))
+    out[0] = (c @ state).T + d.T
+    for index in range(steps):
+        state = ad @ state + bd
+        out[index + 1] = (c @ state).T + d.T
+    return out
+
+
+def reference_response(
+    a_std: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int,
+    dense_limit: int, pole_magnitude: float,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Full-order unit-step response the candidates are measured against.
+
+    Small FOMs get the exact ZOH response (the same discretization as the
+    package).  Large FOMs cannot afford the exponential, so the truth is
+    backward-Euler with ``dt / substeps`` where ``|p| h`` stays near
+    ``_SUBSTEP_POLE_TARGET``, within ``_TRUTH_SOLVE_BUDGET`` solves and
+    ``_MAX_SUBSTEPS`` per sample; ``truth_substeps_capped`` is set whenever
+    either limit kept the target from being met.
+    """
+    n = a_std.shape[0]
+    if n <= min(_EXACT_REFERENCE_ORDER, dense_limit):
+        return zoh_step_response(a_std, b, c, d, dt, steps), {
+            "reference_discretization": "exact_zoh_expm",
+            "truth_substeps_per_sample": None,
+            "truth_pole_step": None,
+            "truth_substeps_capped": False,
+        }
+    wanted = int(np.ceil(dt * pole_magnitude / _SUBSTEP_POLE_TARGET)) if pole_magnitude > 0.0 else 1
+    budget = max(1, _TRUTH_SOLVE_BUDGET // max(steps, 1))
+    substeps = int(np.clip(wanted, 1, min(_MAX_SUBSTEPS, budget)))
+    capped = substeps < wanted
+    truth = step_response(a_std, b, c, d, dt, steps, dense_limit, substeps=substeps)
+    return truth, {
+        "reference_discretization": "implicit_euler_substeps",
+        "truth_substeps_per_sample": substeps,
+        "truth_pole_step": float(dt * pole_magnitude / substeps) if pole_magnitude > 0.0 else None,
+        "truth_substeps_capped": capped,
+    }
 
 
 def _operator_matrix(operator: Any, shape: tuple[int, int]) -> np.ndarray:
@@ -527,21 +713,39 @@ def spectral_abscissa(a_r: np.ndarray) -> float | None:
     return value if np.isfinite(value) else None
 
 
+_NONE_METRICS: dict[str, Any] = {
+    "max_rel_l2": None, "mean_rel_l2": None, "max_abs": None, "relative_l2": None,
+}
+
+
 def evaluate(
     a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
-    truth_live: np.ndarray, dt: float, steps: int, dense_limit: int,
+    truth_live: np.ndarray, dt: float, steps: int,
 ) -> tuple[np.ndarray, dict[str, Any], float | None]:
-    if not all(np.isfinite(matrix).all() for matrix in (a_r, b_r, c_r, d_r)):
+    """Exact-ZOH rollout of one candidate against the full-order truth.
+
+    Stability is decided from the spectrum *before* the rollout: an unstable
+    or non-finite candidate never reaches the exponential, so a diverging
+    order cannot raise out of the scan (dense ``lu_solve`` rejects non-finite
+    input with a bare ``ValueError``; the sparse path used to return NaN).
+    """
+    abscissa = spectral_abscissa(a_r)
+    pred = np.full((steps + 1, b_r.shape[1], c_r.shape[0]), np.nan)
+    finite = all(np.isfinite(matrix).all() for matrix in (a_r, b_r, c_r, d_r))
+    if not finite or abscissa is None or abscissa >= 0.0:
+        return pred, dict(_NONE_METRICS), abscissa
+    try:
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            pred = zoh_step_response(a_r, b_r, c_r, d_r, dt, steps)
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
         pred = np.full((steps + 1, b_r.shape[1], c_r.shape[0]), np.nan)
-        return pred, {"max_rel_l2": None, "mean_rel_l2": None, "max_abs": None, "relative_l2": None}, None
-    pred = step_response(a_r, b_r, c_r, d_r, dt, steps, dense_limit)
     flat_pred = pred.reshape(pred.shape[0], -1)
     flat_truth = truth_live.reshape(truth_live.shape[0], -1)
     if np.isfinite(flat_pred).all():
         metrics: dict[str, Any] = column_metrics(flat_pred, flat_truth)
     else:
-        metrics = {"max_rel_l2": None, "mean_rel_l2": None, "max_abs": None, "relative_l2": None}
-    return pred, metrics, spectral_abscissa(a_r)
+        metrics = dict(_NONE_METRICS)
+    return pred, metrics, abscissa
 
 
 def _max_fidelity(fidelity: dict[str, dict[str, float]]) -> float | None:
@@ -568,11 +772,11 @@ def vendor_comparison(
         matrices = vendor.matrices or {}
         if {"A", "B", "C"} <= set(matrices):
             try:
-                b_v = np.asarray(matrices["B"])
-                c_v = np.asarray(matrices["C"])
-                d_v = np.asarray(
-                    matrices.get("D", np.zeros((c_v.shape[0], b_v.shape[1]))), dtype=float,
-                )
+                b_v = _dense(matrices["B"])
+                c_v = _dense(matrices["C"])
+                d_v = _dense(
+                    matrices.get("D", np.zeros((c_v.shape[0], b_v.shape[1])))
+                ).astype(float)
                 reduced = standardize(StateSpace(
                     A=np.asarray(matrices["A"]), B=b_v, C=c_v, D=d_v,
                     E=matrices.get("E"), input_names=system.input_names,
@@ -581,15 +785,16 @@ def vendor_comparison(
                 ))
                 abscissa = spectral_abscissa(_dense(reduced.A))
                 row["stable"] = abscissa is not None and abscissa < 0.0
-                pred = step_response(
-                    reduced.A, _dense(reduced.B)[:, live], _dense(reduced.C),
-                    np.asarray(reduced.D, dtype=float)[:, live], dt, steps, dense_limit,
-                )
-                flat = pred.reshape(pred.shape[0], -1)
-                if np.isfinite(flat).all():
-                    metrics = column_metrics(flat, flat_truth)
-                    row["max_rel_l2"] = metrics["max_rel_l2"]
-                    row["mean_rel_l2"] = metrics["mean_rel_l2"]
+                if row["stable"]:
+                    pred = zoh_step_response(
+                        _dense(reduced.A), _dense(reduced.B)[:, live], _dense(reduced.C),
+                        np.asarray(reduced.D, dtype=float)[:, live], dt, steps,
+                    )
+                    flat = pred.reshape(pred.shape[0], -1)
+                    if np.isfinite(flat).all():
+                        metrics = column_metrics(flat, flat_truth)
+                        row["max_rel_l2"] = metrics["max_rel_l2"]
+                        row["mean_rel_l2"] = metrics["mean_rel_l2"]
                 row["simulated"] = True
             except Exception as error:  # vendor ROMs are advisory baselines only
                 row["error"] = str(error)
@@ -608,22 +813,24 @@ def vendor_comparison(
     }
 
 
-def _zoh_check(
+def _implicit_euler_deviation(
     a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
-    prediction: np.ndarray, dt: float,
+    prediction: np.ndarray, dt: float, dense_limit: int,
 ) -> float | None:
-    """Confirm the packaged ZOH discretization reproduces the fitter's response."""
-    steps, m = prediction.shape[0], prediction.shape[1]
-    ad, bd = discretize_zoh(a_r, b_r, dt)
-    state = np.zeros((a_r.shape[0], m))
-    zoh = np.empty_like(prediction)
-    for index in range(steps):
-        zoh[index] = (c_r @ state).T + d_r.T
-        state = ad @ state + bd
-    if not (np.isfinite(zoh).all() and np.isfinite(prediction).all()):
-        return None
-    return relative_l2(zoh.reshape(steps, -1), prediction.reshape(steps, -1))
+    """How far a backward-Euler rollout strays from the packaged ZOH response.
 
+    Informational for Modelica integrators that default to implicit Euler;
+    it is no longer the validation number, which now compares the package's
+    own discretization with the FOM.  ``None`` when the Euler rollout diverges.
+    """
+    samples = int(prediction.shape[0])
+    try:
+        euler = step_response(a_r, b_r, c_r, d_r, dt, samples - 1, dense_limit)
+    except StateSpaceError:
+        return None
+    if not (np.isfinite(euler).all() and np.isfinite(prediction).all()):
+        return None
+    return relative_l2(euler.reshape(samples, -1), prediction.reshape(samples, -1))
 
 def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[str, Any], bool, str]:
     def error(item: dict[str, Any]) -> float:
@@ -656,6 +863,9 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     fom = standardize(system)
     n = fom.order
     requested_orders = config["orders"]
+    orders_dropped: dict[str, str] = {
+        str(order): f"order >= full order {n}" for order in requested_orders if order >= n
+    }
     orders = [order for order in requested_orders if order < n]
     orders_rule = "explicit_parameter"
     if not orders and "orders" not in params and n >= 2:
@@ -689,25 +899,33 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
 
     poles: np.ndarray | None = None
     poles_source = ""
-    if n <= dense_limit:
-        poles, poles_source = fom_poles(a_std, dense_limit)
+    # The horizon is sized by the FOM's own dominant poles, not by the Ritz
+    # values of a candidate that may turn out unstable.
+    poles, poles_source = fom_poles(a_std, dense_limit)
+    if poles_source == "unavailable":
+        poles = None
     v_big = np.zeros((n, 0))
     basis_columns = 0
     shift_attempts: list[dict[str, Any]] = []
     if needs_krylov or needs_stage:
-        max_cols = max(max_order, stage_order) if needs_stage else max_order
+        # Every accepted shift is recorded, and the one yielding the widest
+        # basis wins when none reaches the wanted width: a shift that merely
+        # clears ``min(orders)`` can still be collapsed onto one mode.
+        min_columns = max(min(orders), max_order + 1 if needs_stage else 1)
+        wanted = max(min_columns, stage_order if needs_stage else max_order)
         shift_candidates: list[tuple[list[complex], str]] = [(shifts, shift_rule)]
         if not explicit_shifts:
             shift_candidates.extend(
                 ([shift], rule)
                 for shift, rule in _fallback_shift_candidates(a_std, dense_limit)
             )
+        best: tuple[int, np.ndarray, list[complex], str] | None = None
         for candidate_shifts, candidate_rule in shift_candidates:
             trial_columns = 0
             failure = ""
             try:
                 trial = krylov_basis(
-                    a_std, b_live, candidate_shifts, max_cols, config["ordering"]
+                    a_std, b_live, candidate_shifts, wanted, config["ordering"]
                 )
                 trial_columns = int(trial.shape[1])
                 if needs_stage and trial_columns <= max_order:
@@ -727,20 +945,23 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                     candidate_shifts, candidate_rule, columns=trial_columns, error=failure,
                 ))
                 continue
-            v_big = trial
-            shifts = candidate_shifts
-            shift_rule = candidate_rule
-            basis_columns = trial_columns
-            break
-        if not basis_columns:
+            shift_attempts.append(_shift_attempt(
+                candidate_shifts, candidate_rule, columns=trial_columns,
+            ))
+            if best is None or trial_columns > best[0]:
+                best = (trial_columns, trial, candidate_shifts, candidate_rule)
+            if trial_columns >= wanted:
+                break
+        if best is None:
             attempts = "; ".join(
-                f"{item['rule']} {[entry['real'] for entry in item['shifts']]}: {item['error']}"
+                f"{item['rule']} {[entry['real'] for entry in item['shifts']]}: {item.get('error', '')}"
                 for item in shift_attempts
             )
             raise StateSpaceError(
                 "no shift produced a Krylov basis large enough for the requested orders "
                 f"({attempts}); pass shifts=<value> away from the full-order poles, or lower orders"
             )
+        basis_columns, v_big, shifts, shift_rule = best
 
     if poles is None:
         v_max = v_big[:, :max_order]
@@ -751,23 +972,40 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         horizon, horizon_rule = horizon_from_poles(poles, config["horizon_factor"])
     else:
         horizon_rule = "explicit_horizon_parameter"
-    steps = config["steps"]
-    dt = horizon / steps
+    pole_magnitude, omega_max, fastest_source = fastest_pole_magnitude(a_std, poles, dense_limit)
+    steps, dt, sampling = sampling_plan(horizon, config["steps"], omega_max)
 
     truth_started = time.perf_counter()
-    truth = step_response(a_std, b_dense, c_dense, d_dense, dt, steps, dense_limit)
+    truth, truth_meta = reference_response(
+        a_std, b_dense, c_dense, d_dense, dt, steps, dense_limit, pole_magnitude,
+    )
     truth_seconds = time.perf_counter() - truth_started
     truth_live = truth[:, live, :]
     if not np.isfinite(truth).all():
         raise StateSpaceError("the full-order step response is not finite; check A and E")
 
     candidates: list[dict[str, Any]] = []
-    krylov_orders = [order for order in orders if order <= basis_columns] if needs_krylov else []
+    krylov_orders: list[int] = []
+    if needs_krylov:
+        for order in orders:
+            if order <= basis_columns:
+                krylov_orders.append(order)
+            else:
+                orders_dropped[str(order)] = f"krylov: basis has {basis_columns} columns"
     for order in krylov_orders:
         started = time.perf_counter()
-        v = v_big[:, :order]
-        a_r, b_r, c_r, d_r = project(a_std, b_live, c_dense, d_live, v)
-        pred, metrics, abscissa = evaluate(a_r, b_r, c_r, d_r, truth_live, dt, steps, dense_limit)
+        try:
+            v = v_big[:, :order]
+            a_r, b_r, c_r, d_r = project(a_std, b_live, c_dense, d_live, v)
+            pred, metrics, abscissa = evaluate(a_r, b_r, c_r, d_r, truth_live, dt, steps)
+        except Exception as error:  # noqa: BLE001 - one order must not sink the scan
+            candidates.append({
+                "order": order, "method": "krylov", "a": None, "b": None, "c": None, "d": None,
+                "prediction": None, "irka": None, "spectral_abscissa": None,
+                "stable": False, "error": f"{type(error).__name__}: {error}",
+                "metrics": dict(_NONE_METRICS), "seconds": time.perf_counter() - started,
+            })
+            continue
         candidates.append({
             "order": order, "method": "krylov", "a": a_r, "b": b_r, "c": c_r, "d": d_r,
             "prediction": pred, "metrics": metrics, "spectral_abscissa": abscissa,
@@ -783,16 +1021,14 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
                     a_std, b_live, c_dense, stage_v, d_live, order,
                     config["irka_tol"], config["irka_maxit"], config["irka_projection"],
                 )
-                pred, metrics, abscissa = evaluate(
-                    a_r, b_r, c_r, d_r, truth_live, dt, steps, dense_limit,
-                )
+                pred, metrics, abscissa = evaluate(a_r, b_r, c_r, d_r, truth_live, dt, steps)
             except Exception as error:  # noqa: BLE001 - pyMOR raises bare ValueError/LinAlgError
                 # One ill-conditioned or degenerate order must not sink the whole scan.
                 candidates.append({
                     "order": order, "method": "irka", "a": None, "b": None, "c": None, "d": None,
                     "prediction": None, "irka": None, "spectral_abscissa": None,
                     "stable": False, "error": f"{type(error).__name__}: {error}",
-                    "metrics": {"max_rel_l2": None, "mean_rel_l2": None, "max_abs": None, "relative_l2": None},
+                    "metrics": dict(_NONE_METRICS),
                     "seconds": time.perf_counter() - started,
                 })
                 continue
@@ -805,6 +1041,8 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     built = [item for item in candidates if "error" not in item]
     if not built:
         reasons = "; ".join(f"order {item['order']}: {item['error']}" for item in candidates) or "no orders requested"
+        if orders_dropped:
+            reasons += "; dropped: " + "; ".join(f"order {k}: {v}" for k, v in orders_dropped.items())
         raise StateSpaceError(f"no candidate could be built ({reasons})")
 
     chosen, selected_deployable, selection_reason = _select(built, config["deployable_rel_l2"])
@@ -813,7 +1051,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
     b_full = np.zeros((r, fom.n_inputs))
     b_full[:, live] = b_r
     d_full = d_dense.copy()
-    zoh_check = _zoh_check(a_r, b_r, c_r, d_r, chosen["prediction"], dt)
+    zoh_check = _implicit_euler_deviation(a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit)
     poles_sel = np.linalg.eigvals(a_r)
     channels: list[dict[str, Any]] = []
     for input_index, input_name in enumerate(fom.input_names):
@@ -842,18 +1080,40 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         }
         for item in candidates
     ]
+    reference_discretization = str(truth_meta["reference_discretization"])
+    samples_per_period = sampling["samples_per_fastest_period"]
+    deployable_vetoes: list[str] = []
+    if samples_per_period is not None and samples_per_period < _MIN_SAMPLES_PER_PERIOD:
+        deployable_vetoes.append(
+            f"validation grid resolves the fastest oscillation with only "
+            f"{samples_per_period:.1f} samples per period (minimum {_MIN_SAMPLES_PER_PERIOD}); "
+            "the measured error is under-resolved"
+        )
+    if deployable_vetoes:
+        selected_deployable = False
+        selection_reason = f"{selection_reason}; vetoed: {'; '.join(deployable_vetoes)}"
     projection = {
         "method": chosen["method"],
         "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
         "shift_rule": shift_rule,
         **({"shift_attempts": shift_attempts} if shift_attempts else {}),
         "orders_rule": orders_rule,
+        **({"orders_dropped": orders_dropped} if orders_dropped else {}),
         "ordering": config["ordering"],
         "stage_order": stage_order if chosen["method"] == "irka" and needs_stage else None,
         "irka": chosen["irka"],
         "horizon": horizon, "steps": steps, "dt": dt,
+        "steps_requested": int(sampling["steps_requested"]),
+        "dt_rule": sampling["dt_rule"],
+        "samples_per_fastest_period": samples_per_period,
+        "steps_capped": bool(sampling["steps_capped"]),
+        "fastest_pole_source": fastest_source,
         "horizon_rule": horizon_rule, "poles_source": poles_source,
-        "truth": "implicit_euler_unit_step_on_full_order_model",
+        "reference_discretization": reference_discretization,
+        "truth_substeps_per_sample": truth_meta["truth_substeps_per_sample"],
+        "truth_pole_step": truth_meta["truth_pole_step"],
+        "truth_substeps_capped": bool(truth_meta["truth_substeps_capped"]),
+        "truth": f"{reference_discretization}_unit_step_on_full_order_model",
         "truth_seconds": round(float(truth_seconds), 3),
         "krylov_basis_columns": basis_columns,
     }
@@ -887,6 +1147,7 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
         "selected_order": r,
         "selected_deployable": selected_deployable,
         "selection_reason": selection_reason,
+        "deployable_vetoes": deployable_vetoes,
         "live_inputs": live,
         "dead_inputs": dead,
         "channels": channels,
@@ -903,11 +1164,11 @@ def fit(source: Path, params: dict) -> dict[str, Any]:
             "dead_inputs": dead, "source_kind": system.source_kind,
         },
         "train_metrics": {
-            "package_step_check_zoh_vs_implicit_euler": zoh_check,
+            "implicit_euler_deviates_from_package_by": zoh_check,
             "dt_times_max_abs_pole": (
                 float(dt * np.max(np.abs(poles_sel))) if poles_sel.size and np.isfinite(poles_sel).all() else None
             ),
-            "validation_scheme": "implicit_euler_on_fom_and_candidates; package uses exact ZOH",
+            "validation_scheme": f"{reference_discretization}_on_fom; exact_zoh_on_candidates",
             "validation_rel_l2": chosen["metrics"]["relative_l2"],
             "deployable_threshold": config["deployable_rel_l2"],
             "candidates": len(built),
@@ -962,6 +1223,7 @@ def main() -> None:
             "deployables": result["model"]["deployables"],
             "selected_order": result["model"]["selected_order"],
             "selected_deployable": result["model"]["selected_deployable"],
+            "deployable_vetoes": result["model"]["deployable_vetoes"],
             "train_metrics": result["model"]["train_metrics"],
         })
     print(f"Route F {result['model']['method']} ROM (order {result['model']['selected_order']}) "

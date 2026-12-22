@@ -327,6 +327,9 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
 
     # v0.23.3: the portable package must declare what the builder imports
     # (physicsnemo for this template), not just torch and numpy.
+    # v0.23.4: the list comes from a static scan of the shipped runtime
+    # files, so extras-only torch dependencies must not leak in, and the
+    # dev-machine version is recorded as version_tested, not a floor.
     manifest = json.loads(
         (package / "metadata" / "manifest.json").read_text(encoding="utf-8-sig")
     )
@@ -338,19 +341,27 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
     requirements_text = (package / "inference" / "requirements.txt").read_text(
         encoding="utf8"
     )
+    requirements_lines = requirements_text.splitlines()
     model_card = (package / "reports" / "model_card.md").read_text(encoding="utf8")
-    nemo_spec = (
-        f"{nemo[0]['distribution']}>={nemo[0]['version']}"
-        if nemo and nemo[0].get("distribution") and nemo[0].get("version") else ""
-    )
+    nemo_spec = str(nemo[0]["distribution"]) if nemo else ""
+    expected_requirements = {"torch>=2.0", "numpy>=1.24"} | {
+        str(item["distribution"]) for item in declared
+    }
     check(names[1],
           bool(nemo_spec)
-          and nemo_spec in requirements_text
+          and nemo_spec in requirements_lines
           and nemo_spec in (imported.get("runtime_requirements") or [])
-          and "torch>=2.0" in requirements_text.splitlines()
-          and "numpy>=1.24" in requirements_text.splitlines()
-          and requirements_text.splitlines().count("torch>=2.0") == 1
+          and "version_tested" in nemo[0]
+          and ">=" not in nemo_spec
+          and "torch>=2.0" in requirements_lines
+          and "numpy>=1.24" in requirements_lines
+          and set(requirements_lines) == expected_requirements
+          and requirements_lines.count("torch>=2.0") == 1
           and all(item.get("module") not in ("torch", "numpy") for item in declared)
+          and (
+              manifest["inference"]["runtime_requirements"].get("source")
+              == "static_imports"
+          )
           and not (manifest["inference"]["runtime_requirements"].get("unresolved_modules") or [])
           and str(nemo[0]["distribution"]) in model_card,
           json.dumps({"nemo": nemo, "requirements": requirements_text,

@@ -11,12 +11,17 @@ RESULT_SCHEMA_VERSION = "1.0"
 
 
 def finite_numbers(value: Any) -> Any:
-    """Replace non-finite floats with None so JSON payloads stay serializable."""
+    """Replace non-finite floats with None so JSON payloads stay serializable.
+
+    Membership (``value not in (value, inf, -inf)``) never matched anything
+    because the first tuple entry is the value itself, so NaN used to reach
+    ``json.dumps(allow_nan=False)`` on the no-stable-candidate path.
+    """
     if isinstance(value, dict):
         return {key: finite_numbers(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [finite_numbers(item) for item in value]
-    if isinstance(value, float) and value not in (value, float("inf"), float("-inf")):
+    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
         return None
     return value
 

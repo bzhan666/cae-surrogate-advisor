@@ -88,12 +88,15 @@ the reference.
   steady-state error, a longer one only adds cost. Pass `horizon=<seconds>`
   when the application defines one.
 - **Reference vs package discretization**: the fitter validates with
-  implicit Euler on the FOM (one sparse LU per horizon); the package
-  integrates the reduced model with exact zero-order hold. On a stiff
-  small system the two references differ by the implicit-Euler error
-  itself (S11 synthetic: package vs exact-ZOH FOM 1.0e-6, package vs
-  implicit-Euler truth 1.2e-2). `train_metrics.package_step_check_zoh_vs_implicit_euler`
-  isolates that gap so it is never mistaken for ROM error.
+  exact zero-order hold on the FOM up to 1000 states (one matrix
+  exponential per horizon); larger systems fall back to implicit-Euler
+  substeps and record `reference_discretization`. Candidates always roll
+  out with exact ZOH, the same integrator as the package, so the validated
+  object is the deployed object. `train_metrics.implicit_euler_deviates_from_package_by`
+  measures how far a fallback reference is from the package and is a
+  deployability veto. `deployable_vetoes` lists every reason a numerically
+  acceptable candidate was refused (fewer than 10 samples per fastest
+  period, reference gap above the deployable threshold).
 - **IRKA**: `irka_projection="orth"` (default) leaves the projected `E`
   different from identity, so return to standard form with a linear solve
   and reject the candidate when `cond(E) > 1e12`. Real shifts on real
