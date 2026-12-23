@@ -57,6 +57,9 @@
   `"killed in {phase} rollout, {done}/{total} samples, S substeps after {timeout}s"`。
 - **P3 veto / 预检给目标数**：真值预算不够时的 error 和 `deployable_vetoes`
   文案加 `S=4 needs about X s of truth budget (fit_surrogate timeout >= Y s)`。
+- CI 首跑 Python 3.10 两个 job 的 mypy 失败（`route_f_projection.py` 极点搜索里
+  `best_values` 被推断成一维 ndarray，而 `spla.eigs` 的返回在 3.10 的 numpy stub 下是
+  任意形状）；显式标注 `np.ndarray`，运行时不变。
 
 ### Changed
 

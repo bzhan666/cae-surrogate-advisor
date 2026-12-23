@@ -364,7 +364,7 @@ def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str, list[dict[
     sigma = -_DOMINANT_POLE_SHIFT_RATIO * max(1.0, gershgorin_magnitude(a_std))
     log: list[dict[str, float]] = []
     previous: float | None = None
-    best_values = np.zeros(0, dtype=complex)
+    best_values: np.ndarray = np.zeros(0, dtype=complex)
     best_magnitude = float("inf")
     for _ in range(_POLE_SEARCH_ROUNDS):
         try:
