@@ -559,6 +559,28 @@ def dead_inputs(system: StateSpace) -> list[int]:
     return [int(index) for index, value in enumerate(b_norms) if value <= threshold]
 
 
+def dead_outputs(system: StateSpace) -> list[int]:
+    """Output rows whose C and D norms are both numerically zero relative to the largest.
+
+    Such an output is structurally zero for every input, which is different
+    from an output that merely stays zero inside a too-short validation
+    horizon; the fitter drops the former and reports the latter as an
+    unresolved (input, output) pair.
+    """
+    if sp.issparse(system.C):
+        c_norms = np.sqrt(np.asarray(system.C.multiply(system.C).sum(axis=1)).reshape(-1))
+    else:
+        c_norms = np.linalg.norm(np.asarray(system.C, dtype=float), axis=1)
+    d_dense = np.asarray(system.D, dtype=float)
+    d_norms = np.linalg.norm(d_dense, axis=1) if d_dense.size else np.zeros(system.n_outputs)
+    c_threshold = 1e-12 * max(float(c_norms.max()) if c_norms.size else 1.0, 1.0)
+    d_threshold = 1e-12 * max(float(d_norms.max()) if d_norms.size else 1.0, 1.0)
+    return [
+        int(index) for index in range(system.n_outputs)
+        if c_norms[index] <= c_threshold and d_norms[index] <= d_threshold
+    ]
+
+
 def describe(system: StateSpace) -> dict:
     """G0 capability report for a full-order state-space input (no pyMOR)."""
     e_form, e_condition = "identity", None
@@ -579,6 +601,7 @@ def describe(system: StateSpace) -> dict:
             e_form = "sparse_general"
             e_invertible = None
     dead = dead_inputs(system)
+    dead_out = dead_outputs(system)
     if sp.issparse(system.A):
         a_symmetric = bool((system.A - system.A.T).nnz == 0)
     else:
@@ -608,6 +631,8 @@ def describe(system: StateSpace) -> dict:
         "E_condition_number": e_condition,
         "dead_inputs": dead,
         "live_inputs": [index for index in range(system.n_inputs) if index not in dead],
+        "dead_outputs": dead_out,
+        "live_outputs": [index for index in range(system.n_outputs) if index not in dead_out],
         "input_names": system.input_names,
         "output_names": system.output_names,
         "sample_time": system.sample_time,

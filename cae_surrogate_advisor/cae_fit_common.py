@@ -199,10 +199,15 @@ def fit_metrics(payload: dict) -> dict:
     metrics: dict[str, Any] = {}
     validation = payload.get("validation")
     if isinstance(validation, dict):
-        metrics["validation"] = validation
+        # ``per_column`` is bounded but still one row per unresolved or worst
+        # resolved column; fit_model.json keeps it, the MCP payload only needs
+        # the aggregates and the named unresolved pairs.
+        metrics["validation"] = {
+            key: value for key, value in validation.items() if key != "per_column"
+        }
     for key in (
         "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
-        "projection", "order_scan", "official_comparison", "dead_inputs",
+        "projection", "order_scan", "official_comparison", "dead_inputs", "dead_outputs",
         "fom", "deployables", "deployable_vetoes",
     ):
         if key in payload:
@@ -289,6 +294,15 @@ def run_fitter(
         progress = read_json_if_exists(fit_dir / "progress.json")
         if progress:
             failure["progress"] = progress
+            phase = progress.get("phase")
+            if not failure.get("error") and returncode == 124 and phase:
+                done, total = progress.get("samples_done"), progress.get("samples_total")
+                substeps = progress.get("substeps")
+                detail = f", {done}/{total} samples" if done is not None and total is not None else ""
+                detail += f", {substeps} substeps" if substeps is not None else ""
+                failure["error"] = (
+                    f"killed in {phase} rollout{detail} after {timeout}s"
+                )
         missing = cae_runtime.missing_from_diagnostic(diagnostic)
         if missing:
             failure["error"] = "missing required libraries for this route"

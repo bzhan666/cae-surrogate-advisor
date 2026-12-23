@@ -41,13 +41,17 @@ data read-only at `/data`, an entrypoint outside the job at `/entry`) and
 starts `docker run --rm --name <container> [--gpus ...] --ipc=host -v ...
 -w /work <physicsnemo image> python /work/train.py ...` with the same detach
 rules; the recorded pid is the Docker CLI, and `job.json.runner` carries
-`{mode, image, gpus, container, executable, config}`. `auto` keeps the native
+`{mode, image, image_source, gpus, container, executable, config}`, where
+`image_source` is `parameter` (the `image=` argument of `run_training`),
+`env` (`CAE_DOCKER_IMAGE`) or `default` (the route's image). `auto` keeps the native
 stack when `route_feasibility["D"].feasible_native` is true, otherwise uses
-the image only when the daemon answers *and* the image is already local
+the resolved image only when the daemon answers *and* that image is already local
 (`route_feasibility["D"].execution_mode == "docker"`); a reachable daemon
 without the image never triggers a pull under `auto` - the job starts
 natively so `train.log` shows the real import error and the note names the
-pull command. `runner="docker"` is the explicit path that may pull. Without a
+pull command for the resolved image. `runner="docker"` is the explicit path
+that may pull. `route_feasibility["D"].docker.pull_command` and `env_probe`'s
+`docker.recommended_image` follow the same precedence. Without a
 usable daemon it is an error with `docker.install_hint`. The thread caps in the
 generated `train.py` read the cgroup quota (`cpu.max`, v1 `cfs_quota_us`) or
 the affinity mask and leave the libraries alone when neither is visible.
@@ -116,7 +120,7 @@ Poll `job_status` until `status` leaves `running`; a job is `completed` or
 | `returncode` | process exit code, or `null` when it was never observed (async exit, stale finalize) |
 | `imported_to` | package path after a successful `import_fit_result` |
 | `detach` | `{mode, survives_agent_exit}` actually used on this platform |
-| `runner` | `null` before the first start, then `{mode: "native"}` or `{mode: "docker", image, gpus, container, executable, config}` |
+| `runner` | `null` before the first start, then `{mode: "native"}` or `{mode: "docker", image, image_source, gpus, container, executable, config}` |
 | `note` | optional human hint (`still running after Ns`, `previous process was gone; restarted`, ...) |
 | `progress` | optional, when the entrypoint writes `progress.json`: `epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`, `val_loss`, plus the advisor-derived `projected_total_s = epoch_time_s * epochs` |
 | `next` | `"import_fit_result"` once `status` is `completed` / `not_deployable` |

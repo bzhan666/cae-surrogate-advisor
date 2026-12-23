@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -267,7 +268,13 @@ def route_feasibility(refresh_docker: bool = False) -> dict:
             "alternatives": ROUTE_ALTERNATIVE_PACKAGES[route],
         }
         if spec.docker_needed:
-            image = spec.docker_image or cae_docker.DEFAULT_IMAGE
+            # CAE_DOCKER_IMAGE overrides the route's default (N5): a machine
+            # with a second PhysicsNeMo image, e.g. the norne build, can
+            # point every Route D docker decision at it without code changes.
+            image = (
+                os.environ.get("CAE_DOCKER_IMAGE") or spec.docker_image
+                or cae_docker.DEFAULT_IMAGE
+            )
             via_docker = docker["status"] == "ok"
             image_present = image in docker.get("physicsnemo_images", [])
             entry.update({
@@ -283,7 +290,7 @@ def route_feasibility(refresh_docker: bool = False) -> dict:
                     "status": docker["status"],
                     "image": image,
                     "image_present": image_present,
-                    "pull_command": docker.get("pull_command"),
+                    "pull_command": cae_docker.image_pull_command(image),
                     "error": docker.get("error"),
                     "install_hint": docker.get("install_hint"),
                 },

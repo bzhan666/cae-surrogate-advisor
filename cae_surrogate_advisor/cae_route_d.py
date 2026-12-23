@@ -308,6 +308,11 @@ def main():
         entry(config)
         metrics = _validate(job_dir)
         result["metrics"] = metrics
+        entry_runtime = metrics.get("runtime")
+        if isinstance(entry_runtime, dict):
+            # Entrypoint-reported facts (device, LayerNorm provider) sit next
+            # to the launcher's own thread/affinity limits.
+            result["runtime"].update(entry_runtime)
         result["status"] = (
             "not_deployable" if metrics.get("deployable") is False else "completed"
         )
@@ -992,7 +997,9 @@ def _docker_runner_error(status: dict) -> dict:
     )
 
 
-def _select_runner(runner: str) -> tuple[str, dict | None, str]:
+def _select_runner(
+    runner: str, image: str | None = None
+) -> tuple[str, dict | None, str]:
     """Resolve ``runner`` against the native stack and Docker.
 
     Returns ``(mode, docker_status_or_None, note)``.  ``auto`` never refuses
@@ -1000,7 +1007,9 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
     already local.  A reachable daemon without the image keeps the native
     path (train.log then carries the real import error) and the note names
     the pull command, so the user decides about the download.  ``docker`` is
-    the explicit request and may pull.
+    the explicit request and may pull.  ``image`` is the already resolved
+    image name (argument > ``CAE_DOCKER_IMAGE`` > default); ``auto`` only
+    picks Docker when *that* image is present locally.
     """
     if runner == "native":
         return "native", None, ""
@@ -1011,8 +1020,9 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
     missing = ", ".join(feasibility.get("missing_min") or []) or "unknown packages"
     if feasibility.get("feasible_native"):
         return "native", None, ""
-    image = docker["recommended_image"]
-    if docker["status"] == "ok" and docker.get("image_present"):
+    image = str(image or docker.get("recommended_image") or cae_docker.DEFAULT_IMAGE)
+    present = image in (docker.get("physicsnemo_images") or [])
+    if docker["status"] == "ok" and present:
         return (
             "docker", docker,
             f"native Route D stack is incomplete ({missing}); running inside "
@@ -1024,7 +1034,7 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
             f"native Route D stack is incomplete ({missing}); Docker is "
             f"reachable but image {image} is not pulled, so runner='auto' "
             "stays native instead of downloading it - run "
-            f"\"{docker['pull_command']}\" and retry, or pass "
+            f"\"{cae_docker.image_pull_command(image)}\" and retry, or pass "
             "runner='docker' to pull as part of the job",
         )
     return (
@@ -1036,7 +1046,8 @@ def _select_runner(runner: str) -> tuple[str, dict | None, str]:
 
 
 def _docker_command(
-    path: Path, config: dict, job: dict, docker: dict, gpus: str
+    path: Path, config: dict, job: dict, docker: dict, gpus: str,
+    image: str | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Write config.docker.json and build the ``docker run`` argument list."""
     data_dir = Path(str(config.get("data_dir") or "")).expanduser()
@@ -1069,7 +1080,7 @@ def _docker_command(
     config_path.write_text(
         json.dumps(container_config, indent=2, allow_nan=False), encoding="utf8"
     )
-    image = str(docker.get("recommended_image") or cae_docker.DEFAULT_IMAGE)
+    image = str(image or docker.get("recommended_image") or cae_docker.DEFAULT_IMAGE)
     attempt = int(job.get("attempt") or 0) + 1
     name = cae_docker.container_name(path, attempt)
     command = cae_docker.run_argv(
@@ -1097,6 +1108,7 @@ def run_training(
     timeout: int = 1800,
     runner: Runner = "auto",
     docker_gpus: str = "all",
+    image: str | None = None,
 ) -> dict:
     """Start a scaffolded Route D job. Never called implicitly by the advisor.
 
@@ -1106,6 +1118,8 @@ def run_training(
     already present locally; ``auto`` never pulls the image, ``docker`` may.
     ``docker_gpus`` is passed to ``docker run --gpus`` verbatim (``all``,
     ``0``, ``device=0,1``) or ``none`` for CPU-only.
+    ``image`` overrides the PhysicsNeMo container image; ``CAE_DOCKER_IMAGE``
+    is the environment equivalent, and both fall back to the default image.
     """
     if timeout < 1:
         return _error("timeout must be at least 1 second")
@@ -1114,6 +1128,7 @@ def run_training(
     gpus = str(docker_gpus or "").strip()
     if not gpus:
         return _error("docker_gpus must not be empty; use 'none' for CPU only")
+    requested_image, image_source = cae_docker.resolve_image(image)
     try:
         path, job = _read_job(job_dir)
     except ValueError as exc:
@@ -1177,7 +1192,7 @@ def run_training(
     # A stale result must never make a failed retry look completed.
     (path / RESULT_FILE).unlink(missing_ok=True)
 
-    mode, docker, runner_note = _select_runner(runner)
+    mode, docker, runner_note = _select_runner(runner, requested_image)
     if runner == "docker" and mode != "docker":
         return _docker_runner_error(docker or {})
     if runner_note:
@@ -1188,10 +1203,11 @@ def run_training(
             return _docker_runner_error(docker or {})
         try:
             command, runner_info = _docker_command(
-                path, config, job, docker, gpus
+                path, config, job, docker, gpus, requested_image
             )
         except ValueError as exc:
             return _error(str(exc))
+        runner_info["image_source"] = image_source
     else:
         command = [
             sys.executable, str(runner_path), "--config", str(config_path),

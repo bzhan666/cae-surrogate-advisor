@@ -43,6 +43,8 @@ if args[:1] == ["version"]:
     print("24.0.7")
     sys.exit(0)
 if args[:1] == ["images"]:
+    if (state / "custom_image").exists():
+        print("nvcr.io/nvidia/physicsnemo/physicsnemo-norne:26.03")
     if not (state / "no_image").exists():
         print("nvcr.io/nvidia/physicsnemo/physicsnemo:26.03")
     print("<none>:<none>")
@@ -402,6 +404,7 @@ def run(ctx):
               and str(runner_info.get("container", "")).startswith("cae-route-d-")
               and runner_info.get("gpus") == "all"
               and runner_info.get("executable")
+              and runner_info.get("image_source") == "default"
               and docker_config.get("job_dir") == "/work"
               and docker_config.get("data_dir") == "/data"
               and docker_config.get("training_entrypoint")
@@ -428,6 +431,37 @@ def run(ctx):
               in ("completed", "not_deployable"),
               (job_dir / "train.log").read_text(errors="replace")[-500:]
               if (job_dir / "train.log").is_file() else json.dumps(first_call))
+
+        # N5: an explicit image= overrides the route default end to end.
+        custom_image = "nvcr.io/nvidia/physicsnemo/physicsnemo-norne:26.03"
+        custom_dir = work / "route_d_docker_job_custom_image"
+        route_d.scaffold_training(
+            data_dir=str(ctx.fx["route_b_lowrank"]), output=str(custom_dir),
+            architecture="custom", training_entrypoint=str(entry),
+        )
+        calls_before = len(fake.calls())
+        launched_custom = route_d.run_training(
+            str(custom_dir), runner="docker", image=custom_image,
+        )
+        custom_job = json.loads(
+            (custom_dir / "job.json").read_text(encoding="utf-8-sig")
+        )
+        custom_info = dict(custom_job.get("runner") or {})
+        custom_call = _wait_until(
+            lambda: (fake.calls()[calls_before:]
+                     if len(fake.calls()) > calls_before else None), 30
+        )
+        check("run_training(image=...) overrides the route's default image",
+              launched_custom.get("status") == "running"
+              and custom_info.get("mode") == "docker"
+              and custom_info.get("image") == custom_image
+              and custom_info.get("image_source") == "parameter"
+              and custom_call
+              and custom_call[0].get("image") == custom_image
+              and custom_call[0].get("mounts", {}).get("/work")
+              == str(custom_dir),
+              json.dumps({"launched": launched_custom, "runner": custom_info,
+                          "calls": custom_call})[:600])
 
         package = work / "surrogate_package_route_d_docker"
         imported = route_d.import_fit_result(str(job_dir), output=str(package))
@@ -537,6 +571,59 @@ def run(ctx):
                 })[:700])
         finally:
             (fake.state / "no_image").unlink(missing_ok=True)
+            cae_docker.reset_cache()
+
+        # N5: auto follows the resolved image, not only the route default.
+        norne = "nvcr.io/nvidia/physicsnemo/physicsnemo-norne:26.03"
+        old_env_image = os.environ.get("CAE_DOCKER_IMAGE")
+        try:
+            os.environ.pop("CAE_DOCKER_IMAGE", None)
+            check("resolve_image: argument > CAE_DOCKER_IMAGE > default",
+                  cae_docker.resolve_image("a:1") == ("a:1", "parameter")
+                  and cae_docker.resolve_image(None)
+                  == (cae_docker.DEFAULT_IMAGE, "default"))
+            os.environ["CAE_DOCKER_IMAGE"] = "b:2"
+            check("resolve_image: CAE_DOCKER_IMAGE beats the default",
+                  cae_docker.resolve_image(None) == ("b:2", "env")
+                  and cae_docker.resolve_image("a:1") == ("a:1", "parameter"))
+        finally:
+            if old_env_image is None:
+                os.environ.pop("CAE_DOCKER_IMAGE", None)
+            else:
+                os.environ["CAE_DOCKER_IMAGE"] = old_env_image
+
+        (fake.state / "custom_image").write_text("", encoding="utf8")
+        cae_docker.reset_cache()
+        try:
+            cae_runtime.route_feasibility = _no_native
+            try:
+                mode, info, note = route_d._select_runner("auto", image=norne)
+            finally:
+                cae_runtime.route_feasibility = real_feasibility
+            check("auto uses a non-default image that is already local",
+                  mode == "docker" and (info or {}).get("status") == "ok"
+                  and norne in note,
+                  json.dumps({"mode": mode, "note": note}))
+            (fake.state / "custom_image").unlink(missing_ok=True)
+            cae_docker.reset_cache()
+            cae_runtime.route_feasibility = _no_native
+            try:
+                mode, info, note = route_d._select_runner("auto", image=norne)
+                mode_default, _info_default, note_default = \
+                    route_d._select_runner("auto")
+            finally:
+                cae_runtime.route_feasibility = real_feasibility
+            check("auto stays native when the requested image is not pulled",
+                  mode == "native" and info is None
+                  and "not pulled" in note
+                  and f"docker pull {norne}" in note,
+                  json.dumps({"mode": mode, "note": note}))
+            check("auto still uses the route default when it is local",
+                  mode_default == "docker"
+                  and "physicsnemo:26.03" in note_default,
+                  json.dumps({"mode": mode_default, "note": note_default}))
+        finally:
+            (fake.state / "custom_image").unlink(missing_ok=True)
             cae_docker.reset_cache()
 
         slow_entry = work / "docker_slow_entry.py"

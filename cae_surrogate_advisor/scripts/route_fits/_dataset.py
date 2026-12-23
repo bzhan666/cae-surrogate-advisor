@@ -72,12 +72,29 @@ def relative_l2(pred, truth) -> float:
     return float(_scaled_norm(pred_array - truth_array)) / denominator
 
 
+_UNRESOLVED_COLUMN_RATIO = 1e-6
+# ``per_column`` lists every unresolved column plus the worst resolved ones
+# up to this many, so a 10,000-column field stays diagnosable without a
+# 10,000-row validation block.
+_PER_COLUMN_WORST = 8
+_PER_COLUMN_UNRESOLVED_LIMIT = 64
+
+
 def column_metrics(prediction, truth) -> dict[str, Any]:
     """Canonical validation block shared by every route fitter.
 
     ``max_rel_l2`` / ``mean_rel_l2`` are per output column; ``relative_l2``
     is the overall error.  Every route writes this block under
     ``model["validation"]`` so exporters need no route-specific keys.
+
+    A column whose truth norm is at or below ``1e-6`` of the largest column
+    norm cannot resolve a relative error: a zero-output channel used to
+    report ``|pred| / 1e-30`` (1e23) and lock ``max_rel_l2`` there, silently.
+    Such columns are listed in ``unresolved_columns`` and left out of
+    ``max_rel_l2`` / ``mean_rel_l2``; ``per_column`` carries their norms and
+    the worst resolved columns.  ``max_rel_l2`` is always a finite float:
+    when nothing is resolvable it falls back to the 1e-30 denominator (still
+    huge, still not deployable) and ``warnings`` says so.
     """
     pred = np.asarray(prediction, dtype=float)
     ref = np.asarray(truth, dtype=float)
@@ -85,13 +102,48 @@ def column_metrics(prediction, truth) -> dict[str, Any]:
         pred = pred.reshape(-1, 1)
         ref = ref.reshape(-1, 1)
     delta = pred - ref
-    denominator = np.maximum(_scaled_norm(ref, axis=0), 1e-30)
-    per_column = _scaled_norm(delta, axis=0) / denominator
+    truth_norms = np.atleast_1d(np.asarray(_scaled_norm(ref, axis=0), dtype=float))
+    error_norms = np.atleast_1d(np.asarray(_scaled_norm(delta, axis=0), dtype=float))
+    rel = error_norms / np.maximum(truth_norms, 1e-30)
+    floor = _UNRESOLVED_COLUMN_RATIO * float(np.max(truth_norms)) if truth_norms.size else 0.0
+    resolved = truth_norms > max(floor, 1e-30)
+    warnings: list[str] = []
+    if resolved.any():
+        max_rel_l2 = float(rel[resolved].max())
+        mean_rel_l2 = float(rel[resolved].mean())
+    else:
+        max_rel_l2 = float(rel.max()) if rel.size else 0.0
+        mean_rel_l2 = float(rel.mean()) if rel.size else 0.0
+        warnings.append(
+            "no resolvable output column: every truth norm is at or below "
+            f"{floor:.3g}, so max_rel_l2 is measured against the 1e-30 floor "
+            "and is not a relative error"
+        )
+    unresolved = [int(index) for index in range(truth_norms.size) if not resolved[index]]
+    worst = sorted(
+        (int(index) for index in range(truth_norms.size) if resolved[index]),
+        key=lambda index: (-rel[index], index),
+    )[:_PER_COLUMN_WORST]
+    listed = unresolved[:_PER_COLUMN_UNRESOLVED_LIMIT]
+    per_column = [
+        {
+            "column": index, "truth_norm": float(truth_norms[index]),
+            "error_norm": float(error_norms[index]),
+            "relL2": float(rel[index]) if resolved[index] else None,
+            "unresolved": not bool(resolved[index]),
+        }
+        for index in sorted(set(listed) | set(worst))
+    ]
+    omitted = len(unresolved) - len(listed)
     return {
-        "max_rel_l2": float(per_column.max()),
-        "mean_rel_l2": float(per_column.mean()),
+        "max_rel_l2": max_rel_l2,
+        "mean_rel_l2": mean_rel_l2,
         "max_abs": float(np.abs(delta).max()),
         "relative_l2": relative_l2(pred, ref),
+        "unresolved_columns": unresolved,
+        **({"per_column": per_column} if per_column else {}),
+        **({"per_column_omitted": omitted} if omitted else {}),
+        "warnings": warnings,
     }
 
 

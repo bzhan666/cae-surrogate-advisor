@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -37,6 +38,7 @@ try:
         StateSpace,
         StateSpaceError,
         dead_inputs,
+        dead_outputs,
         describe,
         load_state_space,
         standardize,
@@ -57,6 +59,7 @@ except ImportError:
         StateSpace,
         StateSpaceError,
         dead_inputs,
+        dead_outputs,
         describe,
         load_state_space,
         standardize,
@@ -91,10 +94,21 @@ _MAX_SUBSTEPS = 64
 # fit() is called directly; fit_surrogate passes 0.5 x its own timeout.
 _DEFAULT_TRUTH_BUDGET = 900.0
 _PROGRESS_EVERY = 10
-# Dominant-pole search on a large sparse FOM: shift-invert this far left of
-# the origin (relative to the Gershgorin bound), and give up after this many
-# restarts instead of scipy's default ``10 n``.
+# Substep count the budget hints are phrased for: the smallest count whose
+# BDF2 reference error was measured low enough to resolve a 1e-4 threshold
+# on the MotorShaft FOM.
+_TRUTH_TARGET_SUBSTEPS = 4
+# Dominant-pole search on a large sparse FOM.  The first shift-invert point
+# sits this far left of the origin (relative to the Gershgorin bound); every
+# round that lands among fast poles moves the shift to -min|p| / shrink, at
+# most ``_POLE_SEARCH_ROUNDS`` times, until the found poles are more than
+# ``_POLE_BRACKET_RATIO`` x farther from the origin than the shift (the shift
+# sits inside the slow end) or stop shrinking (the slow cluster is bracketed).
+# ARPACK gets ``_ARPACK_MAXITER`` restarts instead of scipy's default ``10 n``.
 _DOMINANT_POLE_SHIFT_RATIO = 1e-9
+_POLE_SHIFT_SHRINK = 100.0
+_POLE_SEARCH_ROUNDS = 6
+_POLE_BRACKET_RATIO = 10.0
 _ARPACK_MAXITER = 1000
 
 
@@ -321,7 +335,7 @@ def krylov_basis(
     return _realify(basis[:, :count])
 
 
-def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str]:
+def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str, list[dict[str, float]]]:
     """Poles closest to the imaginary axis, or all poles for small dense FOMs.
 
     ARPACK in regular mode cannot resolve a clustered end of the spectrum: a
@@ -331,19 +345,63 @@ def fom_poles(a_std: Any, dense_limit: int) -> tuple[np.ndarray, str]:
     up.  Shift-invert around a point just left of the origin converges in a
     few solves; a pole at the origin (integrator) only makes the pivot small,
     never exactly singular.
+
+    Shift-invert returns the poles *nearest the shift*, so one fixed shift is
+    a guess about the spectral width: ``-1e-9 x Gershgorin`` lands in the slow
+    region of a narrow FEM spectrum (heat model, G / lambda_dom ~ 4e3) but
+    among the fast poles of a wide one (MotorShaft, G / lambda_dom ~ 6e12,
+    which made the validation horizon 5700x too short without any signal).
+    The search therefore brackets the slowest pole: each round moves the
+    shift to ``-min|p| / _POLE_SHIFT_SHRINK`` and stops once the found poles
+    are more than ``_POLE_BRACKET_RATIO`` x farther out than the shift (the
+    shift is inside the slow end) or no slower pole appears (the slow cluster
+    is bracketed).  Returns ``(poles, source, search_log)``; the log holds
+    ``{"sigma", "min_abs_pole"}`` per round so the result can be audited.
     """
     n = a_std.shape[0]
     if n <= dense_limit:
-        return np.linalg.eigvals(_dense(a_std)), "dense_eigvals"
+        return np.linalg.eigvals(_dense(a_std)), "dense_eigvals", []
     sigma = -_DOMINANT_POLE_SHIFT_RATIO * max(1.0, gershgorin_magnitude(a_std))
-    try:
-        values = spla.eigs(
-            a_std, k=min(8, n - 2), sigma=sigma, which="LM",
-            return_eigenvectors=False, maxiter=_ARPACK_MAXITER,
-        )
-    except (RuntimeError, spla.ArpackNoConvergence, spla.ArpackError, TypeError, ValueError):
-        return np.zeros(0, dtype=complex), "unavailable"
-    return np.asarray(values, dtype=complex), "arpack_shift_invert_near_imaginary_axis"
+    log: list[dict[str, float]] = []
+    previous: float | None = None
+    best_values = np.zeros(0, dtype=complex)
+    best_magnitude = float("inf")
+    for _ in range(_POLE_SEARCH_ROUNDS):
+        try:
+            values = np.asarray(spla.eigs(
+                a_std, k=min(8, n - 2), sigma=sigma, which="LM",
+                return_eigenvectors=False, maxiter=_ARPACK_MAXITER,
+            ), dtype=complex)
+        except (RuntimeError, spla.ArpackNoConvergence, spla.ArpackError, TypeError, ValueError):
+            return np.zeros(0, dtype=complex), "unavailable", log
+        if not values.size:
+            return np.zeros(0, dtype=complex), "unavailable", log
+        magnitude = float(np.min(np.abs(values)))
+        log.append({"sigma": float(sigma), "min_abs_pole": magnitude})
+        if magnitude < best_magnitude:
+            best_values, best_magnitude = values, magnitude
+        if magnitude > _POLE_BRACKET_RATIO * abs(sigma) or (
+            previous is not None and magnitude > 0.95 * previous
+        ):
+            return best_values, "arpack_shift_invert_bracketed", log
+        previous, sigma = magnitude, -magnitude / _POLE_SHIFT_SHRINK
+    return best_values, "arpack_shift_invert_bracket_max_iter", log
+
+
+def dominant_pole_report(poles: np.ndarray | None) -> tuple[list[list[float]], float | None]:
+    """``[[re, im], ...]`` of the slowest known FOM poles and their time constant.
+
+    ``slowest_time_constant`` is ``1 / min |Re p|`` over the stable poles and
+    ``None`` when no stable pole is known; the list keeps at most 8 poles,
+    slowest first, so a result that disagrees with the physics can be audited
+    without re-running the eigensolver.
+    """
+    if poles is None or not poles.size or not np.isfinite(poles).all():
+        return [], None
+    ordered = sorted((complex(value) for value in poles), key=lambda value: (abs(value), -value.real))
+    stable = np.real(poles)[np.real(poles) < 0.0]
+    slowest = float(1.0 / np.min(np.abs(stable))) if stable.size else None
+    return [[float(value.real), float(value.imag)] for value in ordered[:8]], slowest
 
 
 def gershgorin_magnitude(a_std: Any) -> float:
@@ -453,7 +511,9 @@ def sampling_plan(
     }
 
 
-def _fallback_shift_candidates(a_std: Any, dense_limit: int) -> list[tuple[complex, str]]:
+def _fallback_shift_candidates(
+    a_std: Any, dense_limit: int, poles: np.ndarray | None = None, source: str = "",
+) -> list[tuple[complex, str]]:
     """Shifts left of the stable pole closest to the imaginary axis.
 
     The dominant stable pole itself is a forbidden target: ``sI - A`` is
@@ -463,8 +523,12 @@ def _fallback_shift_candidates(a_std: Any, dense_limit: int) -> list[tuple[compl
     gives a shift-invert gain of 1e3..1e4 on that pole against ~1 on the
     next one, which collapses the basis onto a single mode (order-6 relL2
     0.92 against 0.18 for the halved shift on the integrator fixture).
+
+    ``poles`` / ``source`` reuse the dominant poles ``fit`` already searched
+    for; a second ``fom_poles`` call would repeat every LU factorization.
     """
-    poles, source = fom_poles(a_std, dense_limit)
+    if poles is None:
+        poles, source, _search = fom_poles(a_std, dense_limit)
     if source == "unavailable" or not poles.size:
         return []
     stable = np.real(poles)[np.real(poles) < 0.0]
@@ -491,25 +555,49 @@ _Solver = Callable[[np.ndarray], np.ndarray]
 
 
 class _Progress:
-    """Best-effort ``progress.json`` beside the fit result; never raises."""
+    """Best-effort ``progress.json`` beside the fit result; never raises.
+
+    ``started_unix`` is written once and reused by later instances (the CLI
+    creates a second one for the export phase), so ``elapsed_s`` is wall time
+    since the fit started rather than since the newest instance.  The file is
+    replaced atomically; a reader never sees a half-written JSON and a failed
+    write leaves the previous content in place.
+    """
 
     def __init__(self, path: Path | None) -> None:
         self._path = path
-        self._started = time.perf_counter()
+        self._started_unix: float | None = None
+        if path is None:
+            return
+        try:
+            previous = json.loads(path.read_text(encoding="utf8"))
+        except (OSError, ValueError):
+            return
+        started = previous.get("started_unix") if isinstance(previous, dict) else None
+        if isinstance(started, (int, float)) and not isinstance(started, bool):
+            self._started_unix = float(started)
 
     def write(self, phase: str, **fields: Any) -> None:
         if self._path is None:
             return
+        started_unix = self._started_unix if self._started_unix is not None else time.time()
+        self._started_unix = started_unix
         payload = {
             "phase": phase,
-            "elapsed_s": round(time.perf_counter() - self._started, 3),
+            "started_unix": started_unix,
+            "elapsed_s": round(time.time() - started_unix, 3),
             **fields,
         }
+        tmp = self._path.with_name(self._path.name + ".tmp")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf8")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf8")
+            os.replace(tmp, self._path)
         except OSError:
-            pass
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _factorize(operator: Any, n: int, dense_limit: int) -> _Solver:
@@ -646,6 +734,15 @@ def zoh_step_response(
     return out
 
 
+def _truth_budget_hint(steps: int, t_solve: float, t_factor: float) -> str:
+    """Cost of a ``_TRUTH_TARGET_SUBSTEPS`` reference in budget and timeout terms."""
+    target = steps * _TRUTH_TARGET_SUBSTEPS * t_solve + 2.0 * t_factor
+    return (
+        f"S={_TRUTH_TARGET_SUBSTEPS} needs about {target:.3g} s of truth budget "
+        f"(fit_surrogate timeout >= {2.0 * target:.3g} s)"
+    )
+
+
 def reference_response(
     a_std: Any, b: np.ndarray, c: np.ndarray, d: np.ndarray, dt: float, steps: int,
     dense_limit: int, pole_magnitude: float, budget_seconds: float = _DEFAULT_TRUTH_BUDGET,
@@ -697,7 +794,7 @@ def reference_response(
             f"({steps} steps x {t_solve:.3g} s per solve + 2 factorizations x "
             f"{t_factor:.3g} s) but the truth budget is {budget:.3g} s; raise "
             "truth_budget_seconds (or the fit_surrogate timeout), lower steps, or "
-            "shorten the horizon"
+            f"shorten the horizon; {_truth_budget_hint(steps, t_solve, t_factor)}"
         )
     affordable = int(max(budget - 2.0 * t_factor, 0.0) // max(steps * t_solve, 1e-12))
     if substeps_override is not None:
@@ -889,6 +986,7 @@ _NONE_METRICS: dict[str, Any] = {
 def evaluate(
     a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, d_r: np.ndarray,
     truth_live: np.ndarray, dt: float, steps: int,
+    output_columns: list[int] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any], float | None]:
     """Exact-ZOH rollout of one candidate against the full-order truth.
 
@@ -896,6 +994,8 @@ def evaluate(
     or non-finite candidate never reaches the exponential, so a diverging
     order cannot raise out of the scan (dense ``lu_solve`` rejects non-finite
     input with a bare ``ValueError``; the sparse path used to return NaN).
+    ``output_columns`` selects the live outputs; structurally dead ones are
+    left out of the metrics but kept in the returned prediction.
     """
     abscissa = spectral_abscissa(a_r)
     pred = np.full((steps + 1, b_r.shape[1], c_r.shape[0]), np.nan)
@@ -907,8 +1007,9 @@ def evaluate(
             pred = zoh_step_response(a_r, b_r, c_r, d_r, dt, steps)
     except (ValueError, FloatingPointError, np.linalg.LinAlgError):
         pred = np.full((steps + 1, b_r.shape[1], c_r.shape[0]), np.nan)
-    flat_pred = pred.reshape(pred.shape[0], -1)
-    flat_truth = truth_live.reshape(truth_live.shape[0], -1)
+    keep = list(output_columns) if output_columns is not None else list(range(c_r.shape[0]))
+    flat_pred = pred[:, :, keep].reshape(pred.shape[0], -1)
+    flat_truth = truth_live[:, :, keep].reshape(truth_live.shape[0], -1)
     if np.isfinite(flat_pred).all():
         metrics: dict[str, Any] = column_metrics(flat_pred, flat_truth)
     else:
@@ -924,10 +1025,12 @@ def _max_fidelity(fidelity: dict[str, dict[str, float]]) -> float | None:
 def vendor_comparison(
     system: StateSpace, truth_live: np.ndarray, live: list[int],
     dt: float, steps: int, dense_limit: int,
+    output_columns: list[int] | None = None,
 ) -> dict[str, Any]:
     """Simulate every vendor ROM shipped with the input against the same truth."""
     rows: list[dict[str, Any]] = []
-    flat_truth = truth_live.reshape(truth_live.shape[0], -1)
+    keep = list(output_columns) if output_columns is not None else list(range(truth_live.shape[2]))
+    flat_truth = truth_live[:, :, keep].reshape(truth_live.shape[0], -1)
     for vendor in system.vendors:
         row: dict[str, Any] = {
             "name": vendor.name,
@@ -958,7 +1061,7 @@ def vendor_comparison(
                         _dense(reduced.A), _dense(reduced.B)[:, live], _dense(reduced.C),
                         np.asarray(reduced.D, dtype=float)[:, live], dt, steps,
                     )
-                    flat = pred.reshape(pred.shape[0], -1)
+                    flat = pred[:, :, keep].reshape(pred.shape[0], -1)
                     if np.isfinite(flat).all():
                         metrics = column_metrics(flat, flat_truth)
                         row["max_rel_l2"] = metrics["max_rel_l2"]
@@ -1115,6 +1218,10 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
     live = [index for index in range(fom.n_inputs) if index not in dead]
     if not live:
         raise StateSpaceError("every input column of B is zero; nothing to reduce")
+    dead_out = dead_outputs(fom)
+    keep_out = [index for index in range(fom.n_outputs) if index not in dead_out]
+    if not keep_out:
+        raise StateSpaceError("every output row of C and D is zero; nothing to validate")
     a_std = fom.A
     b_dense = _dense(fom.B)
     c_dense = _dense(fom.C)
@@ -1134,9 +1241,11 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
     poles_source = ""
     # The horizon is sized by the FOM's own dominant poles, not by the Ritz
     # values of a candidate that may turn out unstable.
-    poles, poles_source = fom_poles(a_std, dense_limit)
+    poles, poles_source, pole_search = fom_poles(a_std, dense_limit)
     if poles_source == "unavailable":
         poles = None
+    dominant_poles, slowest_time_constant = dominant_pole_report(poles)
+    dominant_pole_source = poles_source
     progress.write("basis", order=n, method=method, orders=orders)
     v_big = np.zeros((n, 0))
     basis_columns = 0
@@ -1151,7 +1260,9 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
         if not explicit_shifts:
             shift_candidates.extend(
                 ([shift], rule)
-                for shift, rule in _fallback_shift_candidates(a_std, dense_limit)
+                for shift, rule in _fallback_shift_candidates(
+                    a_std, dense_limit, poles, poles_source,
+                )
             )
         best: tuple[int, np.ndarray, list[complex], str] | None = None
         for candidate_shifts, candidate_rule in shift_candidates:
@@ -1241,7 +1352,9 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
         try:
             v = v_big[:, :order]
             a_r, b_r, c_r, d_r = project(a_std, b_live, c_dense, d_live, v)
-            pred, metrics, abscissa = evaluate(a_r, b_r, c_r, d_r, truth_live, dt, steps)
+            pred, metrics, abscissa = evaluate(
+                a_r, b_r, c_r, d_r, truth_live, dt, steps, output_columns=keep_out,
+            )
         except Exception as error:  # noqa: BLE001 - one order must not sink the scan
             candidates.append({
                 "order": order, "method": "krylov", "a": None, "b": None, "c": None, "d": None,
@@ -1267,7 +1380,9 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
                     a_std, b_live, c_dense, stage_v, d_live, order,
                     config["irka_tol"], config["irka_maxit"], config["irka_projection"],
                 )
-                pred, metrics, abscissa = evaluate(a_r, b_r, c_r, d_r, truth_live, dt, steps)
+                pred, metrics, abscissa = evaluate(
+                    a_r, b_r, c_r, d_r, truth_live, dt, steps, output_columns=keep_out,
+                )
             except Exception as error:  # noqa: BLE001 - pyMOR raises bare ValueError/LinAlgError
                 # One ill-conditioned or degenerate order must not sink the whole scan.
                 candidates.append({
@@ -1317,8 +1432,9 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
     for input_index, input_name in enumerate(fom.input_names):
         for output_index, output_name in enumerate(fom.output_names):
             is_dead = input_index in dead
+            is_dead_output = output_index in dead_out
             rel = None
-            if not is_dead:
+            if not is_dead and not is_dead_output:
                 column = live.index(input_index)
                 rel = relative_l2(
                     chosen["prediction"][:, column, output_index],
@@ -1326,7 +1442,8 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
                 )
             channels.append({
                 "input": input_name, "output": output_name,
-                "selected_order": 0 if is_dead else r, "relL2": rel, "dead_input": is_dead,
+                "selected_order": 0 if is_dead or is_dead_output else r, "relL2": rel,
+                "dead_input": is_dead, "dead_output": is_dead_output,
             })
     order_scan = [
         {
@@ -1352,10 +1469,17 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "the measured error is under-resolved"
         )
     if reference_error_estimate is not None and reference_error_estimate > 0.5 * config["deployable_rel_l2"]:
+        t_solve_meta = truth_meta["truth_t_solve"]
+        t_factor_meta = truth_meta["truth_t_factor"]
+        hint = (
+            "; " + _truth_budget_hint(steps, float(t_solve_meta), float(t_factor_meta))
+            if t_solve_meta is not None and t_factor_meta is not None else ""
+        )
         deployable_vetoes.append(
             f"reference discretization error estimate {reference_error_estimate:.3g} cannot "
             f"resolve deployable_rel_l2 {config['deployable_rel_l2']:.3g}; raise "
             "truth_budget_seconds (or the fit_surrogate timeout) for more BDF2 substeps"
+            + hint
         )
     if chosen.get("reference_error_unresolved"):
         deployable_vetoes.append(
@@ -1393,6 +1517,31 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "error is not resolved by the reference"
         )
     validation = dict(chosen["metrics"])
+    # column_metrics reports flat (live input x live output) columns; name
+    # the unresolved ones so a zero output can be told apart from a window
+    # that is too short to excite it.
+    column_warnings = [str(item) for item in validation.pop("warnings", None) or []]
+    by_column = {int(entry["column"]): entry for entry in validation.get("per_column") or []}
+    unresolved_pairs: list[dict[str, Any]] = []
+    for flat_column in validation.get("unresolved_columns") or []:
+        flat_column = int(flat_column)
+        input_index = live[flat_column // len(keep_out)]
+        output_index = keep_out[flat_column % len(keep_out)]
+        entry = by_column.get(flat_column, {})
+        unresolved_pairs.append({
+            "input": fom.input_names[input_index], "input_index": input_index,
+            "output": fom.output_names[output_index], "output_index": output_index,
+            "truth_norm": entry.get("truth_norm"), "error_norm": entry.get("error_norm"),
+        })
+    validation["unresolved_pairs"] = unresolved_pairs
+    if unresolved_pairs:
+        column_warnings.append(
+            f"{len(unresolved_pairs)} (input, output) pairs have no resolvable output within "
+            f"the horizon ({horizon:.3g} s); excluded from max_rel_l2 (abs error reported in "
+            "validation.unresolved_pairs). If unexpected, check for zero output rows or raise "
+            "horizon_factor"
+        )
+    warnings.extend(column_warnings)
     validation["effective_relative_l2"] = effective_relative_l2(chosen)
     projection = {
         "method": chosen["method"],
@@ -1467,11 +1616,13 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
         "warnings": warnings,
         "live_inputs": live,
         "dead_inputs": dead,
+        "live_outputs": keep_out,
+        "dead_outputs": dead_out,
         "channels": channels,
         "validation": validation,
         "order_scan": order_scan,
         "official_comparison": vendor_comparison(
-            system, truth_live, live, dt, steps, dense_limit,
+            system, truth_live, live, dt, steps, dense_limit, output_columns=keep_out,
         ),
         "fom": {
             "order": n, "n_inputs": fom.n_inputs, "n_outputs": fom.n_outputs,
@@ -1479,6 +1630,11 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "E_form": fom_report["E_form"],
             "standardization": fom.meta.get("standardization"),
             "dead_inputs": dead, "source_kind": system.source_kind,
+            "dead_outputs": dead_out,
+            "dominant_poles": dominant_poles,
+            "dominant_pole_source": dominant_pole_source,
+            "slowest_time_constant": slowest_time_constant,
+            "pole_search": pole_search,
         },
         "train_metrics": {
             "implicit_euler_deviates_from_package_by": zoh_check,
@@ -1559,6 +1715,7 @@ def main() -> None:
             "order_scan": result["model"]["order_scan"],
             "official_comparison": result["model"]["official_comparison"],
             "dead_inputs": result["model"]["dead_inputs"],
+            "dead_outputs": result["model"]["dead_outputs"],
             "fom": result["model"]["fom"],
             "deployables": result["model"]["deployables"],
             "selected_order": result["model"]["selected_order"],

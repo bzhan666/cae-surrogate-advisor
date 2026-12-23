@@ -158,6 +158,11 @@ def _build_model(arch: dict, job_dir: Path):
     kwargs = arch.get("builder_kwargs") or {}
     if not isinstance(kwargs, dict):
         raise ValueError("architecture.json builder_kwargs must be an object")
+    kwargs = dict(kwargs)
+    if "device" in kwargs:
+        # The importer runs a CPU forward smoke test and exports ONNX, so a
+        # package trained on CUDA has to rebuild its operator on CPU as well.
+        kwargs["device"] = "cpu"
     model = factory(**kwargs)
     return torch, model, module_name, factory_name, builder_file
 

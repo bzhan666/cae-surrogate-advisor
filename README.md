@@ -192,6 +192,24 @@ attached as the vendor baseline.
    `time_domain_only`: the
    ROM is validated for the identified unit-step response on the exported
    time range, not for arbitrary inputs.
+5. Sizing `timeout` for the reference truth (measured on MotorShaft,
+   186,527 states, 600 steps, laptop i9-12900H, Windows, no Docker): the
+   default `timeout` of 1800 s leaves a 900 s truth budget, which at
+   `t_solve` = 0.39 s buys `S=2` (`truth_seconds` 770 s,
+   `reference_error_estimate` 2.1e-5) and the whole call took 1093 s; a
+   pair of LU factorisations costs about 110 s here and the bracketing pole
+   search about three more. `truth_substeps=4` (`timeout` 3600) took
+   1365 s of truth and 1732 s wall (estimate 9.7e-6); `timeout` 5400 let
+   the budget rule pick `S=10`, whose truth took 3001 s, 11% over its
+   2700 s budget because the per-sample overhead is not in the sizing
+   formula (still inside the timeout). To plan, budget
+   `timeout >= 2 x (600 x S x t_solve + 2 x t_factor + 100 s)` with
+   `truth_t_solve` / `truth_t_factor` from the `projection` block of a
+   first run (S=4: 2800 s, S=8: 4400 s on this machine). A budget that
+   cannot afford the requested `truth_substeps` fails in the precheck with
+   the exact seconds and the `timeout` that would; the estimate is also
+   added to `max_rel_l2` before the deployability decision, so a truth too
+   coarse to certify the threshold is vetoed rather than shipped.
 
 ## Portable exports
 

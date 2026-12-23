@@ -42,6 +42,7 @@ import argparse
 import inspect
 import json
 import math
+import os
 import random
 import time
 from datetime import datetime, timezone
@@ -552,6 +553,31 @@ def _vector(stats: dict[str, Any], key: str, length: int, default: float) -> lis
     return [float(item) for item in value]
 
 
+_LAYER_NORM_ENV = "PHYSICSNEMO_FORCE_TE"
+
+
+def _layer_norm_backend(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Report which LayerNorm provider physicsnemo will pick for this build.
+
+    ``get_layer_norm_class()`` chooses Transformer Engine when CUDA is
+    *visible*, not when the tensors live on CUDA (physicsnemo
+    nn/module/layer_norm.py).  On a CUDA machine building a CPU model, TE's
+    fuser then launches a CUDA kernel on CPU tensors and crashes with
+    "CUDAGuardImpl initialized with non-CUDA DeviceType: cpu".
+    ``PHYSICSNEMO_FORCE_TE=0`` is the documented override, read on every
+    call, so it only needs to be set while the operator is constructed.
+    """
+    cuda = torch.cuda.is_available()
+    device = str(kwargs.get("device") or "auto").strip().lower()
+    on_cpu = device == "cpu" or (device == "auto" and not cuda)
+    info: dict[str, Any] = {
+        "layer_norm_backend": "te" if cuda else "torch",
+    }
+    if on_cpu and cuda:
+        info.update(layer_norm_backend="torch", cpu_te_layernorm_bypassed=True)
+    return info
+
+
 class _MgnOperator(torch.nn.Module):
     """Normalizes physical inputs, builds the k-NN graph and rescales outputs."""
 
@@ -560,6 +586,7 @@ class _MgnOperator(torch.nn.Module):
     params_mean: torch.Tensor
     params_std: torch.Tensor
     target_rms: torch.Tensor
+    layer_norm_backend: dict[str, Any]
 
     def __init__(
         self,
@@ -572,6 +599,7 @@ class _MgnOperator(torch.nn.Module):
     ) -> None:
         super().__init__()
         self.inner = inner
+        self.layer_norm_backend: dict[str, Any] = {}
         self.n_time = int(n_time)
         self.n_channels = int(n_channels)
         self.k_neighbors = max(1, int(k_neighbors))
@@ -652,11 +680,25 @@ def build_model(**kwargs: Any) -> "_MgnOperator":
     )
     if params_dim < 1:
         raise ValueError("builder_kwargs must provide _params_dim or _stats")
-    inner = _build_inner(kwargs, params_dim, n_time, n_channels)
-    return _MgnOperator(
+    info = _layer_norm_backend(kwargs)
+    previous = os.environ.get(_LAYER_NORM_ENV)
+    bypass = bool(info.get("cpu_te_layernorm_bypassed"))
+    if bypass:
+        os.environ[_LAYER_NORM_ENV] = "0"
+    try:
+        inner = _build_inner(kwargs, params_dim, n_time, n_channels)
+    finally:
+        if bypass:
+            if previous is None:
+                os.environ.pop(_LAYER_NORM_ENV, None)
+            else:
+                os.environ[_LAYER_NORM_ENV] = previous
+    operator = _MgnOperator(
         inner, stats, n_time, n_channels, params_dim,
         int(kwargs.get("k_neighbors", DEFAULTS["k_neighbors"])),
     )
+    operator.layer_norm_backend = info
+    return operator
 
 
 def _device(config: dict) -> str:
@@ -750,14 +792,15 @@ def run(config: dict) -> None:
         _int(config, "stats_samples"),
     )
     hyper = {key: _cfg(config, key) for key in _HYPER_KEYS}
+    device = _device(config)
     model = build_model(
         _stats=stats,
         _n_time=n_time,
         _n_channels=n_channels,
         _params_dim=int(params_np.shape[1]),
+        device=device,
         **hyper,
     )
-    device = _device(config)
     model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -842,6 +885,7 @@ def run(config: dict) -> None:
         "threshold": threshold,
         "per_channel": per_channel,
         "history": history,
+        "runtime": {"device": device, **model.layer_norm_backend},
         "training": {
             "epochs": epochs,
             "epoch_time_s": last_epoch_time,
@@ -870,6 +914,7 @@ def run(config: dict) -> None:
         "_n_time": n_time,
         "_n_channels": n_channels,
         "_params_dim": int(params_np.shape[1]),
+        "device": device,
         **{key: hyper[key] for key in _HYPER_KEYS},
     })
     architecture = {

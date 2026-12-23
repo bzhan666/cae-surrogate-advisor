@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.25.1
+version: 0.25.2
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 

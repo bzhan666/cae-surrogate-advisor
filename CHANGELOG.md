@@ -1,5 +1,123 @@
 # Changelog
 
+## v0.25.2 - 2026-12-23（Route F 宽谱修复：主导极点包住搜索、零输出列剔除；Route D CPU 构建绕过 TE LayerNorm；`image=` 覆盖）
+
+### Fixed
+
+- **P1-A Route F 主导极点搜索**（宽谱 FEM 上视界错 5700 倍）：`fom_poles` 的
+  移位反演点 `sigma = -1e-9 x Gershgorin` 对宽谱系统落在快极点区，ARPACK
+  找回的"最慢极点"就是 |sigma| 附近的快极点（MotorShaft 186k 阶：G = 1.44e10
+  -> sigma = -14.4，horizon = 6/14.4 = 0.4165 s，而物理最慢 tau = 395 s，应
+  ~2372 s）。改为**迭代收缩 sigma 直到包住最慢极点**
+  （`_POLE_SEARCH_ROUNDS = 6`、`_POLE_BRACKET_RATIO = 10`）：找到的极点比 sigma
+  远 10 倍以上（sigma 已在慢端内侧）或继续收缩找不到更慢的（已越过最慢极点）
+  即停；`poles_source` = `arpack_shift_invert_bracketed` /
+  `arpack_shift_invert_bracket_max_iter`。`fit_model.json.fom` 新增
+  `dominant_poles`（最多 8 个 `[re, im]`）、`slowest_time_constant`、
+  `poles_source`、`pole_search`（每轮 `{sigma, min_abs_pole}`）。窄谱系统仍是
+  1 次 eigs（热模型 n=10,000 不变）；宽谱 n=4000 合成夹具 4 轮、horizon
+  0.61 -> 2387 s，与 `6/min|lambda|` 相对误差 < 1e-6。
+- **P1-B 逐通道 relL2 分母为零**：`column_metrics` 的分母
+  `max(truth_norm, 1e-30)` 让窗口内真实输出 ~0 的通道报出 |pred|/1e-30 ~ 1e22，
+  并静默锁死 `max_rel_l2` / `effective_relative_l2`（MotorShaft A/B/C 三跑逐位
+  相同的 6.69e22，vetoes / warnings 为空）。改为 `floor = 1e-6 x max(truth_norms)`，
+  `max_rel_l2` / `mean_rel_l2` 只对 `truth_norm > floor` 的列取；
+  `unresolved_columns` 列出未分辨列，`per_column` 带每个未分辨列和最差 8 个已分辨
+  列的 `{truth_norm, error_norm, relL2|null}`，超过 64 个未分辨列时
+  `per_column_omitted` 计数；全部未分辨时 `max_rel_l2` 仍是有限 float（退回
+  1e-30 口径、仍 not_deployable）且 `warnings` 写明 "no resolvable output
+  column"。`evaluate` 把列映射成 `(input_index, output_index)`，
+  `validation.unresolved_pairs` 点名；非空时 warning 说明已从 max_rel_l2 剔除
+  并给出排查方向（零输出行 / 提高 `horizon_factor`）。新增 `dead_outputs(fom)`
+  （C 行和 D 行都 ~0 的结构性零输出）与 `dead_inputs` 一样剔除并上报，把
+  "结构性零"和"窗口内未激发"分开。MCP payload 剥掉 `validation.per_column`
+  （`fit_model.json` 保留）。
+- **P2-C MGN / Crash 模板在 CPU 上构建时绕过 TE LayerNorm**（开发机容器冒烟
+  37/38 唯一 FAIL 的根因）：PhysicsNeMo 2.0.0 `get_layer_norm_class()` 只看
+  `torch.cuda.is_available()` 就返回 TE LayerNorm，TE 2.11 的 fuser 对 CPU 张量
+  跑 CUDA 核（`CUDAGuardImpl initialized with non-CUDA DeviceType: cpu`）。
+  两个模板在 `_build_inner` 期间按 `device` 设 `PHYSICSNEMO_FORCE_TE=0`
+  （cpu 且 cuda 可见时），`finally` 恢复原值（未预设则 pop）；`runtime.layer_norm_backend`
+  （`torch` / `te`）和 `cpu_te_layernorm_bypassed` 进 `metrics.runtime`，启动器
+  `main()` 把它合并进 `result.runtime`。Crash 模板额外 `use_te=False`——Transolver
+  走自己的 `use_te` 开关，不经过 `get_layer_norm_class`。
+  `import_neural_operator.py` / `load_model.py` 走 builder 时把
+  `builder_kwargs.device` 改成 `cpu`（导入器只做 CPU 冒烟 + ONNX）。冒烟里的
+  `device: cpu` 保持不变，现在它是"CPU x CUDA 可见"的回归测试。
+- **N5 `image=` 覆盖**（开发机有两个 PhysicsNeMo 镜像，`auto` 只认默认）：
+  `run_training(..., image=...)` > `CAE_DOCKER_IMAGE` 环境变量 > 路由默认
+  （`cae_docker.resolve_image()` 返回 `(image, source)`）；`auto` 按**解析后的
+  镜像**是否在本地判定，note 的 pull 命令指向该镜像；`job.json.runner.image_source`
+  = `parameter` / `env` / `default`。`route_feasibility` 的 `pull_command` 和
+  `docker_status` 的 `recommended_image` 同源。
+- **P3 `progress.json`**：`_Progress` 首写记 `started_unix`，后续实例（export /
+  done / failed）沿用，`elapsed_s` 不再归零（MotorShaft 末态曾是 0.011 s）；
+  写 `.tmp` 后 `os.replace` 原子落盘。
+- **P3 超时文案**：`fit_surrogate` 在 rc=124 且 progress 有 phase 时，`error` =
+  `"killed in {phase} rollout, {done}/{total} samples, S substeps after {timeout}s"`。
+- **P3 veto / 预检给目标数**：真值预算不够时的 error 和 `deployable_vetoes`
+  文案加 `S=4 needs about X s of truth budget (fit_surrogate timeout >= Y s)`。
+
+### Changed
+
+- 更正记录：v0.25.1 本机复现夹具全是窄谱（G/lambda_dom <= 4e3），移位点规则碰巧
+  成立，P1-A 没被抓到；v0.25.2 起单测夹具含一个宽谱系统。开发机 TEST_REPORT
+  附录 §4 的 `cuda False` / "Driver not detected" 是旧探针 `docker run` 没带
+  `--gpus all` 的产物，不是容器事实（探针已修）。开发机 TEST_REPORT 写的修法
+  `layer_norm.TE_AVAILABLE = False` 与本包不同：本包按 PhysicsNeMo 文档用
+  `PHYSICSNEMO_FORCE_TE=0`（每次 `get_layer_norm_class()` 读取，不改模块全局），
+  且 Transolver 的 TE 走 `use_te`，需要单独关。
+
+### 本机 MotorShaft 复跑（i9-12900H，Windows，无 Docker）
+
+数据 `E:\demo\state_space`（186,527 阶，死输入 2/3，无死输出），三次只改 `timeout` /
+`truth_substeps`，其余默认，`export_formats=onnx`。全部 `status: ok`、`deployable: True`、
+`selected_order: 24`、deployables `LTI_ROM.mo`。
+
+| 跑 | timeout / S（rule） | wall | est | rel_l2 / max / effective | order_scan effective 24/48/72 | 官方 72 阶 `krylov_rom` max / mean | unresolved / vetoes / warnings | progress `elapsed_s` |
+|---|---|---|---|---|---|---|---|---|
+| A | 1800 / 2（`wall_clock_budget`，预算 900 s） | 1092.6 s | 2.08e-5 | 1.40e-5 / 2.83e-5 / 4.91e-5 | 4.91 / 4.66 / 4.66 e-5 | 2.86e-5 / 1.29e-5 | 6 / [] / 2 | 1090.6 |
+| B | 3600 / 4（`explicit_parameter`，预算 1800 s） | 1731.5 s | 9.73e-6 | 1.11e-5 / 1.95e-5 / 2.92e-5 | 2.92 / 1.25 / 1.25 e-5 | 9.82e-6 / 4.25e-6 | 6 / [] / 1 | 1729.5 |
+| C | 5400 / 10（`wall_clock_budget`，预算 2700 s） | 3307.6 s | 2.41e-6 | 1.09e-5 / 1.70e-5 / 1.94e-5 | 1.94e-5 / 0.17e-5 / 0.17e-5 | 1.34e-6 / 5.85e-7 | 6 / [] / 1 | 3305.1 |
+
+| 真值计时 | A | B | C |
+|---|---|---|---|
+| `truth_t_solve` / `truth_t_factor` / `truth_seconds` | 0.393 s / 110.0 s / 770.3 s | 0.410 s / 157.3 s / 1365.3 s | 0.390 s / 110.7 s / 3001.2 s |
+
+`fom` 三跑相同：`slowest_time_constant` 395.31 s，horizon 2371.87 s（= 6/|最慢极点|；
+v0.25.1 是 0.4165 s），`poles_source` `arpack_shift_invert_bracketed`，`pole_search` 4 轮：
+sigma −14.43 → min|p| 14.406（v0.25.1 卡死在这一点）、−0.144 → 0.0338、−3.4e-4 → 2.53e-3、
+−2.5e-5 → 2.53e-3。`dominant_poles` 8 个实极点 −2.53e-3 … −0.157。
+
+读法：
+- v0.25.1 同数据三跑 `max_rel_l2` = 6.69e22、horizon 0.4165 s、逐位相同。现在 horizon
+  2372 s，`max_rel_l2` 有限且随 S 变化，24 阶在 1e-4 门槛下 deployable。
+- est 随 S：S=2 → 4 → 10 为 2.08e-5 → 9.73e-6 → 2.41e-6（×2.1、×4.0）。48/72 阶的
+  `max_rel_l2` 同时从 2.86e-5 → 9.8e-6 → 1.36e-6，与 est 同步下降，即 S=2 时高阶候选量到的
+  "误差"里大半是真值自身的离散误差，这正是 est 进 `effective_relative_l2` 的理由；
+  S=10 时 24 阶停在 1.70e-5，已是截断误差主导，真值分辨得开（est 2.4e-6 ≪ 1.7e-5）。
+- 6 对 unresolved（Temp Amb1 / Temp Amb2 × 3 个温度输出）两跑一致，`truth_norm`
+  4e-6 … 2e-5、`error_norm` ~1e-10：是窗口内未激发的通道，不是 P1-A 症状；已从
+  `max_rel_l2` 剔除并点名。A 的另一条 warning 是 rel_l2 1.4e-5 低于 est 2.08e-5（未分辨），
+  B 在 S=4 后不再出现。
+- 官方 72 阶 `krylov_rom`（fidelity 100%）与我们的 72 阶在同一网格同一真值上 max 相同到
+  第 4–5 位有效数字（基一致；S=10 时 1.343e-6 vs 1.3431e-6）；24 阶 S=4 时 max 1.95e-5、
+  S=10 时 1.70e-5，同样远低于门槛。
+- 时间线（本机）：load + basis + 极点搜索 ≈ 320–360 s；真值 ≈ 600 × S × t_solve +
+  2 × t_factor（定尺式子，实测比它高 5–17%：A 770 s、B 1365 s、C 3001 s 对预算
+  900 / 1800 / 2700 s）；其余 < 10 s。C 的真值比自己的预算多 11% 仍在 timeout 内，
+  所以预算是规划数，默认的 2× 余量要留着。t_factor 在 B 跑时升到 157 s
+  （笔记本热节流），README 的 timeout 配方按实测数给。
+
+### Added
+
+- `cae_docker.resolve_image()` / `cae_docker.image_pull_command()`。
+- 测试：`test_route_f.py` 新增宽谱 n=4000 极点搜索、零输出列、全零真值、
+  `dead_outputs`、`progress.json` 原子写与 `elapsed_s`、超时文案、veto 目标数；
+  `test_route_d_template.py` 新增两模板 x cpu/cuda/auto x env 预设的 LayerNorm
+  绕过单测；`test_route_d_docker.py` 新增 `resolve_image` 优先级、`auto` 对非默认
+  镜像的三种判定、`run_training(image=...)` 透传。
+
 ## v0.25.1 - 2026-12-22（Route F 参考真值 BE→BDF2：墙钟预算、误差估计进 deployable、progress.json；Route D 冒烟可诊断性）
 
 ### Fixed

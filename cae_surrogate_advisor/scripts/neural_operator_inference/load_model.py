@@ -39,7 +39,12 @@ def load_model(package_dir: str | Path):
     factory = getattr(module, factory_name, None)
     if factory is None:
         raise ValueError(f"builder factory not found: {builder}")
-    model = factory(**(arch.get("builder_kwargs") or {}))
+    kwargs = dict(arch.get("builder_kwargs") or {})
+    if "device" in kwargs:
+        # Package inference is CPU-only (predict.py has no device switch), so
+        # a package trained on CUDA rebuilds its operator on CPU as well.
+        kwargs["device"] = "cpu"
+    model = factory(**kwargs)
     try:
         state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     except TypeError:  # torch < 1.13 has no weights_only argument

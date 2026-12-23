@@ -772,7 +772,7 @@ def run(ctx):
     check("route F sizes a large sparse FOM from shift-invert poles and a budgeted BDF2 truth",
           not heat_error
           and isinstance(heat_model.get("selected_deployable"), bool)
-          and heat_projection.get("poles_source") == "arpack_shift_invert_near_imaginary_axis"
+          and heat_projection.get("poles_source") == "arpack_shift_invert_bracketed"
           and heat_projection.get("fastest_pole_source") == "gershgorin_bound_plus_dominant_poles"
           and abs(float(heat_projection.get("horizon", 0.0)) * slowest - 6.0) < 1e-6
           and heat_projection.get("reference_discretization") == "bdf2_substeps"
@@ -912,5 +912,184 @@ def run(ctx):
         precheck_error = f"{type(exc).__name__}: {exc}"
     check("route F refuses a truth budget that cannot afford one BDF2 substep",
           precheck_error.startswith("StateSpaceError") and "truth budget" in precheck_error
-          and "600 steps" in precheck_error,
+          and "600 steps" in precheck_error and "timeout >=" in precheck_error
+          and "S=4 needs about" in precheck_error,
           precheck_error or "fit returned without raising")
+
+    # ---- v0.25.2 P1-A: shift-invert returns the poles nearest the shift, so
+    # the single fixed shift at -1e-9 x Gershgorin landed among the fast
+    # poles of a wide FEM spectrum (MotorShaft: horizon 5700x too short, no
+    # signal).  The search now brackets the slowest pole; a narrow spectrum
+    # still costs one eigs call and the dense path is unchanged.
+    rng_w = np.random.default_rng(0)
+    n_w = 4000
+    lam_w = -np.exp(rng_w.uniform(np.log(2.5e-3), np.log(1e10), n_w))
+    a_w = (sp.diags(lam_w, format="csc")
+           + 1e-6 * sp.diags([np.ones(n_w - 1)], [1], shape=(n_w, n_w), format="csc")).tocsc()
+    poles_w, source_w, search_w = projection.fom_poles(a_w, dense_limit=100)
+    horizon_w, rule_w = projection.horizon_from_poles(poles_w, 6.0)
+    true_w = 6.0 / float(np.min(np.abs(lam_w)))
+    report_w, tau_w = projection.dominant_pole_report(poles_w)
+    lam_n = -np.exp(rng_w.uniform(np.log(0.2), np.log(800.0), n_w))
+    a_n = (sp.diags(lam_n, format="csc")
+           + 1e-6 * sp.diags([np.ones(n_w - 1)], [1], shape=(n_w, n_w), format="csc")).tocsc()
+    poles_n, source_n, search_n = projection.fom_poles(a_n, dense_limit=100)
+    horizon_n, _rule_n = projection.horizon_from_poles(poles_n, 6.0)
+    true_n = 6.0 / float(np.min(np.abs(lam_n)))
+    poles_d, source_d, search_d = projection.fom_poles(np.diag([-0.5, -1.0, -2.0]), 10)
+    check("route F brackets the slowest pole of a wide-spectrum FOM",
+          source_w == "arpack_shift_invert_bracketed"
+          and 1 <= len(search_w) <= 6
+          and abs(horizon_w - true_w) <= 1e-6 * true_w
+          and rule_w == "horizon_factor_over_slowest_stable_pole"
+          and tau_w is not None
+          and abs(tau_w - true_w / 6.0) <= 1e-6 * tau_w
+          and len(report_w) <= 8 and report_w[0][0] < 0.0
+          and all(entry["sigma"] < 0.0 and entry["min_abs_pole"] > 0.0 for entry in search_w)
+          and source_n == "arpack_shift_invert_bracketed" and len(search_n) == 1
+          and abs(horizon_n - true_n) <= 1e-6 * true_n
+          and source_d == "dense_eigvals" and search_d == [] and poles_d.size == 3,
+          json.dumps({
+              "wide": {"source": source_w, "rounds": len(search_w), "horizon": horizon_w,
+                       "true": true_w, "tau": tau_w, "search": search_w},
+              "narrow": {"rounds": len(search_n), "horizon": horizon_n, "true": true_n},
+              "dense": {"source": source_d, "log": search_d},
+          })[:500])
+
+    # ---- v0.25.2 P1-B: a zero-output channel reported |pred| / 1e-30 as its
+    # relative error, so one dead channel locked max_rel_l2 at 1e23 and the
+    # whole model at not_deployable without naming the channel.  Such columns
+    # are now excluded from the max/mean and reported by index; when nothing
+    # is resolvable the 1e-30 convention stays and says so.
+    import cae_surrogate_advisor.scripts.route_fits._dataset as dataset  # noqa: PLC0415
+
+    steps_b = 600
+    truth_b = np.zeros((steps_b + 1, 3))
+    truth_b[:, 0] = 1.0 - np.exp(-np.linspace(0, 6, steps_b + 1))
+    truth_b[:, 1] = 0.5 * truth_b[:, 0]
+    pred_b = truth_b.copy()
+    pred_b[:, 0] += 1e-6
+    pred_b[:, 2] += 6.69e-8 * np.sin(np.linspace(0, 1, steps_b + 1))
+    metrics_b = dataset.column_metrics(pred_b, truth_b)
+    zero_b = dataset.column_metrics(
+        np.full((steps_b + 1, 2), 1e-6), np.zeros((steps_b + 1, 2)))
+    check("route F column metrics exclude unresolved columns from max_rel_l2 and name them",
+          metrics_b["unresolved_columns"] == [2]
+          and 1.0e-6 < float(metrics_b["max_rel_l2"]) < 1.3e-6
+          and metrics_b["warnings"] == []
+          and [row["column"] for row in metrics_b["per_column"]] == [0, 1, 2]
+          and all(row["relL2"] is None and row["unresolved"] is True
+                  for row in metrics_b["per_column"] if row["column"] == 2)
+          and np.isfinite(float(zero_b["max_rel_l2"]))
+          and zero_b["unresolved_columns"] == [0, 1]
+          and zero_b["max_rel_l2"] > 1.0
+          and any("no resolvable" in item for item in zero_b["warnings"]),
+          json.dumps({"three_column": metrics_b, "all_zero": zero_b})[:400])
+
+    # ---- v0.25.2 P1-B (4): an output row with zero C and D is structurally
+    # dead and is dropped from validation like a dead input, so it can be
+    # told apart from an output the horizon merely failed to excite.  A feed-
+    # through (nonzero D) keeps the output alive.
+    a_o = np.diag([-1.0, -2.0, -3.0, -4.0])
+    b_o = np.array([[1.0], [0.0], [1.0], [0.0]])
+    c_o = np.zeros((3, 4))
+    c_o[0, 0] = 1.0
+    c_o[2, 2] = 1.0
+    dead_path = work / "dead_output.npz"
+    np.savez(dead_path, A=a_o, B=b_o, C=c_o, D=np.zeros((3, 1)))
+    d_feed = np.zeros((3, 1))
+    d_feed[1, 0] = 0.5
+    feed_path = work / "feedthrough_output.npz"
+    np.savez(feed_path, A=a_o, B=b_o, C=c_o, D=d_feed)
+    dead_out_error = ""
+    dead_out_model: dict = {}
+    report_o: dict = {}
+    fom_o = fom_f = None
+    try:
+        fom_o = state_space.standardize(state_space.load_state_space(dead_path))
+        fom_f = state_space.standardize(state_space.load_state_space(feed_path))
+        report_o = state_space.describe(fom_o)
+        dead_out_model = projection.fit(
+            dead_path, projection.parse_params("orders=2,3;method=krylov"))["model"]
+    except Exception as exc:  # noqa: BLE001
+        dead_out_error = f"{type(exc).__name__}: {exc}"
+    audit_o = mcp_mod.g0_audit(str(dead_path))
+    dead_channels = [row for row in dead_out_model.get("channels") or [] if row.get("dead_output")]
+    dead_validation = dead_out_model.get("validation") or {}
+    check("route F drops structurally dead outputs from validation and names them",
+          not dead_out_error
+          and fom_o is not None and fom_f is not None
+          and state_space.dead_outputs(fom_o) == [1]
+          and state_space.dead_outputs(fom_f) == []
+          and report_o.get("dead_outputs") == [1]
+          and report_o.get("live_outputs") == [0, 2]
+          and dead_out_model.get("dead_outputs") == [1]
+          and dead_out_model.get("live_outputs") == [0, 2]
+          and len(dead_channels) == 1 and dead_channels[0].get("relL2") is None
+          and np.isfinite(float(dead_validation.get("max_rel_l2", float("nan"))))
+          and (dead_out_model.get("fom") or {}).get("dead_outputs") == [1]
+          and audit_o.get("capabilities", {}).get("state_space_projection", {}).get("live_outputs") == [0, 2]
+          and "outputs [1] are dead" in str(audit_o.get("verdict_hint")),
+          dead_out_error or json.dumps({
+              "report": report_o, "dead": dead_out_model.get("dead_outputs"),
+              "channels": dead_channels, "audit": audit_o.get("capabilities")})[:400])
+
+    # ---- v0.25.2 P3: progress.json is replaced atomically and keeps the
+    # start time across the fitter's instances, so elapsed_s is the wall time
+    # of the whole fit instead of the newest instance's.
+    progress_dir = work / "progress_unit"
+    progress_file = progress_dir / "progress.json"
+    projection._Progress(progress_file).write("load")
+    started_old = json.loads(progress_file.read_text(encoding="utf8"))["started_unix"]
+    backdated = float(started_old) - 10.0
+    progress_file.write_text(json.dumps({"phase": "load", "started_unix": backdated}), encoding="utf8")
+    later = projection._Progress(progress_file)
+    later.write("truth", samples_done=5, samples_total=10, substeps=4)
+    payload_later = json.loads(progress_file.read_text(encoding="utf8"))
+    original_write_text = Path.write_text
+
+    def failing_write_text(self, *args, **kwargs):
+        if self.name.endswith(".tmp"):
+            raise OSError("simulated full disk")
+        return original_write_text(self, *args, **kwargs)
+
+    Path.write_text = failing_write_text  # type: ignore[method-assign]
+    try:
+        later.write("basis", order=4)
+    finally:
+        Path.write_text = original_write_text  # type: ignore[method-assign]
+    payload_kept = json.loads(progress_file.read_text(encoding="utf8"))
+    check("route F writes progress.json atomically and keeps the fit start time",
+          payload_later["started_unix"] == backdated
+          and payload_later["elapsed_s"] >= 9.5
+          and payload_kept == payload_later
+          and not list(progress_dir.glob("*.tmp")),
+          json.dumps({"later": payload_later, "kept_phase": payload_kept.get("phase")})[:300])
+
+    # ---- v0.25.2 P3: a fitter killed by the timeout used to return
+    # returncode 124 with an empty error; the phase and the sample counters
+    # from progress.json now say where it died.
+    import cae_surrogate_advisor.cae_fit_common as fit_common_mod  # noqa: PLC0415
+    import cae_surrogate_advisor.cae_runtime as runtime_mod  # noqa: PLC0415
+
+    original_run = runtime_mod.cae_runtime_run
+
+    def killed_run(args, timeout=3600):
+        target = Path(args[args.index("--output-dir") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "progress.json").write_text(json.dumps({
+            "phase": "truth", "samples_done": 120, "samples_total": 600,
+            "substeps": 4, "elapsed_s": 900.0}), encoding="utf8")
+        return 124, "", "ERROR: command timed out after 900s"
+
+    runtime_mod.cae_runtime_run = killed_run
+    try:
+        killed = fit_common_mod.run_fitter(
+            "F", "krylov", "route_f_projection.py", data_dir, "method=krylov",
+            work / "killed_fit", work / "killed_pkg", "onnx", 900)
+    finally:
+        runtime_mod.cae_runtime_run = original_run
+    check("route F names the phase and sample counters when the fitter is killed by the timeout",
+          killed.get("status") == "error" and killed.get("returncode") == 124
+          and killed.get("error") == "killed in truth rollout, 120/600 samples, 4 substeps after 900s",
+          json.dumps(killed)[:300])

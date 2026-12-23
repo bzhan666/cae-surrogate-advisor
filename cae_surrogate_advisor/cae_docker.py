@@ -71,6 +71,7 @@ def _run(args: list[str], timeout: int = PROBE_TIMEOUT) -> tuple[int, str, str]:
 
 
 def _base(exe: str | None) -> dict[str, Any]:
+    image, _source = resolve_image()
     return {
         "status": "missing",
         "executable": exe,
@@ -78,10 +79,33 @@ def _base(exe: str | None) -> dict[str, Any]:
         "version": None,
         "physicsnemo_images": [],
         "image_count": 0,
-        "recommended_image": DEFAULT_IMAGE,
+        "recommended_image": image,
         "image_present": False,
-        "pull_command": f"docker pull {DEFAULT_IMAGE}",
+        "pull_command": image_pull_command(image),
     }
+
+
+def resolve_image(requested: str | None = None) -> tuple[str, str]:
+    """Resolve which PhysicsNeMo image a job should run in.
+
+    Precedence: the explicit ``image`` argument, then the
+    ``CAE_DOCKER_IMAGE`` environment variable, then :data:`DEFAULT_IMAGE`.
+    Returns ``(image, source)`` with ``source`` in ``parameter`` / ``env`` /
+    ``default`` so the job record can say where the choice came from.
+    """
+    candidates = (
+        (requested, "parameter"),
+        (os.environ.get("CAE_DOCKER_IMAGE"), "env"),
+    )
+    for value, source in candidates:
+        name = str(value or "").strip()
+        if name:
+            return name, source
+    return DEFAULT_IMAGE, "default"
+
+
+def image_pull_command(image: str) -> str:
+    return f"docker pull {image}"
 
 
 def docker_status(refresh: bool = False) -> dict[str, Any]:
@@ -128,7 +152,7 @@ def docker_status(refresh: bool = False) -> dict[str, Any]:
         status["physicsnemo_images"] = [
             name for name in images if "physicsnemo" in name.lower()
         ]
-        status["image_present"] = DEFAULT_IMAGE in images
+        status["image_present"] = status["recommended_image"] in images
     else:
         status["image_warning"] = (
             (image_err or image_out).strip()[-300:]
@@ -194,6 +218,8 @@ __all__ = [
     "DEFAULT_IMAGE",
     "compact_status",
     "container_name",
+    "image_pull_command",
+    "resolve_image",
     "docker_executable",
     "docker_status",
     "kill_argv",

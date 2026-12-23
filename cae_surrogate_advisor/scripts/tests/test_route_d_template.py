@@ -359,6 +359,91 @@ def run(ctx):
         check("route d domain guard rounds bounds into the tensor dtype",
               edge > 0.30000000000000004 and edge_outside == 0,
               f"edge {edge!r}, outside {edge_outside}")
+
+        # v0.25.2: physicsnemo's get_layer_norm_class() picks Transformer
+        # Engine whenever CUDA is *visible*, so a CPU model built inside a
+        # ``--gpus all`` container crashes in TE's fuser.  The templates set
+        # PHYSICSNEMO_FORCE_TE=0 only while the operator is constructed and
+        # restore the previous value afterwards.
+        import os  # noqa: PLC0415
+
+        env_name = "PHYSICSNEMO_FORCE_TE"
+        saved_env = os.environ.get(env_name)
+        real_cuda = torch.cuda.is_available
+        torch.cuda.is_available = lambda: True
+        try:
+            for template_name in ("mgn", "geotransolver_crash"):
+                template_spec = importlib.util.spec_from_file_location(
+                    f"route_d_layernorm_{template_name}",
+                    cae_runtime.scripts_dir() / "route_d_templates"
+                    / f"{template_name}.py",
+                )
+                assert template_spec is not None and template_spec.loader is not None
+                template = importlib.util.module_from_spec(template_spec)
+                template_spec.loader.exec_module(template)
+                real_build = template._build_inner
+                observed = {}
+
+                def fake_build(kwargs, params_dim, n_time, n_channels, _t=template):
+                    observed["env"] = os.environ.get(env_name)
+                    observed["use_te"] = kwargs.get("use_te")
+                    inner = torch.nn.Identity()
+                    if _t.__name__.endswith("geotransolver_crash"):
+                        return inner, False, "geotransolver"
+                    return inner
+
+                setattr(template, "_build_inner", fake_build)
+                try:
+                    os.environ.pop(env_name, None)
+                    for device, bypass in (
+                        ("cpu", True), ("cuda", False), ("auto", False),
+                    ):
+                        observed.clear()
+                        build_kwargs = {"use_te": True} if (
+                            template_name == "geotransolver_crash"
+                        ) else {}
+                        operator = template.build_model(
+                            _params_dim=2, _n_time=1, _n_channels=1,
+                            device=device, **build_kwargs,
+                        )
+                        expected_env = "0" if bypass else None
+                        expected_use_te = (
+                            False if (bypass and build_kwargs)
+                            else (True if build_kwargs else None)
+                        )
+                        check(
+                            f"route d {template_name} layernorm bypass device={device}",
+                            observed.get("env") == expected_env
+                            and os.environ.get(env_name) is None
+                            and operator.layer_norm_backend.get("layer_norm_backend")
+                            == ("torch" if bypass else "te")
+                            and operator.layer_norm_backend.get(
+                                "cpu_te_layernorm_bypassed", False) is bypass
+                            and observed.get("use_te") == expected_use_te,
+                            json.dumps({"observed": observed,
+                                        "info": operator.layer_norm_backend}),
+                        )
+                    # A caller that already forced TE keeps that setting.
+                    os.environ[env_name] = "1"
+                    operator = template.build_model(
+                        _params_dim=2, _n_time=1, _n_channels=1, device="cpu",
+                    )
+                    check(f"route d {template_name} layernorm bypass restores env",
+                          os.environ.get(env_name) == "1"
+                          and observed.get("env") == "0"
+                          and operator.layer_norm_backend.get(
+                              "cpu_te_layernorm_bypassed") is True,
+                          json.dumps({"env": os.environ.get(env_name),
+                                      "observed": observed}))
+                    os.environ.pop(env_name, None)
+                finally:
+                    setattr(template, "_build_inner", real_build)
+        finally:
+            torch.cuda.is_available = real_cuda
+            if saved_env is None:
+                os.environ.pop(env_name, None)
+            else:
+                os.environ[env_name] = saved_env
     else:
         check("route d tensor helper reshapes the -1 dimension",
               None, "torch not installed")
@@ -400,6 +485,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
     except (OSError, ValueError):
         pass
     training = (metrics.get("training") or {}) if isinstance(metrics, dict) else {}
+    runtime = (metrics.get("runtime") or {}) if isinstance(metrics, dict) else {}
     check(names[0],
           state.get("status") in ("completed", "not_deployable")
           and isinstance(state.get("progress", {}).get("epoch_time_s"), (int, float))
@@ -407,14 +493,25 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
               state.get("progress", {}).get("projected_total_s"), (int, float))
           and training.get("operator")
           and training.get("parameter_count", 0) > 0
-          and training.get("validation_samples", 0) >= 1,
+          and training.get("validation_samples", 0) >= 1
+          # The smoke job pins device=cpu, so TE must be bypassed even when
+          # the container exposes CUDA; the launcher merges this into
+          # result.json["runtime"] for the docker smoke to read.
+          and runtime.get("device") == "cpu"
+          and runtime.get("layer_norm_backend") == "torch",
           json.dumps({"status": state.get("status"),
                       "progress": state.get("progress"),
-                      "training": training})[:300])
+                      "training": training, "runtime": runtime})[:400])
 
     package = work / "surrogate_package_geotransolver"
     imported = route_d.import_fit_result(str(job_dir), output=str(package))
     forward = imported.get("forward_smoke") or {}
+    try:
+        packaged_arch = json.loads(
+            (package / "model" / "architecture.json").read_text(encoding="utf-8-sig")
+        )
+    except (OSError, ValueError):
+        packaged_arch = {}
     check("route d template import verifies load and forward",
           imported.get("status") in ("ok", "not_deployable")
           and imported.get("model_type") == "neural_operator"
@@ -423,8 +520,12 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
           and isinstance(imported.get("parameter_count"), int)
           and imported.get("parameter_count", 0) > 0
           and (package / "inference" / "predict.py").is_file()
-          and (package / "model" / "builder.py").is_file(),
-          json.dumps(imported)[:300])
+          and (package / "model" / "builder.py").is_file()
+          # The training device travels with the package so a CPU rebuild
+          # knows to bypass TE on a CUDA inference machine.
+          and (packaged_arch.get("builder_kwargs") or {}).get("device") == "cpu",
+          json.dumps({"imported": imported,
+                      "builder_kwargs": packaged_arch.get("builder_kwargs")})[:400])
 
     # v0.23.3: the portable package must declare what the builder imports
     # (physicsnemo for this template), not just torch and numpy.

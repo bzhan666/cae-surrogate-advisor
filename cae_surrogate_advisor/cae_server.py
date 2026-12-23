@@ -385,6 +385,7 @@ def _audit_state_space(path: Path, evidence: dict) -> dict:
     })
     vendors = structured.get("vendor_roms") or []
     dead = structured.get("dead_inputs") or []
+    dead_out = structured.get("dead_outputs") or []
     out["capabilities"] = {
         "state_space_projection": {
             "methods": ["krylov", "irka"],
@@ -392,6 +393,7 @@ def _audit_state_space(path: Path, evidence: dict) -> dict:
             "E_form": structured.get("E_form"),
             "E_invertible": structured.get("E_invertible"),
             "live_inputs": structured.get("live_inputs"),
+            "live_outputs": structured.get("live_outputs"),
         },
         "vendor_baseline": {
             "available": bool(vendors),
@@ -403,6 +405,7 @@ def _audit_state_space(path: Path, evidence: dict) -> dict:
         f"projection ROM (Route F) is the open-source replacement for the "
         f"vendor Krylov/balanced-truncation ROM"
         + (f"; inputs {dead} are dead (zero B columns)" if dead else "")
+        + (f"; outputs {dead_out} are dead (zero C and D rows)" if dead_out else "")
         + ("; a vendor ROM is available for comparison" if vendors else "")
     )
     out["recommended_route"] = "F"
