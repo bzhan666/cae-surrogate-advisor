@@ -56,10 +56,12 @@ def fit_surrogate(
 
     - A: ``active_tolerance``
     - B: ``rank, ridge, kernel, rbf_degree, length_scale``
-    - E: ``active_tolerance, output_col``.  A table with several output
+    - E: ``active_tolerance, output_col, deployable_rel_l2``.  A table with several output
       columns requires ``output_col=<name or 0-based index>``: each column
       is one scalar response surface, so call once per column.  Without it
       the call fails with ``details.output_columns`` / ``fits_required``.
+      ``deployable_rel_l2`` (default 0.05) gates the held-out validation
+      error, or the exact hat-matrix leave-one-out error without a split.
     - F: ``method, orders, shift, shifts, steps, horizon, horizon_factor,
       deployable_rel_l2, ordering, irka_*, truth_budget_seconds,
       truth_substeps``

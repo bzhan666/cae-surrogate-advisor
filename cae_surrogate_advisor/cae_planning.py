@@ -606,7 +606,25 @@ def _route_a_note(kind: str, task_intent: str, g1_verdict: str) -> str:
     )
 
 
-def auto_route(g1_config: str, task_intent: str = "", g1_verdict: str = "") -> dict:
+_LAYOUT_DATA_SUFFIXES = (
+    ".vtk", ".vtu", ".vtp", ".mat", ".red", ".tfrecord", ".tfrec",
+    ".csv", ".tsv", ".data",
+)
+
+
+def _unknown_dataset_kind_error(dataset_kind: str) -> dict:
+    return {
+        "error": (
+            f"unknown dataset_kind {dataset_kind!r}; expected one of: "
+            + ", ".join(sorted(KIND_ROUTE_TABLE))
+        ),
+    }
+
+
+def auto_route(
+    g1_config: str, task_intent: str = "", g1_verdict: str = "",
+    dataset_kind: str = "",
+) -> dict:
     """Recommend a route from the data layout, then by what is runnable here.
 
     Feasible routes win in kind-priority order; a route that is only feasible
@@ -617,6 +635,11 @@ def auto_route(g1_config: str, task_intent: str = "", g1_verdict: str = "") -> d
 
     ``g1_verdict`` is the normalised G1 linearity verdict (``EXACT`` or
     ``NOT_LINEAR``; empty when G1 has not been run).  It gates Route A only.
+
+    ``dataset_kind`` names a ``cae_detection`` layout kind explicitly when the
+    heuristic does not recognise the layout yet.  The explicit kind wins and
+    the result records ``detection_source: "parameter"``; when a layout is
+    readable it also records whether the heuristic agrees.
     """
     verdict = str(g1_verdict or "").strip().upper()
     if verdict not in ("", "EXACT", "NOT_LINEAR"):
@@ -627,13 +650,16 @@ def auto_route(g1_config: str, task_intent: str = "", g1_verdict: str = "") -> d
                 "EXACT or NOT_LINEAR"
             ),
         }
+    explicit_kind = str(dataset_kind or "").strip()
+    if explicit_kind and explicit_kind not in KIND_ROUTE_TABLE:
+        return _unknown_dataset_kind_error(explicit_kind) | {"route": None}
     feasibility = route_feasibility()
     raw_path = Path(g1_config).expanduser()
     discover_hint = (
         "; consult references/PHYSICSNEMO_EXAMPLES.md or "
         "physicsnemo-discover skill for model pairing"
     )
-    source = ["config"]
+    source = ["parameter"] if explicit_kind else ["config"]
 
     def finish(result: dict) -> dict:
         result.setdefault("detection_source", source[0])
@@ -732,12 +758,36 @@ def auto_route(g1_config: str, task_intent: str = "", g1_verdict: str = "") -> d
             ),
         })
 
+    if explicit_kind:
+        matched = match_entry(explicit_kind)
+        if matched:
+            matched["detection_source"] = "parameter"
+            if raw_path.exists() and (
+                raw_path.is_dir()
+                or raw_path.suffix.lower() in _LAYOUT_DATA_SUFFIXES
+            ):
+                heuristic_kind, _ = detect(raw_path)
+                if heuristic_kind in KIND_ROUTE_TABLE:
+                    matched["layout_detected_kind"] = heuristic_kind
+                    matched["kind_agrees_with_heuristic"] = (
+                        heuristic_kind == explicit_kind
+                    )
+                    if heuristic_kind != explicit_kind:
+                        matched.setdefault("warnings", []).append(
+                            f"dataset_kind={explicit_kind!r} was passed "
+                            f"explicitly but the layout detects as "
+                            f"{heuristic_kind!r}; the explicit kind wins - "
+                            "confirm it describes the data"
+                        )
+            return finish(matched)
+        return finish({
+            "route": None, "kind": explicit_kind,
+            "reason": f"dataset_kind {explicit_kind!r} has no route table entry",
+        })
+
     if raw_path.is_dir() or (
         raw_path.is_file()
-        and raw_path.suffix.lower() in (
-            ".vtk", ".vtu", ".vtp", ".mat", ".red", ".tfrecord", ".tfrec",
-            ".csv", ".tsv", ".data",
-        )
+        and raw_path.suffix.lower() in _LAYOUT_DATA_SUFFIXES
     ):
         kind, _ = detect(raw_path)
         matched = match_entry(kind)
@@ -803,11 +853,19 @@ def plan_training_impl(
     training_entrypoint: str = "",
     task_intent: str = "",
     g1_verdict: str = "",
+    dataset_kind: str = "",
+    output_cols: str = "",
 ) -> dict:
     """Generate the full open-source implementation plan."""
     route = route.upper()
     task_intent = str(task_intent or "").strip().lower()
     verdict = str(g1_verdict or "").strip().upper()
+    explicit_kind = str(dataset_kind or "").strip()
+    if explicit_kind and explicit_kind not in KIND_ROUTE_TABLE:
+        return _unknown_dataset_kind_error(explicit_kind)
+    explicit_outputs = [
+        item.strip() for item in str(output_cols or "").split(",") if item.strip()
+    ]
     intent_assumed = not task_intent
     if intent_assumed:
         task_intent = "scalar"
@@ -835,7 +893,7 @@ def plan_training_impl(
             )
         }
     if route == "AUTO":
-        auto_route_info = auto_route(g1_config, task_intent, verdict)
+        auto_route_info = auto_route(g1_config, task_intent, verdict, explicit_kind)
         if not auto_route_info.get("route"):
             return {
                 "error": auto_route_info.get("reason", "cannot auto-route"),
@@ -860,7 +918,9 @@ def plan_training_impl(
             return {"error": f"config not valid JSON: {exc}"}
 
     allowed_routes = routes_for_intent(task_intent)
-    if cfg_path.is_dir() or suffix != ".json":
+    if explicit_kind:
+        detected_kind = explicit_kind
+    elif cfg_path.is_dir() or suffix != ".json":
         detected_kind = detect(cfg_path)[0]
     else:
         detected_kind = config_to_kind(cfg)
@@ -934,7 +994,15 @@ def plan_training_impl(
         data_sufficient = n_train >= 2 * n_terms
     else:
         data_sufficient = None if route == "A" or ratio is None else ratio >= 10
-    output_columns = output_column_names(cfg_path, cfg) if route == "E" else None
+    table_outputs = output_column_names(cfg_path, cfg) if route == "E" else None
+    output_columns = explicit_outputs or table_outputs
+    output_columns_source = (
+        "parameter" if explicit_outputs else "table" if table_outputs else None
+    )
+    unmatched_outputs = (
+        [name for name in explicit_outputs if name not in table_outputs]
+        if explicit_outputs and table_outputs else []
+    )
     fits_required = (
         len(output_columns) if output_columns and len(output_columns) > 1 else None
     )
@@ -1101,6 +1169,12 @@ def plan_training_impl(
             "crash-style VTP sample folder (built-in template, no "
             "entrypoint needed); run_training refuses a job without one"
         )
+    if unmatched_outputs:
+        gaps.append(
+            "output_cols names not found in the table: "
+            + ", ".join(unmatched_outputs)
+            + f" (table columns: {', '.join(table_outputs or [])})"
+        )
     if intent_assumed:
         gaps.append(
             "task_intent was not provided; assumed 'scalar' - confirm the "
@@ -1160,8 +1234,15 @@ def plan_training_impl(
             "n_params": n_params,
             "samples_per_parameter": ratio,
             "data_sufficient_heuristic": data_sufficient,
+            "dataset_kind": detected_kind,
+            "detection_source": (
+                auto_route_info.get("detection_source") if auto_route_info
+                else ("parameter" if explicit_kind else "layout_or_config")
+            ),
             **({"output_columns": output_columns} if output_columns else {}),
             **({"fits_required": fits_required} if fits_required else {}),
+            **({"output_columns_source": output_columns_source}
+               if output_columns_source else {}),
         },
         "loss_design": loss_design(route, goal),
         "normalization": (

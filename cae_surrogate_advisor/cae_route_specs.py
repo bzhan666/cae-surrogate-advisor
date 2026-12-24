@@ -132,9 +132,9 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
         # needed for IRKA, so it belongs to the optimal stack, not the minimum.
         min_packages=("numpy", "scipy"),
         optimal_packages=("numpy", "scipy", "pyMOR"),
-        primary="pyMOR (IRKA) + scipy (rational Krylov)",
+        primary="scipy (rational Krylov); pyMOR optional for IRKA",
         library_alternatives=("libROM (MPI-parallel, MFEM)",),
-        primary_packages=("scipy", "pyMOR"),
+        primary_packages=("scipy",),
         alternative_packages=(),
         implementation_recipe=(
             "Load the first-order state-space matrices (A/B/C[/D][/E]) from a "
@@ -156,7 +156,7 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
             "vendor .red fidelity when present.",
         ),
         architecture="projection ROM (rational Krylov / IRKA, state space)",
-        install="pip install pymor",
+        install="pip install scipy; IRKA: pip install pymor",
         reference_tutorials=(
             "https://docs.pymor.org/latest/getting_started.html",
         ),

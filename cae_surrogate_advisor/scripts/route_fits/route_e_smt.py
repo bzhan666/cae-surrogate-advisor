@@ -14,6 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
+_DEPLOYABLE_REL_L2 = 0.05
+
 try:
     from ..export_formats.contract import write_fit_result
     from ._dataset import (
@@ -76,6 +78,9 @@ def fit(dataset: Dataset, params: dict) -> dict:
     tolerance = float(params.get("active_tolerance", 1e-12))
     if not np.isfinite(tolerance) or tolerance < 0.0:
         raise ValueError("active_tolerance must be a finite non-negative number")
+    threshold = float(params.get("deployable_rel_l2", _DEPLOYABLE_REL_L2))
+    if not np.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError("deployable_rel_l2 must be a finite positive number")
     active = np.flatnonzero(std > tolerance)
     if not len(active):
         raise DatasetError("all inputs are constant; Route E needs one active input")
@@ -116,10 +121,12 @@ def fit(dataset: Dataset, params: dict) -> dict:
     if not np.all(mu_std > 0.0):
         raise DatasetError("SMT returned a non-positive input scale")
 
-    def predict(points: np.ndarray) -> np.ndarray:
+    def features(points: np.ndarray) -> np.ndarray:
         standardized = (np.asarray(points, dtype=float) - mu_mean) / mu_std
-        features = np.prod(standardized[:, None, :] ** exponents[None, :, :], axis=2)
-        return features @ coefficients
+        return np.prod(standardized[:, None, :] ** exponents[None, :, :], axis=2)
+
+    def predict(points: np.ndarray) -> np.ndarray:
+        return features(points) @ coefficients
 
     train_prediction = predict(x)
     train_metrics = column_metrics(train_prediction, y[:, 0])
@@ -139,6 +146,41 @@ def fit(dataset: Dataset, params: dict) -> dict:
             library_vs_contract = None
             print(f"warning: SMT cross-check unavailable: {exc}")
 
+    # Same contract as Route C: deployable is judged against one error
+    # number and the basis is named, so "ok" never hides a bad surface.
+    leave_one_out = None
+    loo_warning = None
+    if validation is not None:
+        deployable_basis = "held_out_validation"
+        deployable_error = float(validation["max_rel_l2"])
+    else:
+        # SMT's QP is an ordinary least-squares fit on the standardized
+        # feature matrix, so the hat-matrix LOO prediction is exact for the
+        # exported polynomial. A saturated design (n_samples <= n_terms or
+        # rank deficient) has h_ii == 1 and no LOO residual at all.
+        phi = features(x)
+        u, s, _ = np.linalg.svd(phi, full_matrices=False)
+        rank = int(np.sum(s > np.finfo(float).eps * max(phi.shape) * s[0]))
+        leverage = np.sum(u[:, :rank] ** 2, axis=1)
+        if np.any(leverage >= 1.0 - 1e-12):
+            deployable_basis = "none"
+            loo_warning = (
+                f"no validation split and the design is saturated "
+                f"(n_samples={n_samples}, n_terms={len(terms)}, rank={rank}): "
+                "leave-one-out residuals are undefined, so deployability "
+                "cannot be certified; supply a validation split or more samples"
+            )
+        else:
+            residual = y[:, 0] - train_prediction
+            loo_prediction = y[:, 0] - residual / (1.0 - leverage)
+            leave_one_out = column_metrics(loo_prediction, y[:, 0])
+            deployable_basis = "leave_one_out"
+            deployable_error = float(leave_one_out["max_rel_l2"])
+    if deployable_basis == "none":
+        deployable = False
+    else:
+        deployable = bool(deployable_error <= threshold)
+
     model = {
         "model_type": "scalar_response_surface",
         "input_names": dataset.input_names,
@@ -153,7 +195,14 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "n_snapshots": int(n_samples),
         "n_validation": dataset.n_validation,
         "train_metrics": train_metrics,
+        "selected_deployable": bool(deployable),
+        "deployable_basis": deployable_basis,
+        "deployable_threshold": threshold,
     }
+    if leave_one_out is not None:
+        model["leave_one_out"] = leave_one_out
+    if loo_warning:
+        model["warnings"] = [loo_warning]
     if library_vs_contract is not None:
         model["library_vs_contract_rel_l2"] = library_vs_contract
     if validation is not None:
@@ -168,6 +217,9 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "model": model,
         "arrays": arrays,
         "validation": validation,
+        "selected_deployable": bool(deployable),
+        "deployable_basis": deployable_basis,
+        "deployable_threshold": threshold,
         "library_vs_contract_rel_l2": library_vs_contract,
     }
 
@@ -205,6 +257,9 @@ def main() -> None:
             "fit_model": str(fit_json),
             "fit_npz": str(fit_npz),
             "validation": result["validation"],
+            "selected_deployable": result["selected_deployable"],
+            "deployable_basis": result["deployable_basis"],
+            "deployable_threshold": result["deployable_threshold"],
             "library_vs_contract_rel_l2": result["library_vs_contract_rel_l2"],
             "train_metrics": result["model"]["train_metrics"],
         })

@@ -17,6 +17,7 @@ try:
         Dataset,
         DatasetError,
         column_metrics,
+        mesh_block,
         official_comparison,
         parse_params,
         snapshot_metrics,
@@ -31,6 +32,7 @@ except ImportError:
         Dataset,
         DatasetError,
         column_metrics,
+        mesh_block,
         official_comparison,
         parse_params,
         snapshot_metrics,
@@ -80,6 +82,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         )
 
     unit = next((value for value in dataset.output_units if value), "")
+    mesh, mesh_arrays = mesh_block(dataset)
     model = {
         "model_type": "affine_field_basis",
         "input_names": dataset.input_names,
@@ -98,6 +101,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "library": "numpy",
         "method": "lstsq",
         "train_metrics": train_metrics,
+        "mesh": mesh,
     }
     if validation is not None:
         model["validation"] = validation
@@ -108,6 +112,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "B": np.asarray(coefficients, dtype=float),
         "mu_mean": np.asarray(mean, dtype=float),
         "mu_std": np.asarray(scale, dtype=float),
+        **mesh_arrays,
     }
     return {"model": model, "arrays": arrays, "validation": validation}
 

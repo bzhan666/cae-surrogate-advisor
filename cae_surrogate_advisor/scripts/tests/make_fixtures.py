@@ -143,7 +143,9 @@ def build_route_b_field(root, n_train=24, n_val=8, n_points=6, seed=25):
     so the Route B RBF can represent it exactly (the per-field block is then
     checked at ONNX tolerance).  A stale outputs.json with only two names is
     written on purpose: it cannot name 4*n_points columns, so the loader must
-    fall back to the ports.json field declaration instead of raising.
+    fall back to the ports.json field declaration instead of raising.  A
+    reference mesh (the build_field_dataset.py contract) is written so the
+    Route B package can be checked for shipping it.
     """
     rng = np.random.default_rng(seed)
     mu_train = rng.uniform(-1.0, 1.0, size=(n_train, 2))
@@ -167,6 +169,9 @@ def build_route_b_field(root, n_train=24, n_val=8, n_points=6, seed=25):
     y_val = (kernel(z_val, z_train) @ coefficients) @ projection.T
 
     root = Path(root)
+    raw_points = rng.random((n_points, 3)) * np.array([2.0, 1.0, 0.5]) + 1.5
+    span = raw_points.max(axis=0) - raw_points.min(axis=0)
+    norm_points = (raw_points - raw_points.min(axis=0)) / span
     for split, mu in (("train", mu_train), ("validation", mu_val)):
         target = root / split
         target.mkdir(parents=True, exist_ok=True)
@@ -174,11 +179,21 @@ def build_route_b_field(root, n_train=24, n_val=8, n_points=6, seed=25):
             target / "samples.npz", mu=mu,
             y=y_train if split == "train" else y_val,
         )
+    np.savez_compressed(
+        root / "reference_mesh.npz", points=norm_points, points_raw=raw_points)
     ports = {
         "fields": ["Pressure (Pa)", "Wall Shear Stress (N/m2)"],
         "field_sizes": [1, 3],
         "n_points": n_points,
         "layout": "snapshot",
+        "reference_mesh": {
+            "file": "reference_mesh.npz",
+            "n_points": n_points,
+            "coordinates": "bbox_normalized",
+            "raw_coordinates": "points_raw (physical, same row order)",
+            "source_case": "fixture",
+            "connectivity": "not_available",
+        },
     }
     (root / "ports.json").write_text(json.dumps(ports), encoding="utf8")
     (root / "inputs.json").write_text(

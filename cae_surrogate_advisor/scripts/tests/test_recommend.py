@@ -266,6 +266,43 @@ def run(ctx):
         check(f"WS root layout {name} -> {expected[0]}",
               role(root) == expected)
 
+    # --- Explicit dataset description (a layout the heuristic may not know) --
+    bare = work / "bare_kind_dir"
+    bare.mkdir()
+    with mock.patch.object(planning, "route_feasibility", lambda: pinned):
+        explicit = mcp_mod.plan_training(
+            str(bare), route="AUTO", task_intent="field", g1_verdict="EXACT",
+            dataset_kind="twin_builder_static_package", response_format="report",
+        )
+        auto = explicit.get("auto_route_info") or {}
+        check("explicit dataset_kind routes an unrecognised layout",
+              explicit.get("route") == "A"
+              and auto.get("kind") == "twin_builder_static_package"
+              and auto.get("detection_source") == "parameter"
+              and explicit.get("data", {}).get("dataset_kind")
+              == "twin_builder_static_package"
+              and explicit.get("data", {}).get("detection_source") == "parameter",
+              json.dumps({key: explicit.get(key) for key in ("route", "error")})
+              + " " + json.dumps(auto)[:200])
+        disagree = mcp_mod.plan_training(
+            str(fx["response_surface"]), route="AUTO", task_intent="field",
+            dataset_kind="twin_builder_static_package", response_format="report",
+        )
+        auto_disagree = disagree.get("auto_route_info") or {}
+        check("explicit dataset_kind flags a disagreeing layout",
+              auto_disagree.get("detection_source") == "parameter"
+              and auto_disagree.get("layout_detected_kind")
+              == "twin_builder_response_surface"
+              and auto_disagree.get("kind_agrees_with_heuristic") is False
+              and any("detects as" in str(item)
+                      for item in auto_disagree.get("warnings") or []),
+              json.dumps(auto_disagree)[:200])
+    bad_kind = mcp_mod.plan_training(str(bare), route="AUTO", dataset_kind="not_a_kind")
+    check("plan_training rejects an unknown dataset_kind",
+          "unknown dataset_kind" in str(bad_kind.get("error", ""))
+          and "twin_builder_static_package" in str(bad_kind.get("error", "")),
+          str(bad_kind.get("error"))[:200])
+
     # --- G0 hands the same kind and route to the plan ---------------------
     g0_static = mcp_mod.g0_audit(str(fx["static_rom"]))
     check("g0 audits the Static ROM package under its own kind",

@@ -478,6 +478,50 @@ def run(ctx):
               and b_field_validation.get("relative_l2", 1.0) < 1e-2
               and fit_onnx_ok(fit_b_field),
               json.dumps(b_field_per_field)[:220])
+        b_field_pkg = Path(str(fit_b_field.get("package_dir") or ""))
+        b_field_manifest_path = b_field_pkg / "metadata" / "manifest.json"
+        b_field_manifest = (
+            json.loads(b_field_manifest_path.read_text(encoding="utf-8-sig"))
+            if b_field_manifest_path.is_file() else {})
+        b_field_mesh_arrays: dict = {}
+        b_field_npz = b_field_pkg / "model" / "selected_model.npz"
+        if b_field_npz.is_file():
+            with np.load(b_field_npz, allow_pickle=False) as data:
+                b_field_mesh_arrays = {
+                    key: data[key] for key in data.files
+                    if key.startswith("mesh_points")}
+        with np.load(
+            Path(str(fx["route_b_field"])) / "reference_mesh.npz", allow_pickle=False,
+        ) as fixture_mesh:
+            fixture_points = np.asarray(fixture_mesh["points"])
+            fixture_raw = np.asarray(fixture_mesh["points_raw"])
+        b_field_mesh = b_field_manifest.get("mesh") or {}
+        b_field_card_path = b_field_pkg / "reports" / "model_card.md"
+        b_field_card = (
+            b_field_card_path.read_text(encoding="utf8")
+            if b_field_card_path.is_file() else "")
+        check("route B package ships the reference mesh",
+              b_field_mesh.get("status") == "included"
+              and b_field_mesh.get("points_file") == "model/selected_model.npz"
+              and b_field_mesh.get("points_key") == "mesh_points"
+              and b_field_mesh.get("raw_points_key") == "mesh_points_raw"
+              and b_field_mesh.get("n_points") == int(fixture_points.shape[0])
+              and "mesh_points" in b_field_mesh_arrays
+              and "mesh_points_raw" in b_field_mesh_arrays
+              and np.array_equal(b_field_mesh_arrays["mesh_points"], fixture_points)
+              and np.array_equal(b_field_mesh_arrays["mesh_points_raw"], fixture_raw)
+              and "Reference mesh: `bbox_normalized`" in b_field_card,
+              json.dumps(b_field_mesh)[:200])
+        b_low_manifest_path = (
+            Path(str(fit_b.get("package_dir") or "")) / "metadata" / "manifest.json")
+        b_low_mesh = (
+            json.loads(b_low_manifest_path.read_text(encoding="utf-8-sig")).get("mesh")
+            if b_low_manifest_path.is_file() else None)
+        check("route B package without a reference mesh says not_available",
+              isinstance(b_low_mesh, dict)
+              and b_low_mesh.get("status") == "not_available"
+              and bool(b_low_mesh.get("reason")),
+              json.dumps(b_low_mesh)[:200])
         fit_b_tb = mcp_mod.fit_surrogate(
             route="B", data_dir=str(fx["static_rom"]),
             params="rank=3", output=str(work / "fit_b_tb"),
@@ -691,6 +735,95 @@ def run(ctx):
               and fit_e.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-6
               and fit_onnx_ok(fit_e),
               json.dumps(fit_e.get("exports") or {})[:180])
+        check("fit_surrogate route E deployable from held-out validation",
+              fit_e.get("deployable") is True
+              and fit_e.get("deployable_basis") == "held_out_validation"
+              and fit_e.get("deployable_threshold") == 0.05,
+              json.dumps({key: fit_e.get(key) for key in (
+                  "deployable", "deployable_basis", "deployable_threshold")}))
+        e_pkg_manifest_path = (
+            Path(str(fit_e.get("package_dir") or "")) / "metadata" / "manifest.json")
+        e_mesh = (
+            json.loads(e_pkg_manifest_path.read_text(encoding="utf-8-sig")).get("mesh")
+            if e_pkg_manifest_path.is_file() else None)
+        check("route E scalar package reports no reference mesh",
+              isinstance(e_mesh, dict) and e_mesh.get("status") == "not_available",
+              json.dumps(e_mesh)[:160])
+        # A cubic surface is outside the quadratic model class: a large
+        # held-out error must surface as not_deployable, never as "ok".
+        cubic = work / "route_e_cubic"
+        (cubic / "train").mkdir(parents=True)
+        (cubic / "validation").mkdir(parents=True)
+        cubic_rng = np.random.default_rng(41)
+        x_cubic_train = cubic_rng.uniform(-1.0, 1.0, size=(24, 2))
+        x_cubic_valid = cubic_rng.uniform(-1.0, 1.0, size=(8, 2))
+
+        def cubic_surface(x):
+            return (x[:, 0] ** 3 + 2.0 * x[:, 1] ** 3)[:, None]
+
+        np.savetxt(cubic / "train" / "inputs.csv", x_cubic_train, delimiter=",")
+        np.savetxt(cubic / "train" / "outputs.csv", cubic_surface(x_cubic_train), delimiter=",")
+        np.savetxt(cubic / "validation" / "inputs.csv", x_cubic_valid, delimiter=",")
+        np.savetxt(cubic / "validation" / "outputs.csv", cubic_surface(x_cubic_valid), delimiter=",")
+        (cubic / "inputs.json").write_text(
+            json.dumps({"names": ["x1", "x2"]}), encoding="utf8")
+        (cubic / "outputs.json").write_text(
+            json.dumps({"names": ["y"]}), encoding="utf8")
+        fit_e_cubic = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(cubic), output=str(work / "fit_e_cubic"),
+        )
+        cubic_max = ((fit_e_cubic.get("metrics") or {}).get("validation") or {}).get("max_rel_l2")
+        check("fit_surrogate route E not_deployable above deployable_rel_l2",
+              fit_e_cubic.get("status") == "not_deployable"
+              and fit_e_cubic.get("deployable") is False
+              and fit_e_cubic.get("deployable_basis") == "held_out_validation"
+              and isinstance(cubic_max, float) and cubic_max > 0.05
+              and bool(fit_e_cubic.get("export_skipped_reason"))
+              and not fit_e_cubic.get("exported"),
+              json.dumps({key: fit_e_cubic.get(key) for key in (
+                  "status", "deployable", "deployable_basis",
+                  "export_skipped_reason")}) + f" max_rel_l2={cubic_max}")
+        # Without a validation split the exact hat-matrix LOO gates
+        # deployability; a saturated design (n_samples == n_terms) has none.
+        from dataclasses import replace as dc_replace
+
+        from route_fits import route_e_smt as route_e_module
+        from route_fits._dataset import Dataset as RouteDataset
+        quadratic = RouteDataset.load(fx["route_e_quadratic"])
+        loo_dataset = dc_replace(
+            quadratic, validation_inputs=None, validation_outputs=None,
+            validation_time=None, validation_source="none",
+            validation_indices=None,
+        )
+        loo_result = route_e_module.fit(loo_dataset, {})
+        loo_max = loo_result["model"]["leave_one_out"]["max_rel_l2"]
+        check("route E leave-one-out deployable basis without a validation split",
+              loo_result["deployable_basis"] == "leave_one_out"
+              and loo_result["selected_deployable"] is True
+              and loo_max <= 1e-8,
+              f"basis={loo_result['deployable_basis']} loo_max={loo_max}")
+        saturated = dc_replace(
+            loo_dataset,
+            inputs=quadratic.inputs[:6], outputs=quadratic.outputs[:6],
+        )
+        saturated_result = route_e_module.fit(saturated, {})
+        check("route E saturated design is not deployable",
+              saturated_result["deployable_basis"] == "none"
+              and saturated_result["selected_deployable"] is False
+              and "saturated" in " ".join(saturated_result["model"]["warnings"]),
+              json.dumps({key: saturated_result.get(key) for key in (
+                  "deployable_basis", "selected_deployable")}))
+        cubic_dataset = RouteDataset.load(cubic)
+        cubic_loo = route_e_module.fit(dc_replace(
+            cubic_dataset, validation_inputs=None, validation_outputs=None,
+            validation_time=None, validation_source="none",
+            validation_indices=None,
+        ), {})
+        check("route E leave-one-out rejects a cubic surface",
+              cubic_loo["deployable_basis"] == "leave_one_out"
+              and cubic_loo["selected_deployable"] is False
+              and cubic_loo["model"]["leave_one_out"]["max_rel_l2"] > 0.05,
+              json.dumps(cubic_loo["model"]["leave_one_out"]))
         fit_e_tb = mcp_mod.fit_surrogate(
             route="E", data_dir=str(fx["response_surface"]),
             params="output_col=mode1", output=str(work / "fit_e_tb"),

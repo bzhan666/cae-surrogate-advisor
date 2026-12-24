@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.26.1
+version: 0.27.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -36,7 +36,7 @@ tools instead of recreating commands:
 | `g0_audit` | identify and inventory a CAE package |
 | `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
-| `plan_training` | route-specific open-source implementation plan; pass `g1_verdict` (gates Route A) and `task_intent` |
+| `plan_training` | route-specific open-source implementation plan; pass `g1_verdict` (gates Route A), `task_intent`, and optionally `dataset_kind` / `output_cols` when the caller knows the layout |
 | `scaffold_training` | write a Route D job directory; never start training |
 | `run_training` | explicitly start a scaffolded Route D job (asynchronous; native or PhysicsNeMo Docker image) |
 | `job_status` | poll a Route D job and read its log tail |
@@ -101,7 +101,11 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
    recommends B (POD + surrogate) and says why A was skipped. C dynamic ROM /
    ARX / DMD; E scalar response surface; F projection ROM. The expected
    route for every known layout is `references/RECOMMENDATION_BENCHMARK.md`;
-   rules in `references/G2_ROUTE_SELECTION.md`.
+   rules in `references/G2_ROUTE_SELECTION.md`. When the layout is regular
+   but not recognised by the heuristic, pass `dataset_kind` (one of the
+   kinds `g0_audit` reports) and, for scalar tables, `output_cols`; the
+   result records `detection_source: "parameter"` and still cross-checks
+   the detected layout, flagging a disagreement.
 4. **G3 neural route (Route D)**: when data characteristics indicate that
    classical routes are not a good fit. **Preferred**: delegate model discovery
    to `physicsnemo-discover` when that skill is available. If unavailable, fall

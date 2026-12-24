@@ -163,6 +163,37 @@ def run(ctx):
               "arguments", {}).get("params") == "output_col=y1",
           json.dumps(plan_e_thin.get("gaps", []))[:200])
     plan_assumed = mcp_mod.plan_training(series_dir, route="AUTO")
+    plan_e_cols = mcp_mod.plan_training(
+        fx["response_surface"], route="E", output_cols="mode2,mode3",
+    )
+    check("mcp plan E output_cols overrides the table header",
+          plan_e_cols.get("data", {}).get("output_columns") == ["mode2", "mode3"]
+          and plan_e_cols.get("data", {}).get("fits_required") == 2
+          and plan_e_cols.get("data", {}).get("output_columns_source") == "parameter"
+          and plan_e_cols.get("commands", {}).get("mcp", {}).get(
+              "arguments", {}).get("params") == "output_col=mode2",
+          json.dumps(plan_e_cols.get("data", {}))[:200])
+    plan_e_bad_cols = mcp_mod.plan_training(
+        fx["response_surface"], route="E", output_cols="mode1,nope",
+    )
+    check("mcp plan E flags output_cols missing from the table",
+          plan_e_bad_cols.get("data", {}).get("output_columns") == ["mode1", "nope"]
+          and any("not found in the table" in gap and "nope" in gap
+                  for gap in plan_e_bad_cols.get("gaps", [])),
+          json.dumps(plan_e_bad_cols.get("gaps", []))[:200])
+    plan_auto_kind = mcp_mod.plan_training(
+        fx["response_surface"], route="AUTO",
+        dataset_kind="twin_builder_response_surface",
+    )
+    check("mcp plan AUTO with dataset_kind records the parameter source",
+          plan_auto_kind.get("route") == "E"
+          and (plan_auto_kind.get("auto_route_info") or {}).get(
+              "detection_source") == "parameter"
+          and (plan_auto_kind.get("auto_route_info") or {}).get(
+              "kind_agrees_with_heuristic") is True
+          and plan_auto_kind.get("data", {}).get(
+              "dataset_kind") == "twin_builder_response_surface",
+          json.dumps(plan_auto_kind.get("auto_route_info") or {})[:200])
     check("mcp plan default intent is scalar and flagged assumed",
           plan_assumed.get("task_intent") == "scalar"
           and plan_assumed.get("intent_assumed") is True

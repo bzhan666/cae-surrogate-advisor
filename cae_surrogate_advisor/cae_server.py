@@ -1009,15 +1009,24 @@ def plan_training(
     response_format: Literal["compact", "report"] = "compact",
     task_intent: Literal["", "scalar", "field", "both"] = "",
     g1_verdict: Literal["", "EXACT", "NOT_LINEAR"] = "",
+    dataset_kind: str = "",
+    output_cols: str = "",
 ) -> dict:
     """Compact open-source route and implementation plan.
 
     Pass the verdict of g1_linearity as ``g1_verdict``: Route A (affine
     static ROM) is only eligible for EXACT data; without a verdict AUTO
     recommends the next candidate and says so.
+
+    ``dataset_kind`` names a cae_detection layout kind explicitly when the
+    heuristic does not recognise the layout (the result records
+    ``detection_source: "parameter"``); ``output_cols`` lists the scalar
+    output columns, comma separated, for Route E when the table header is
+    not readable.
     """
     result = _plan_training_impl(g1_config, route, goal, gpu, max_epochs,
-                                 training_entrypoint, task_intent, g1_verdict)
+                                 training_entrypoint, task_intent, g1_verdict,
+                                 dataset_kind, output_cols)
     if response_format == "report":
         return result
     if result.get("error"):

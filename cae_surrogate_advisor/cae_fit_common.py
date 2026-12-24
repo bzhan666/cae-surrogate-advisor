@@ -40,7 +40,7 @@ LEGACY_FLAGS = {
 ALLOWED_PARAMS: dict[str, set[str]] = {
     "A": {"active_tolerance"},
     "B": {"rank", "ridge", "kernel", "rbf_degree", "length_scale"},
-    "E": {"active_tolerance", "output_col"},
+    "E": {"active_tolerance", "output_col", "deployable_rel_l2"},
     "F": {
         "method", "orders", "shift", "shifts", "steps", "horizon_factor",
         "horizon", "deployable_rel_l2", "ordering", "irka_tol", "irka_maxit",
@@ -346,11 +346,14 @@ def run_fitter(
     model_warnings = [str(item) for item in (model_payload.get("warnings") or []) if item]
     if model_warnings:
         result["warnings"] = model_warnings
+    if model_payload.get("deployable_basis") is not None:
+        result["deployable_basis"] = model_payload.get("deployable_basis")
+        result["deployable_threshold"] = model_payload.get("deployable_threshold")
     if deployable is False:
         result["status"] = "not_deployable"
         result["export_skipped_reason"] = (
-            "selected model is not deployable (unstable rollout or validation "
-            "error above the route threshold)"
+            "selected model is not deployable (unstable rollout, validation "
+            "error above deployable_rel_l2, or no validation basis)"
         )
         return result
     export_rc, export_payload, export_tail = export_fit_result(

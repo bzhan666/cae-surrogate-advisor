@@ -177,6 +177,11 @@ def _export_static(payload: dict, model_dir: Path, model_file: Path | None) -> d
         "active_inputs": active,
         "source_basis_sha256": _sha256(basis_path),
         "usage": "Compute [1,(inputs-active_mean)/active_scale] @ B and reshape by field sizes.",
+        "mesh": meta.get("mesh") or {
+            "status": "not_available",
+            "reason": "the fit result carried no reference mesh (fitted before "
+                      "v0.27 or from a table dataset)",
+        },
     }
     _json(model_dir / "selected_model.json", model)
     return {"format": ["npz", "json"], "model_type": model["model_type"]}
@@ -393,6 +398,48 @@ def _manifest_domain_guard(payload: dict, model_dir: Path) -> dict:
     return {key: value for key, value in guard.items() if value}
 
 
+def _manifest_mesh(model_dir: Path) -> dict:
+    """Describe the reference mesh shipped with a field package.
+
+    ``included`` needs both the model metadata claim and the array in
+    ``selected_model.npz``; a claim without the array is downgraded so the
+    manifest never promises coordinates the package does not carry.
+    """
+    model_json = model_dir / "selected_model.json"
+    model_meta = (
+        json.loads(model_json.read_text(encoding="utf-8-sig"))
+        if model_json.exists() else {}
+    )
+    mesh = model_meta.get("mesh")
+    if not isinstance(mesh, dict) or not mesh:
+        mesh = {
+            "status": "not_available",
+            "reason": "the fit result carried no reference mesh (fitted before "
+                      "v0.27 or from a table dataset)",
+        }
+    mesh = dict(mesh)
+    keys: set[str] = set()
+    npz_path = model_dir / "selected_model.npz"
+    if npz_path.exists():
+        with np.load(npz_path, allow_pickle=False) as data:
+            keys = set(data.files)
+    if mesh.get("status") != "included":
+        return mesh
+    if "mesh_points" not in keys:
+        return {
+            "status": "not_available",
+            "reason": "model metadata claimed a mesh but selected_model.npz has "
+                      "no mesh_points array",
+        }
+    mesh["points_file"] = "model/selected_model.npz"
+    mesh["points_key"] = "mesh_points"
+    if "mesh_points_raw" in keys:
+        mesh["raw_points_key"] = "mesh_points_raw"
+    else:
+        mesh.pop("raw_coordinates", None)
+    return mesh
+
+
 def _write_metadata(
     package_dir: Path, payload: dict, run_payload: dict, kind: str,
     result_path: Path, detail: dict, exports: dict | None = None,
@@ -400,6 +447,7 @@ def _write_metadata(
     metadata = package_dir / "metadata"
     metadata.mkdir(parents=True, exist_ok=True)
     inputs, outputs = _io(payload, kind, package_dir)
+    mesh = _manifest_mesh(package_dir / "model") if kind == "static" else None
     _json(metadata / "inputs.json", {"names": inputs})
     _json(metadata / "outputs.json", {"names": outputs})
     manifest = {
@@ -424,6 +472,8 @@ def _write_metadata(
         },
         "exports": exports or {},
     }
+    if mesh is not None:
+        manifest["mesh"] = mesh
     _json(metadata / "manifest.json", manifest)
     training = {
         "package_root": run_payload.get("package_root", payload.get("package_root")),
@@ -501,6 +551,13 @@ def _write_metadata(
         )
     else:
         metrics.update(_validation_block(payload))
+        metrics.update({
+            key: payload.get(key) for key in (
+                "selected_deployable", "deployable_basis", "deployable_threshold",
+            )
+        })
+        if payload.get("leave_one_out") is not None:
+            metrics["leave_one_out"] = payload["leave_one_out"]
         if payload.get("official_comparison") is not None:
             metrics["official_comparison"] = payload["official_comparison"]
     _json(validation_dir / "metrics.json", metrics)
@@ -517,6 +574,19 @@ def _write_metadata(
         "- Intended use: offline surrogate inference from finished simulation data.",
         "- Out of scope: live data, state estimation, online calibration and drift monitoring.",
     ]
+    if mesh is not None:
+        if mesh.get("status") == "included":
+            model_card.append(
+                f"- Reference mesh: `{mesh.get('coordinates', 'bbox_normalized')}` "
+                f"coordinates for {mesh.get('n_points')} points in "
+                "`model/selected_model.npz` (`mesh_points`"
+                + (", `mesh_points_raw`" if mesh.get("raw_points_key") else "")
+                + "); connectivity is not included."
+            )
+        else:
+            model_card.append(
+                f"- Reference mesh: not included - {mesh.get('reason', 'not available')}"
+            )
     onnx_entry = (exports or {}).get("onnx") or {}
     onnx_sampling = (onnx_entry.get("validation") or {}).get("sampling") or {}
     onnx_dt = onnx_sampling.get("required_dt")

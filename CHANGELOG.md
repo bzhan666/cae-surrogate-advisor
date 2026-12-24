@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.27.0 - 2026-12-24（口径与契约收口：Route F 主库改 scipy、数据集描述可显式传入、场模型包自带参考网格、Route E 可部署判定）
+
+### 背景
+
+v0.26 之后盘点剩下的非产品性问题，用户定了四条一起进本版：Route F 的库口径
+说实际跑的东西；陌生但规整的数据集不必等发版就能被正确推荐；场模型包离开
+原数据目录也能定位场数组；Route E 的拟合结果要像 C 一样给出
+`selected_deployable`。Route F 异步作业与 PhysicsNeMo 上游巡检留到下一版。
+
+### Fixed
+
+- **Route F 口径**：`cae_route_specs` 的 F `primary` 从 "pyMOR (IRKA) + scipy"
+  改为实际运行的 `scipy (rational Krylov); pyMOR optional for IRKA`，
+  `primary_packages=("scipy",)`，安装提示拆成 scipy 必装 / pyMOR 可选；
+  README 路线表与 `G2_ROUTE_SELECTION.md` 同步。`test_g0` 新增两条：所有路线
+  卡上的包名都能在 `cae_runtime.LIBRARY_SPECS` 解析、F 的 primary 是 scipy。
+- **Route E 没有 `selected_deployable`**：`route_e_smt.py` 新增
+  `deployable_rel_l2`（默认 0.05，与 C 一致）。有验证集时按 held-out
+  `max_rel_l2` 判定（`deployable_basis="held_out_validation"`）；没有验证集时
+  用精确帽子矩阵（SVD）算 leave-one-out，`h_ii >= 1-1e-12` 的饱和设计
+  basis `none`、不可部署并写 warning。模型 / 结果 / `--json-out` / 导出包
+  metadata 与 `validation/metrics.json` 带 `selected_deployable` /
+  `deployable_basis` / `deployable_threshold`（LOO 时加 `leave_one_out`）。
+  `fit_surrogate` 把非 deployable 映射为 `status: not_deployable`，
+  `export_skipped_reason` 文案改为通用。
+
+### Added
+
+- **`plan_training(dataset_kind=..., output_cols=...)`**：调用方可显式声明
+  数据集类型与输出列。`auto_route` 用 `match_entry(kind)` 走同一路由表，记
+  `detection_source: "parameter"`；路径可读时仍跑启发式并记
+  `layout_detected_kind` / `kind_agrees_with_heuristic`，不一致加 warning。
+  未知 kind 返回结构化 error 含合法列表。`output_cols`（逗号分隔）优先于
+  表头，`output_columns_source: parameter|table`，列名在表里找不到进 gaps。
+- **场模型包自带参考网格**：`geometry_varying_linearity_check.read_case` 多
+  返回原坐标；`build_field_dataset.py` 写 `reference_mesh.npz`
+  （`points` = bbox 归一化的重采样目标点集，`points_raw` = 物理坐标）并在
+  `ports.json` 记 `reference_mesh{file, n_points, coordinates, source_case,
+  ref_stride, connectivity: not_available}`。`Dataset` 读取该条目（点数与
+  `n_points` 不符则丢弃并打印 note），新增 `mesh_block(dataset)`；Route A / B
+  的 fit 模型写 `mesh` 块，坐标数组 `mesh_points` / `mesh_points_raw` 随 fit
+  npz 进包。导出器：`model/selected_model.json` 带 `mesh`，manifest 新增
+  `mesh`（仅 static 类），`included` 需要 metadata 声明与 npz 数组同时存在，
+  否则降级为 `not_available` 并写原因；model card 加 Reference mesh 行。
+  没有网格的数据集（表格、Twin Builder 包、v0.27 之前的 fit 结果）如实写
+  `not_available`。
+
+### Verified
+
+- WS12.4 真实数据三列各自 `output_col` 拟合：mode1 `1.28e-3` / mode2
+  `1.36e-3` -> `deployable=True`，mode3 `6.15e-1` -> `status: not_deployable`，
+  导出跳过并给出原因；包 metadata 三个键与 `mesh.status: not_available` 如实。
+- 几何变化夹具：`reference_mesh.npz` 的 `points` / `points_raw` 与
+  `read_case` 逐位一致；Route A 进程内 fit 与 Route B 端到端包均
+  `mesh.status: included`，坐标数组与夹具逐位相同；无网格的 Route B /
+  Route E 包报 `not_available`。
+- Windows 全套冒烟 **333 PASS / 2 SKIP**（上一版 315/2，新增 18 项；两个
+  SKIP 与上版相同：posix-only 1、本机无 torch_geometric 的 MGN 端到端 1）。
+  ruff（E/F/I/W）、pyflakes、compileall、mypy（74 文件）通过。
+
+### Not done here
+
+- Route F 长时拟合仍是同步 `fit_surrogate` 调用；作业模式（复用 Route D 的
+  `run(wait=False)` -> `job_status` -> import）与 truth 预算解耦留下一版。
+- PhysicsNeMo 上游巡检（月度 sha 比对 + examples diff）未做。
+- Twin Builder 静态包的参考网格未接入：包内 vtu 与 ROM 点序的对应关系
+  未核实，先如实报 `not_available`。
+- 连接关系（cells）不进包，只有点坐标与点序。
+
 ## v0.26.1 - 2026-12-24（真实 WS 数据全流程复跑：G0 深层包、TB 布局、LTI/LPV 缺陷、ONNX 图名冲突）
 
 ### 背景

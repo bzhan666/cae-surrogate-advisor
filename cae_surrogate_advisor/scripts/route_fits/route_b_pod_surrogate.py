@@ -44,6 +44,7 @@ try:
         Dataset,
         DatasetError,
         column_metrics,
+        mesh_block,
         official_comparison,
         parse_params,
         per_field_metrics,
@@ -60,6 +61,7 @@ except ImportError:
         Dataset,
         DatasetError,
         column_metrics,
+        mesh_block,
         official_comparison,
         parse_params,
         per_field_metrics,
@@ -346,6 +348,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
             f" (auto ridge raised to {ridge:.1e})"
             if ridge_selection == "auto_ill_conditioned" else ""
         )
+    mesh, mesh_arrays = mesh_block(dataset)
     model = {
         "model_type": "pod_rbf",
         "input_names": dataset.input_names,
@@ -371,6 +374,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
         "n_snapshots": int(mu.shape[0]),
         "n_validation": dataset.n_validation,
         "train_metrics": train_metrics,
+        "mesh": mesh,
     }
     if library_vs_contract is not None:
         model["library_vs_contract_rel_l2"] = library_vs_contract
@@ -391,6 +395,7 @@ def fit(dataset: Dataset, params: dict) -> dict:
     }
     if poly_coefficients is not None:
         arrays["poly_coefficients"] = np.asarray(poly_coefficients, dtype=float)
+    arrays.update(mesh_arrays)
     return {
         "model": model,
         "arrays": arrays,

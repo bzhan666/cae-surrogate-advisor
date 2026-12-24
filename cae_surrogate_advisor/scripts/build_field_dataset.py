@@ -13,7 +13,10 @@ Output (consumed by route_fits/route_b_pod_surrogate.py):
     <out>/validation/samples.npz   when the config has a validation split
     <out>/test/samples.npz         when the config has a test split (evidence only)
     <out>/ports.json               fields, field_sizes, n_points, layout,
-                                  input names/units, resampling record
+                                  input names/units, resampling record,
+                                  reference_mesh (file, n_points, coordinate frame)
+    <out>/reference_mesh.npz       points [P,3] bbox-normalized (the resampling
+                                  target), points_raw [P,3] physical coordinates
     <out>/inputs.json              names/units (same as ports.json "inputs")
 
 No outputs.json is written on purpose: field names cannot name P columns.
@@ -76,8 +79,10 @@ def build(config_path: Path, output_dir: Path, ref_stride: int | None,
     if not ids["train"]:
         raise SystemExit("empty train split - check the 'pattern' entries")
 
-    pts_n0, fields0, sizes0, _, _ = read_case(cfg, root, "train", ids["train"][0])
+    pts_n0, fields0, sizes0, _, _, pts_raw0 = read_case(
+        cfg, root, "train", ids["train"][0])
     ref_norm = pts_n0[::stride].copy()
+    ref_raw = pts_raw0[::stride].copy()
     n_points = int(ref_norm.shape[0])
     width = int(sum(sizes0))
     print(f"reference: train/{ids['train'][0]} stride {stride} -> {n_points} points, "
@@ -94,7 +99,7 @@ def build(config_path: Path, output_dir: Path, ref_stride: int | None,
         for sid in sids:
             try:
                 mu = read_inputs(cfg, root, split, sid)
-                pts_n, fields, sizes, _, _ = read_case(cfg, root, split, sid)
+                pts_n, fields, sizes, _, _, _ = read_case(cfg, root, split, sid)
             except (OSError, KeyError, StopIteration, ValueError) as exc:
                 raise SystemExit(f"{split}/{sid}: {exc}") from exc
             if sizes != sizes0:
@@ -133,6 +138,9 @@ def build(config_path: Path, output_dir: Path, ref_stride: int | None,
               f"(match distance median {stats[split]['match_distance_median']:.4f}, "
               f"max {stats[split]['match_distance_max']:.4f})", flush=True)
 
+    mesh_file = output_dir / "reference_mesh.npz"
+    np.savez_compressed(mesh_file, points=ref_norm, points_raw=ref_raw)
+
     input_names = [str(name) for name in cfg.get(
         "input_names", [f"x{i}" for i in range(mu_array.shape[1])])]
     input_units = [str(unit) for unit in cfg.get("input_units", [""] * len(input_names))]
@@ -154,6 +162,15 @@ def build(config_path: Path, output_dir: Path, ref_stride: int | None,
             "match_tol": match_tol,
             "match_distance": stats,
         },
+        "reference_mesh": {
+            "file": mesh_file.name,
+            "n_points": n_points,
+            "coordinates": "bbox_normalized",
+            "raw_coordinates": "points_raw (physical, same row order)",
+            "source_case": f"train/{ids['train'][0]}",
+            "ref_stride": stride,
+            "connectivity": "not_available",
+        },
         "source_config": str(config_path.resolve()),
     }
     (output_dir / "ports.json").write_text(
@@ -170,6 +187,7 @@ def build(config_path: Path, output_dir: Path, ref_stride: int | None,
         "n_points": n_points,
         "n_columns": n_points * width,
         "ref_stride": stride,
+        "reference_mesh": str(mesh_file.resolve()),
         "splits": stats,
         "ports": str((output_dir / "ports.json").resolve()),
         "elapsed_s": round(time.time() - t0, 1),

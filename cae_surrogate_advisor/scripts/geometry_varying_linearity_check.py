@@ -138,7 +138,11 @@ def read_inputs(cfg, root, split, sid):
 
 
 def read_case(cfg, root, split, sid):
-    """Return (pts_norm [N,3], fields [N,C] float64, sizes, L, declared)."""
+    """Return (pts_norm [N,3], fields [N,C] float64, sizes, L, declared, pts_raw [N,3]).
+
+    ``pts_raw`` keeps the physical coordinates of the same rows so a field
+    dataset can ship a reference mesh next to the resampled snapshots.
+    """
     f = root / cfg["splits"][split]["pattern"].format(sid=sid)
     if pv is None:
         raise ImportError("pyvista required to read mesh files")
@@ -164,7 +168,7 @@ def read_case(cfg, root, split, sid):
     span = np.clip(pts.max(axis=0) - pts.min(axis=0), 1e-12, None)
     pts_norm = (pts - pts.min(axis=0)) / span
     fields = np.concatenate([a[:L] for a in arrays], axis=1)
-    return pts_norm, fields, sizes, L, grid.n_points
+    return pts_norm, fields, sizes, L, grid.n_points, pts
 
 
 def main():
@@ -317,7 +321,7 @@ def main():
         for split, sids in (("train", train_sids), ("test", test_sids)):
             declared, arr_len, layouts = [], [], set()
             for sid in sids:
-                _, _, sizes, L, decl = read_case(cfg, root, split, sid)
+                _, _, sizes, L, decl, _ = read_case(cfg, root, split, sid)
                 declared.append(decl)
                 arr_len.append(L)
                 layouts.add(tuple(sizes))
@@ -345,7 +349,7 @@ def main():
         return
 
     # ---- first case: reference set + dimensions + audit facts ----
-    pts_n0, f0, sizes0, L0, declared0 = read_case(cfg, root, "train", train_sids[0])
+    pts_n0, f0, sizes0, L0, declared0, _ = read_case(cfg, root, "train", train_sids[0])
     ref_norm = pts_n0[::ref_stride].copy()
     n_pts, n_cols = ref_norm.shape[0], f0.shape[1]
     n_out = n_pts * n_cols
@@ -366,7 +370,7 @@ def main():
             y = f0[::ref_stride].reshape(-1)
             dist_stats.append((0.0, 0.0))
         else:
-            pts_n, fields, sizes, _, _ = read_case(cfg, root, "train", sid)
+            pts_n, fields, sizes, _, _, _ = read_case(cfg, root, "train", sid)
             if sizes != sizes0:
                 raise SystemExit(f"{sid}: channel layout {sizes} differs from the "
                                  f"first train case {sizes0}")
@@ -421,7 +425,7 @@ def main():
     base_all: list[list[float]] = []
     test_dist: list[tuple[float, float]] = []
     for sid, mu in zip(test_sids, mu_test):
-        pts_n, fields, sizes, _, _ = read_case(cfg, root, "test", sid)
+        pts_n, fields, sizes, _, _, _ = read_case(cfg, root, "test", sid)
         if sizes != sizes0:
             raise SystemExit(f"{sid}: channel layout {sizes} differs from the "
                              f"first train case {sizes0}")

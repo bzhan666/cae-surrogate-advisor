@@ -21,7 +21,7 @@ calibration, drift monitoring, and a full digital twin runtime.
 | C | Dynamic ROM / ARX / DMD (reference data: Twin Builder exports, used only as fixtures and comparison baselines) | PyDMD | `fit_surrogate` |
 | D | Neural operator (MGN/BSMS/Transolver/DoMINO) | PhysicsNeMo | `scaffold_training` -> `run_training` -> `import_fit_result` |
 | E | Scalar response surface | SMT | `fit_surrogate` |
-| F | Projection ROM (Krylov / IRKA) on a state-space input | pyMOR | `fit_surrogate` |
+| F | Projection ROM (Krylov / IRKA) on a state-space input | scipy (pyMOR for IRKA) | `fit_surrogate` |
 
 Route selection is data-driven, not priority-ordered. Route D is a valid
 primary recommendation for geometry-varying / high-rank / strongly nonlinear
@@ -60,7 +60,19 @@ Route E fits one scalar column per call. On a table with several output
 columns (`outputs.dat` / `outputs.csv`), pass
 `params="output_col=<name or 0-based index>"` and call once per column; without
 it the call fails with `details.output_columns`, `fits_required` and an
-example. `plan_training(route="E")` pre-fills the first column.
+example. `plan_training(route="E")` pre-fills the first column. Like Route C,
+Route E reports `selected_deployable` (`deployable_rel_l2`, default 0.05)
+from the held-out split, or from an exact leave-one-out when no validation
+split exists; a surface above the threshold is `status: "not_deployable"`.
+
+Field packages carry a reference mesh when the dataset has one: a
+`build_field_dataset.py` dataset ships `reference_mesh.npz` (bbox-normalized
+`points`, physical `points_raw`) and `ports.json` records it; the fit copies
+the coordinates into `model/selected_model.npz` (`mesh_points`,
+`mesh_points_raw`) and `metadata/manifest.json` reports
+`mesh.status: included`. Datasets without a mesh (tables, Twin Builder
+packages) report `mesh.status: not_available` with the reason; connectivity
+is never included.
 
 ## Route D jobs
 

@@ -13,6 +13,10 @@ Field (snapshot) layout:
   validation/samples.npz     same arrays for the held-out split
   ports.json (root or train/)  {"fields": [...], "field_sizes": [...],
                                 "n_points": N, "layout": "snapshot"}
+  reference_mesh.npz          optional, named by ports.json "reference_mesh":
+                               points [N,3] bbox-normalized + points_raw [N,3]
+                               physical coordinates of the resampled rows;
+                               shipped inside the exported package
   P == n_points * sum(field_sizes); each row is point-major
   [p0/f0c0, ..., p0/fLast, p1/f0c0, ...] - the order produced by stacking
   the point arrays of one mesh side by side.  Do not write outputs.json for
@@ -482,6 +486,76 @@ def _sequential_holdout(
     )
 
 
+def _load_reference_mesh(
+    root: Path, ports_path: Path | None, ports: dict, n_points: int,
+) -> tuple[np.ndarray | None, np.ndarray | None, dict | None]:
+    """Load the optional ports.json ``reference_mesh`` entry.
+
+    ``file`` is relative to the ports.json directory (``points`` in the
+    resampling frame, ``points_raw`` physical).  A mesh whose point count
+    differs from ``n_points`` is dropped with a note: shipping it would
+    mislabel the snapshot rows, and a missing mesh is reported honestly.
+    """
+    spec = ports.get("reference_mesh")
+    if not isinstance(spec, dict) or not spec.get("file"):
+        return None, None, None
+    candidates: list[Path] = []
+    if ports_path is not None:
+        candidates.append(ports_path.parent / str(spec["file"]))
+    candidates.append(root / str(spec["file"]))
+    path = next((item for item in candidates if item.is_file()), None)
+    if path is None:
+        print(f"note: ports.json reference_mesh file not found ({spec['file']}); "
+              "the package will not carry a mesh", flush=True)
+        return None, None, None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            points = np.asarray(data["points"], dtype=float)
+            raw = (np.asarray(data["points_raw"], dtype=float)
+                   if "points_raw" in data.files else None)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"note: reference mesh {path.name} unreadable ({exc}); "
+              "the package will not carry a mesh", flush=True)
+        return None, None, None
+    if points.ndim != 2 or points.shape != (n_points, 3):
+        print(f"note: reference mesh has shape {points.shape}, expected "
+              f"({n_points}, 3); the package will not carry a mesh", flush=True)
+        return None, None, None
+    if raw is not None and raw.shape != points.shape:
+        raw = None
+    meta = {key: value for key, value in spec.items() if key != "file"}
+    if raw is None:
+        meta.pop("raw_coordinates", None)
+    return points, raw, meta
+
+
+def mesh_block(dataset: "Dataset") -> tuple[dict, dict]:
+    """Return ``(model["mesh"], extra fit arrays)`` for a field dataset.
+
+    ``status`` is ``included`` only when the dataset carried a reference mesh
+    whose point count matches the snapshot rows; the coordinates go into the
+    fit npz (``mesh_points`` normalized, ``mesh_points_raw`` physical) so the
+    exported package can place the predicted field without the source data.
+    """
+    if dataset.mesh_points is None:
+        return {
+            "status": "not_available",
+            "reason": "the dataset declared no reference mesh (ports.json "
+                      "reference_mesh); field arrays follow the source "
+                      "snapshot row order",
+        }, {}
+    mesh = dict(dataset.mesh_meta or {})
+    mesh["status"] = "included"
+    mesh["n_points"] = int(dataset.mesh_points.shape[0])
+    arrays = {"mesh_points": np.asarray(dataset.mesh_points, dtype=np.float64)}
+    if dataset.mesh_points_raw is not None:
+        arrays["mesh_points_raw"] = np.asarray(
+            dataset.mesh_points_raw, dtype=np.float64)
+    else:
+        mesh.pop("raw_coordinates", None)
+    return mesh, arrays
+
+
 def _load_twin_builder(cls: type["Dataset"], root: Path, params: dict) -> "Dataset | None":
     """Load a Twin Builder Static ROM or Response Surface export in place."""
     static = _tb_static_package(root)
@@ -769,6 +843,9 @@ class Dataset:
     field_sizes: list[int]
     n_points: int
     validation_indices: list[int] | None = None
+    mesh_points: np.ndarray | None = None
+    mesh_points_raw: np.ndarray | None = None
+    mesh_meta: dict | None = None
 
     @property
     def n_train(self) -> int:
@@ -899,6 +976,8 @@ class Dataset:
             raise DatasetError("field_sizes must have one entry per field name")
 
         time = samples["time"]
+        mesh_points, mesh_points_raw, mesh_meta = _load_reference_mesh(
+            root_path, ports_path, ports, n_points)
         validation_inputs: np.ndarray | None = None
         validation_outputs: np.ndarray | None = None
         validation_time: np.ndarray | None = None
@@ -961,6 +1040,9 @@ class Dataset:
             field_names=[str(name) for name in field_names],
             field_sizes=field_sizes,
             n_points=n_points,
+            mesh_points=mesh_points,
+            mesh_points_raw=mesh_points_raw,
+            mesh_meta=mesh_meta,
         )
         dataset.validate_shapes()
         return dataset

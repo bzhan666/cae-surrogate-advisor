@@ -55,6 +55,26 @@ def run(ctx):
         setattr(next(iter(mcp_mod.ROUTE_SPECS.values())), "primary", "changed")
     except FrozenInstanceError:
         route_frozen = True
+    # Every declared package must resolve to a LIBRARY_SPECS entry (otherwise
+    # route_feasibility raises KeyError), and Route F must describe what
+    # actually runs by default: pure scipy, pyMOR only for IRKA.
+    package_names_ok = True
+    for spec in mcp_mod.ROUTE_SPECS.values():
+        declared = (
+            spec.min_packages + spec.optimal_packages + spec.primary_packages
+            + spec.alternative_packages
+        )
+        package_names_ok = package_names_ok and all(
+            name in cae_runtime.LIBRARY_SPECS for name in declared)
+    f_spec = mcp_mod.ROUTE_SPECS["F"]
+    route_f_honest = (
+        f_spec.primary.startswith("scipy")
+        and f_spec.primary_packages == ("scipy",)
+        and "pyMOR" in f_spec.optimal_packages
+        and "pymor" in f_spec.install
+    )
+    check("RouteSpec package names resolve", package_names_ok)
+    check("Route F primary = scipy, pyMOR optional", route_f_honest)
     check("RouteSpec single source + frozen", route_frozen and route_views_ok)
 
     run_rc, run_stdout, run_stderr = cae_runtime.cae_runtime_run([
