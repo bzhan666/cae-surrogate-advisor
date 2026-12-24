@@ -32,6 +32,7 @@ except ImportError:
 
 try:
     from .common import (
+        graph_output_names,
         interpolation_gate,
         metrics,
         output_names,
@@ -42,6 +43,7 @@ try:
     from .contract import load_fit_result
 except ImportError:
     from common import (  # type: ignore[no-redef]
+        graph_output_names,
         interpolation_gate,
         metrics,
         output_names,
@@ -203,6 +205,7 @@ def _scan_output_nodes(scan_name: str, output_names: list[str], prefix: str) -> 
 
 def _dynamic_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     input_names, output_names = model["input_names"], model["output_names"]
+    graph_outputs = graph_output_names(model)
     memory, degree = int(model.get("memory", 1)), int(model.get("degree", 1))
     n_input, n_output = len(input_names), len(output_names)
     raw_width = memory * (n_input + n_output)
@@ -275,22 +278,23 @@ def _dynamic_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
         scan_input_directions=[0], scan_output_directions=[0],
     )
     outer_nodes.append(scan)
-    outer_nodes.extend(_scan_output_nodes("scan_y", output_names, "out"))
+    outer_nodes.extend(_scan_output_nodes("scan_y", graph_outputs, "out"))
     return helper.make_graph(
         outer_nodes, "polynomial_narx",
         [_value_info(name, dtype, ["sequence"]) for name in input_names],
-        [_value_info(name, dtype, ["sequence"]) for name in output_names],
+        [_value_info(name, dtype, ["sequence"]) for name in graph_outputs],
         [_initializer("initial_y", np.zeros((memory, n_output)), dtype)],
     )
 
 
 def _lti_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     input_names, output_names = model["input_names"], model["output_names"]
+    graph_outputs = graph_output_names(model)
     a = np.asarray(npz["A"], dtype=float)
     b = np.asarray(npz["B"], dtype=float)
     c = np.asarray(npz["C"], dtype=float)
     d = np.asarray(npz["D"], dtype=float)
-    dt = float(model.get("sample_period", 1.0))
+    dt = float(model.get("sample_period") or 1.0)
     ad, bd = discretize_zoh(a, b, dt)
     n_input, n_output, n_state = len(input_names), len(output_names), a.shape[0]
     initializers = [
@@ -328,11 +332,11 @@ def _lti_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
         scan_input_directions=[0], scan_output_directions=[0],
     )
     outer_nodes.append(scan)
-    outer_nodes.extend(_scan_output_nodes("scan_y", output_names, "out"))
+    outer_nodes.extend(_scan_output_nodes("scan_y", graph_outputs, "out"))
     return helper.make_graph(
         outer_nodes, "continuous_lti_state_space",
         [_value_info(name, dtype, ["sequence"]) for name in input_names],
-        [_value_info(name, dtype, ["sequence"]) for name in output_names],
+        [_value_info(name, dtype, ["sequence"]) for name in graph_outputs],
         [_initializer("initial_state", np.zeros(n_state), dtype)],
     )
 
@@ -350,9 +354,26 @@ def _pod_rbf_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     pod_mean = np.asarray(npz["pod_mean"], dtype=float)
     mu_mean = np.asarray(npz["mu_mean"], dtype=float).reshape(1, -1)
     mu_std = np.asarray(npz["mu_std"], dtype=float).reshape(1, -1)
-    length_scale = float(model.get("length_scale", 1.0))
-    if not np.isfinite(length_scale) or length_scale <= 0.0:
-        raise ValueError("length_scale must be a positive number")
+    # Packages written before the kernel was recorded are Gaussian.
+    kernel_name = str(model.get("kernel", "gaussian")).strip().lower()
+    if kernel_name not in ("thin_plate_spline", "gaussian"):
+        raise ValueError(f"unsupported pod_rbf kernel {kernel_name!r}")
+    # Only the Gaussian kernel has a length scale; TPS packages record None.
+    raw_length_scale = model.get("length_scale", 1.0)
+    minus_inv_two_ls2 = 0.0
+    if kernel_name == "gaussian":
+        if isinstance(raw_length_scale, bool) or not isinstance(
+            raw_length_scale, (int, float)
+        ):
+            raise ValueError("length_scale must be a positive number")
+        length_scale = float(raw_length_scale)
+        if not np.isfinite(length_scale) or length_scale <= 0.0:
+            raise ValueError("length_scale must be a positive number")
+        minus_inv_two_ls2 = -1.0 / (2.0 * length_scale ** 2)
+    poly = (
+        np.asarray(npz["poly_coefficients"], dtype=float).reshape(-1, basis.shape[1])
+        if "poly_coefficients" in npz.files else None
+    )
     nodes: list = []
     columns: list[str] = []
     for index, name in enumerate(input_names):
@@ -371,12 +392,59 @@ def _pod_rbf_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
             "ReduceSum", ["distance_sq", "reduce_axes"], ["distance_norm"],
             keepdims=0,
         ),
-        helper.make_node(
-            "Mul", ["distance_norm", "minus_inv_two_ls2"], ["scaled_distance"]
-        ),
-        helper.make_node("Exp", ["scaled_distance"], ["kernel"]),
-        helper.make_node("MatMul", ["kernel", "weights"], ["coefficients"]),
-        helper.make_node("MatMul", ["basis", "coefficients"], ["field_no_mean"]),
+    ])
+    initializers = [
+        _initializer("mu_mean", mu_mean, dtype),
+        _initializer("mu_std", mu_std, dtype),
+        _initializer("centers", centers, dtype),
+        _initializer("weights", weights, dtype),
+        _initializer("basis", basis, dtype),
+        _initializer("pod_mean", pod_mean, dtype),
+        _initializer("reduce_axes", np.asarray([1], dtype=np.int64), "int64"),
+        _initializer("field_shape", np.asarray([-1], dtype=np.int64), "int64"),
+    ]
+    if kernel_name == "gaussian":
+        nodes.extend([
+            helper.make_node(
+                "Mul", ["distance_norm", "minus_inv_two_ls2"], ["scaled_distance"]
+            ),
+            helper.make_node("Exp", ["scaled_distance"], ["kernel"]),
+        ])
+        initializers.append(_initializer(
+            "minus_inv_two_ls2",
+            np.asarray(minus_inv_two_ls2), dtype,
+        ))
+    else:
+        # log(r + tiny) is 0 at r = 0 in the graph's dtype, as in predict.py
+        tiny = float(np.finfo(np.dtype(dtype)).tiny)
+        nodes.extend([
+            helper.make_node("Sqrt", ["distance_norm"], ["radius"]),
+            helper.make_node("Add", ["radius", "log_tiny"], ["radius_shifted"]),
+            helper.make_node("Log", ["radius_shifted"], ["log_radius"]),
+            helper.make_node("Mul", ["distance_norm", "log_radius"], ["kernel"]),
+        ])
+        initializers.append(_initializer("log_tiny", np.asarray(tiny), dtype))
+    nodes.append(helper.make_node("MatMul", ["kernel", "weights"], ["coefficients"]))
+    coefficient_name = "coefficients"
+    if poly is not None:
+        design_inputs = ["design_ones"]
+        if poly.shape[0] > 1:
+            nodes.append(helper.make_node(
+                "Concat", ["design_ones", "standardized"], ["design"], axis=1,
+            ))
+            design_inputs = ["design"]
+        nodes.extend([
+            helper.make_node("MatMul", [design_inputs[0], "poly_coefficients"], ["poly_part_2d"]),
+            helper.make_node("Reshape", ["poly_part_2d", "field_shape"], ["poly_part"]),
+            helper.make_node("Add", ["coefficients", "poly_part"], ["coefficients_tail"]),
+        ])
+        coefficient_name = "coefficients_tail"
+        initializers.extend([
+            _initializer("design_ones", np.ones((1, 1)), dtype),
+            _initializer("poly_coefficients", poly, dtype),
+        ])
+    nodes.extend([
+        helper.make_node("MatMul", ["basis", coefficient_name], ["field_no_mean"]),
         helper.make_node("Add", ["field_no_mean", "pod_mean"], ["field_flat"]),
         helper.make_node("Reshape", ["field_flat", "field_shape"], [output_names[0]]),
     ])
@@ -384,20 +452,7 @@ def _pod_rbf_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
         nodes, "pod_rbf",
         [_value_info(name, dtype, [1]) for name in input_names],
         [_value_info(output_names[0], dtype, [int(basis.shape[0])])],
-        [
-            _initializer("mu_mean", mu_mean, dtype),
-            _initializer("mu_std", mu_std, dtype),
-            _initializer("centers", centers, dtype),
-            _initializer("weights", weights, dtype),
-            _initializer("basis", basis, dtype),
-            _initializer("pod_mean", pod_mean, dtype),
-            _initializer(
-                "minus_inv_two_ls2",
-                np.asarray(-1.0 / (2.0 * length_scale ** 2)), dtype,
-            ),
-            _initializer("reduce_axes", np.asarray([1], dtype=np.int64), "int64"),
-            _initializer("field_shape", np.asarray([-1], dtype=np.int64), "int64"),
-        ],
+        initializers,
     )
 
 
@@ -492,6 +547,7 @@ def _scalar_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
 
 def _dmd_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
     input_names, output_names = list(model["input_names"]), list(model["output_names"])
+    graph_outputs = graph_output_names(model)
     a_tilde = np.asarray(npz["A_tilde"])
     modes = np.asarray(npz["modes"])
     if np.iscomplexobj(a_tilde) or np.iscomplexobj(modes):
@@ -539,81 +595,16 @@ def _dmd_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
         scan_input_directions=[0], scan_output_directions=[0],
     )
     outer_nodes.append(scan)
-    outer_nodes.extend(_scan_output_nodes("scan_y", output_names, "out"))
+    outer_nodes.extend(_scan_output_nodes("scan_y", graph_outputs, "out"))
     return helper.make_graph(
         outer_nodes, "dmd_operator",
         [
             *[_value_info(name, dtype, ["sequence"]) for name in input_names],
             _value_info("initial_state", dtype, [n_state]),
         ],
-        [_value_info(name, dtype, ["sequence"]) for name in output_names],
+        [_value_info(name, dtype, ["sequence"]) for name in graph_outputs],
         [_initializer("initial_state", np.zeros(n_state), dtype)],
     )
-
-
-def _linear_kernel_nodes(
-    kernel_name: str, parameter_name: str, parameters: np.ndarray, output: str,
-    dtype: str, prefix: str,
-) -> list:
-    """Linearly interpolate a [parameter, output] kernel at a scalar parameter."""
-    nodes: list = []
-    if parameters.size == 1:
-        nodes.append(_constant(f"{prefix}_only", np.asarray(0, dtype=np.int64), "int64"))
-        nodes.append(helper.make_node(
-            "Gather", [kernel_name, f"{prefix}_only"], [output], axis=0
-        ))
-        return nodes
-    nodes.extend([
-        _constant(f"{prefix}_low", np.asarray(parameters[0], dtype=float), dtype),
-        _constant(f"{prefix}_high", np.asarray(parameters[-1], dtype=float), dtype),
-    ])
-    nodes.append(helper.make_node(
-        "Clip", [parameter_name, f"{prefix}_low", f"{prefix}_high"], [f"{prefix}_clipped"]
-    ))
-    nodes.extend([
-        _constant(f"{prefix}_params", parameters.astype(float), dtype),
-        _constant(f"{prefix}_params_tail", parameters[1:].astype(float), dtype),
-    ])
-    nodes.extend([
-        helper.make_node(
-            "GreaterOrEqual", [f"{prefix}_clipped", f"{prefix}_params_tail"], [f"{prefix}_ge"]
-        ),
-        helper.make_node("Cast", [f"{prefix}_ge"], [f"{prefix}_ge_i"], to=TensorProto.INT64),
-        helper.make_node("ReduceSum", [f"{prefix}_ge_i"], [f"{prefix}_segment"], keepdims=0),
-        _constant(
-            f"{prefix}_segment_max", np.asarray(parameters.size - 2, dtype=np.int64), "int64"
-        ),
-        helper.make_node(
-            "Min", [f"{prefix}_segment", f"{prefix}_segment_max"], [f"{prefix}_segment_lo"]
-        ),
-        _constant(f"{prefix}_one", np.asarray(1, dtype=np.int64), "int64"),
-        helper.make_node(
-            "Add", [f"{prefix}_segment_lo", f"{prefix}_one"], [f"{prefix}_segment_next"]
-        ),
-        helper.make_node(
-            "Gather", [f"{prefix}_params", f"{prefix}_segment_lo"], [f"{prefix}_p_low"], axis=0
-        ),
-        helper.make_node(
-            "Gather", [f"{prefix}_params", f"{prefix}_segment_next"], [f"{prefix}_p_high"], axis=0
-        ),
-        helper.make_node("Sub", [f"{prefix}_clipped", f"{prefix}_p_low"], [f"{prefix}_dp"]),
-        helper.make_node("Sub", [f"{prefix}_p_high", f"{prefix}_p_low"], [f"{prefix}_width"]),
-        helper.make_node("Div", [f"{prefix}_dp", f"{prefix}_width"], [f"{prefix}_t"]),
-        _constant(f"{prefix}_scalar_one", np.asarray(1.0, dtype=float), dtype),
-        helper.make_node(
-            "Sub", [f"{prefix}_scalar_one", f"{prefix}_t"], [f"{prefix}_one_minus_t"]
-        ),
-        helper.make_node(
-            "Gather", [kernel_name, f"{prefix}_segment_lo"], [f"{prefix}_k_low"], axis=0
-        ),
-        helper.make_node(
-            "Gather", [kernel_name, f"{prefix}_segment_next"], [f"{prefix}_k_high"], axis=0
-        ),
-        helper.make_node("Mul", [f"{prefix}_k_low", f"{prefix}_one_minus_t"], [f"{prefix}_k_low_w"]),
-        helper.make_node("Mul", [f"{prefix}_k_high", f"{prefix}_t"], [f"{prefix}_k_high_w"]),
-        helper.make_node("Add", [f"{prefix}_k_low_w", f"{prefix}_k_high_w"], [output]),
-    ])
-    return nodes
 
 
 def _schedule_nodes(
@@ -734,14 +725,23 @@ def _schedule_nodes(
 
 
 def _lpv_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
+    """Causal LPV convolution as a Scan whose body is O(1) in kernel length.
+
+    Every step keeps a [horizon, input + schedule] history, turns the schedule
+    column into linear parameter-interpolation weights and contracts history
+    against a [lag, input*parameter, output] kernel with a single MatMul.  The
+    former body unrolled one node group per lag, so real step files (10k+
+    samples) produced million-node graphs and only supported one output.
+    """
     input_names = list(model["input_names"])
     output_names = list(model["output_names"])
+    graph_outputs = graph_output_names(model)
     parameters = np.asarray(npz["parameters"], dtype=float).reshape(-1)
     horizon = int((model.get("domain_guard") or {}).get("kernel_steps") or 0)
     if horizon <= 0:
         raise ValueError("LPV ONNX export requires a positive kernel_steps value")
     all_keys = list(model["kernel_keys"])
-    n_input, n_output = len(input_names), len(output_names)
+    n_input, n_output, n_param = len(input_names), len(output_names), int(parameters.size)
     kernel_arrays = []
     for input_name in input_names:
         keys = _ordered_kernel_keys(input_name, parameters, all_keys)
@@ -749,90 +749,106 @@ def _lpv_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
             np.asarray(npz[key], dtype=float).reshape(horizon, -1)[:, :n_output]
             for key in keys
         ], axis=0)
-        if stack.shape != (parameters.size, horizon, n_output):
+        if stack.shape != (n_param, horizon, n_output):
             raise ValueError(f"LPV kernel shape mismatch for {input_name!r}: {stack.shape}")
         kernel_arrays.append(stack)
-    kernel_stack = np.stack(kernel_arrays, axis=1)
+    # [lag, input, parameter, output] laid out so the body never transposes it.
+    kernel = np.stack(kernel_arrays, axis=0).transpose(2, 0, 1, 3).reshape(
+        horizon, n_input * n_param, n_output
+    )
     package_time = np.asarray(npz["time"], dtype=float)
     package_dt = float(package_time[1] - package_time[0]) if package_time.size > 1 else 1.0
-    initializers = [
-        _initializer("kernel_stack", kernel_stack, dtype),
-        _initializer("body_split_sizes", np.asarray([n_input, 1], dtype=np.int64), "int64"),
-        _initializer("body_slice_starts", np.asarray([0], dtype=np.int64), "int64"),
-        _initializer("body_slice_ends", np.asarray([horizon - 1], dtype=np.int64), "int64"),
-        _initializer("body_slice_axes", np.asarray([0], dtype=np.int64), "int64"),
-        _initializer("body_dt", np.asarray(package_dt, dtype=float), dtype),
-        _initializer("body_u_shape", np.asarray([1, n_input], dtype=np.int64), "int64"),
-        _initializer("body_p_shape", np.asarray([1, 1], dtype=np.int64), "int64"),
-        _initializer("squeeze_scalar_axes", np.asarray([0, 1], dtype=np.int64), "int64"),
-        _initializer("squeeze_kernel_axes", np.asarray([1, 2], dtype=np.int64), "int64"),
+    initializers: list = [
+        _initializer("lpv_kernel", kernel, dtype),
+        _initializer("lpv_split_sizes", np.asarray([n_input, 1], dtype=np.int64), "int64"),
+        _initializer("lpv_slice_starts", np.asarray([0], dtype=np.int64), "int64"),
+        _initializer("lpv_slice_ends", np.asarray([horizon - 1], dtype=np.int64), "int64"),
+        _initializer("lpv_slice_axes", np.asarray([0], dtype=np.int64), "int64"),
+        _initializer("lpv_dt", np.asarray(package_dt, dtype=float), dtype),
+        _initializer("lpv_u_shape", np.asarray([1, n_input], dtype=np.int64), "int64"),
+        _initializer("lpv_p_shape", np.asarray([1, 1], dtype=np.int64), "int64"),
+        _initializer("lpv_p_col_axes", np.asarray([1], dtype=np.int64), "int64"),
+        _initializer("lpv_u_hist_axes", np.asarray([2], dtype=np.int64), "int64"),
+        _initializer("lpv_w_axes", np.asarray([1], dtype=np.int64), "int64"),
+        _initializer("lpv_t_shape", np.asarray([horizon, 1, n_input * n_param]), "int64"),
+        _initializer("lpv_lag_axes", np.asarray([0], dtype=np.int64), "int64"),
+        _initializer("lpv_y_shape", np.asarray([n_output], dtype=np.int64), "int64"),
     ]
     nodes: list = [
-        helper.make_node("Reshape", ["body_u", "body_u_shape"], ["body_u_row"]),
-        helper.make_node("Reshape", ["body_p", "body_p_shape"], ["body_p_row"]),
+        helper.make_node("Reshape", ["body_u", "lpv_u_shape"], ["body_u_row"]),
+        helper.make_node("Reshape", ["body_p", "lpv_p_shape"], ["body_p_row"]),
         helper.make_node(
             "Slice",
-            ["body_state", "body_slice_starts", "body_slice_ends", "body_slice_axes"],
+            ["body_state", "lpv_slice_starts", "lpv_slice_ends", "lpv_slice_axes"],
             ["body_old"],
         ),
         helper.make_node("Concat", ["body_u_row", "body_p_row"], ["body_current"], axis=1),
         helper.make_node("Concat", ["body_current", "body_old"], ["body_next"], axis=0),
         helper.make_node(
-            "Split", ["body_next", "body_split_sizes"], ["body_u_hist", "body_p_hist"], axis=1
+            "Split", ["body_next", "lpv_split_sizes"], ["body_u_hist", "body_p_hist"], axis=1
         ),
+        helper.make_node("Squeeze", ["body_p_hist", "lpv_p_col_axes"], ["body_p_col"]),
     ]
-    lag_contributions = []
-    for lag in range(horizon):
-        prefix = f"lag_{lag}"
-        nodes.append(_constant(f"{prefix}_index", np.asarray([lag], dtype=np.int64), "int64"))
-        nodes.extend([
-            helper.make_node("Gather", ["body_u_hist", f"{prefix}_index"], [f"{prefix}_u"], axis=0),
-            helper.make_node(
-                "Gather", ["body_p_hist", f"{prefix}_index"], [f"{prefix}_p_2d"], axis=0
-            ),
-            helper.make_node(
-                "Squeeze", [f"{prefix}_p_2d", "squeeze_scalar_axes"], [f"{prefix}_p"]
-            ),
-            helper.make_node(
-                "Gather", ["kernel_stack", f"{prefix}_index"], [f"{prefix}_kernels"], axis=2
-            ),
-        ])
-        input_contributions = []
-        for input_index, input_name in enumerate(input_names):
-            sub = f"{prefix}_in{input_index}"
-            nodes.append(_constant(f"{sub}_index", np.asarray([input_index], dtype=np.int64), "int64"))
-            nodes.extend([
-                helper.make_node(
-                    "Gather", [f"{prefix}_kernels", f"{sub}_index"], [f"{sub}_kernel_4d"], axis=1
-                ),
-                helper.make_node(
-                    "Squeeze", [f"{sub}_kernel_4d", "squeeze_kernel_axes"], [f"{sub}_kernel"]
-                ),
-                helper.make_node(
-                    "Gather", [f"{prefix}_u", f"{sub}_index"], [f"{sub}_value_2d"], axis=1
-                ),
-                helper.make_node(
-                    "Squeeze", [f"{sub}_value_2d", "squeeze_scalar_axes"], [f"{sub}_value"]
-                ),
-            ])
-            nodes.extend(_linear_kernel_nodes(
-                f"{sub}_kernel", f"{prefix}_p", parameters, f"{sub}_interp", dtype, sub
-            ))
-            nodes.append(helper.make_node(
-                "Mul", [f"{sub}_interp", f"{sub}_value"], [f"{sub}_weighted"]
-            ))
-            input_contributions.append(f"{sub}_weighted")
-        lag_output = f"{prefix}_sum"
-        if len(input_contributions) == 1:
-            nodes.append(helper.make_node("Identity", [input_contributions[0]], [lag_output]))
-        else:
-            nodes.append(helper.make_node("Sum", input_contributions, [lag_output]))
-        nodes.append(helper.make_node("Mul", [lag_output, "body_dt"], [f"{prefix}_scaled"]))
-        lag_contributions.append(f"{prefix}_scaled")
-    if len(lag_contributions) == 1:
-        nodes.append(helper.make_node("Identity", [lag_contributions[0]], ["body_y"]))
+    if n_param == 1:
+        initializers.append(_initializer("lpv_weights", np.ones((horizon, 1)), dtype))
     else:
-        nodes.append(helper.make_node("Sum", lag_contributions, ["body_y"]))
+        initializers.extend([
+            _initializer("lpv_param_grid", parameters, dtype),
+            _initializer("lpv_param_tail", parameters[1:], dtype),
+            _initializer("lpv_param_low", np.asarray(parameters[0], dtype=float), dtype),
+            _initializer("lpv_param_high", np.asarray(parameters[-1], dtype=float), dtype),
+            _initializer("lpv_segment_max", np.asarray(n_param - 2, dtype=np.int64), "int64"),
+            _initializer("lpv_one_i", np.asarray(1, dtype=np.int64), "int64"),
+            _initializer("lpv_one_f", np.asarray(1.0, dtype=float), dtype),
+            # Gather rows of an identity instead of OneHot: ORT has no
+            # float64 OneHot kernel, and this works for every dtype.
+            _initializer("lpv_identity", np.eye(n_param, dtype=dtype), dtype),
+            _initializer("lpv_segment_axes", np.asarray([1], dtype=np.int64), "int64"),
+        ])
+        # np.interp semantics: clip to the grid, then piecewise-linear weights.
+        nodes.extend([
+            helper.make_node(
+                "Clip", ["body_p_col", "lpv_param_low", "lpv_param_high"], ["lpv_p_clipped"]
+            ),
+            helper.make_node("Unsqueeze", ["lpv_p_clipped", "lpv_w_axes"], ["lpv_p_row"]),
+            helper.make_node(
+                "GreaterOrEqual", ["lpv_p_row", "lpv_param_tail"], ["lpv_ge"]
+            ),
+            helper.make_node("Cast", ["lpv_ge"], ["lpv_ge_i"], to=TensorProto.INT64),
+            helper.make_node(
+                "ReduceSum", ["lpv_ge_i", "lpv_segment_axes"], ["lpv_segment"], keepdims=0
+            ),
+            helper.make_node("Min", ["lpv_segment", "lpv_segment_max"], ["lpv_seg_lo"]),
+            helper.make_node("Add", ["lpv_seg_lo", "lpv_one_i"], ["lpv_seg_hi"]),
+            helper.make_node("Gather", ["lpv_param_grid", "lpv_seg_lo"], ["lpv_p_lo"], axis=0),
+            helper.make_node("Gather", ["lpv_param_grid", "lpv_seg_hi"], ["lpv_p_hi"], axis=0),
+            helper.make_node("Sub", ["lpv_p_clipped", "lpv_p_lo"], ["lpv_dp"]),
+            helper.make_node("Sub", ["lpv_p_hi", "lpv_p_lo"], ["lpv_span"]),
+            helper.make_node("Div", ["lpv_dp", "lpv_span"], ["lpv_frac"]),
+            helper.make_node("Unsqueeze", ["lpv_frac", "lpv_w_axes"], ["lpv_frac_col"]),
+            helper.make_node("Sub", ["lpv_one_f", "lpv_frac_col"], ["lpv_frac_inv"]),
+            helper.make_node(
+                "Gather", ["lpv_identity", "lpv_seg_lo"], ["lpv_w_lo"], axis=0
+            ),
+            helper.make_node(
+                "Gather", ["lpv_identity", "lpv_seg_hi"], ["lpv_w_hi"], axis=0
+            ),
+            helper.make_node("Mul", ["lpv_w_lo", "lpv_frac_inv"], ["lpv_w_lo_w"]),
+            helper.make_node("Mul", ["lpv_w_hi", "lpv_frac_col"], ["lpv_w_hi_w"]),
+            helper.make_node("Add", ["lpv_w_lo_w", "lpv_w_hi_w"], ["lpv_weights"]),
+        ])
+    nodes.extend([
+        helper.make_node("Unsqueeze", ["body_u_hist", "lpv_u_hist_axes"], ["lpv_u_hist_3"]),
+        helper.make_node("Unsqueeze", ["lpv_weights", "lpv_w_axes"], ["lpv_weights_3"]),
+        helper.make_node("Mul", ["lpv_u_hist_3", "lpv_weights_3"], ["lpv_t"]),
+        helper.make_node("Reshape", ["lpv_t", "lpv_t_shape"], ["lpv_t_mat"]),
+        helper.make_node("MatMul", ["lpv_t_mat", "lpv_kernel"], ["lpv_y_lag"]),
+        helper.make_node(
+            "ReduceSum", ["lpv_y_lag", "lpv_lag_axes"], ["lpv_y_sum"], keepdims=0
+        ),
+        helper.make_node("Reshape", ["lpv_y_sum", "lpv_y_shape"], ["lpv_y"]),
+        helper.make_node("Mul", ["lpv_y", "lpv_dt"], ["body_y"]),
+    ])
     body = helper.make_graph(
         nodes, "lpv_body",
         [
@@ -857,7 +873,7 @@ def _lpv_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
         scan_input_directions=[0, 0], scan_output_directions=[0],
     )
     outer_nodes.append(scan)
-    outer_nodes.extend(_scan_output_nodes("scan_y", output_names, "out"))
+    outer_nodes.extend(_scan_output_nodes("scan_y", graph_outputs, "out"))
     return helper.make_graph(
         outer_nodes, "causal_lpv_convolution",
         [
@@ -865,7 +881,7 @@ def _lpv_graph(model: dict, npz: np.lib.npyio.NpzFile, dtype: str) -> Any:
             _value_info("schedule_time", dtype, ["sequence"]),
             _value_info("schedule_value", dtype, ["sequence"]),
         ],
-        [_value_info(name, dtype, ["sequence"]) for name in output_names],
+        [_value_info(name, dtype, ["sequence"]) for name in graph_outputs],
         [_initializer("initial_state", np.zeros((horizon, n_input + 1)), dtype)],
     )
 
@@ -905,6 +921,44 @@ def _onnx_output_array(
     return np.column_stack([np.asarray(item) for item in outputs])
 
 
+def _sampling_contract(model: dict, npz: np.lib.npyio.NpzFile) -> dict[str, Any]:
+    """State what a sequence graph assumes about request sampling.
+
+    ``predict.py`` honours the request ``time`` (exact ZOH at the request dt
+    for LTI, kernel resampling onto the request lag grid for LPV).  The ONNX
+    graphs have no time input and advance one row per package step, so an
+    off-grid request silently means something else.  Validation only proves
+    the on-grid case; the contract tells callers what to resample to.
+    """
+    model_type = model["model_type"]
+    if model_type in ("affine_field_basis", "pod_rbf", "scalar_response_surface"):
+        return {}
+    required_dt: float | None
+    if model_type == "causal_lpv_convolution":
+        required_dt = float((model.get("domain_guard") or {}).get("kernel_dt") or 0.0)
+        if not np.isfinite(required_dt) or required_dt <= 0.0:
+            package_time = np.asarray(npz["time"], dtype=float)
+            required_dt = (
+                float(package_time[1] - package_time[0]) if package_time.size > 1 else None
+            )
+    elif model_type == "continuous_lti_state_space":
+        required_dt = float(model.get("sample_period") or 1.0)
+    else:
+        required_dt = None
+    contract: dict[str, Any] = {
+        "time_input": False,
+        "resampling": "none",
+        "off_grid_policy": "resample_to_required_dt",
+        "reference": "inference/predict.py honours request time; the ONNX graph does not",
+    }
+    if required_dt is None:
+        contract["required_dt"] = None
+        contract["note"] = "one row per discrete model step; time is informational"
+    else:
+        contract["required_dt"] = required_dt
+    return contract
+
+
 def _validate_onnx(
     model_path: Path, model: dict,
     npz: np.lib.npyio.NpzFile, dtype_name: str,
@@ -922,30 +976,44 @@ def _validate_onnx(
     for request in probe_requests(model, npz):
         reference = reference_unguarded(model, npz, request, interpolation)
         names = output_names(model)
+        graph_names = graph_output_names(model)
         expected = reference_array(reference, names)
         feed = _onnx_inputs(model, request, dtype_name)
-        candidate = _onnx_output_array(session.run(names, feed), model)
+        candidate = _onnx_output_array(session.run(graph_names, feed), model)
         row = {"request_kind": request["request_kind"], **metrics(expected, candidate)}
+        # A near-zero reference makes rel_L2 meaningless (float32 noise looks
+        # like a huge error); accept a difference that is small in absolute
+        # terms relative to the largest value this request is expected to produce.
+        scale = max(1.0, float(np.max(np.abs(expected))) if expected.size else 0.0)
+        row["abs_tolerance"] = threshold * scale
+        row["pass"] = bool(
+            row["rel_L2"] <= threshold or row["max_abs_diff"] <= row["abs_tolerance"]
+        )
         if interpolation == "linear":
             pchip = reference_unguarded(model, npz, request, "pchip")
             row["pchip_divergence"] = metrics(reference_array(pchip, names), expected)
         rows.append(row)
     worst_rel = max((item["rel_L2"] for item in rows), default=1.0)
+    worst_abs = max((item["max_abs_diff"] for item in rows), default=1.0)
+    all_passed = bool(rows) and all(item["pass"] for item in rows)
     parameters = (
         np.asarray(npz["parameters"], dtype=float)
         if "parameters" in npz.files else None
     )
     reason, warning = interpolation_gate(parameters, rows)
+    sampling = _sampling_contract(model, npz)
     return {
         "status": "unverified" if reason else "ok",
         "requests": len(rows),
         "request_kinds": [row["request_kind"] for row in rows],
         "rows": rows,
         "max_rel_L2": worst_rel,
+        "max_abs_diff": worst_abs,
         "threshold": threshold,
-        "threshold_pass": bool(worst_rel <= threshold and not reason),
+        "threshold_pass": bool(all_passed and not reason),
         "interpolation": interpolation,
         "reference_interpolation": "pchip",
+        **({"sampling": sampling} if sampling else {}),
         **({"reason": reason} if reason else {}),
         **({"warning": warning} if warning else {}),
     }
@@ -1010,6 +1078,11 @@ def export(
         "applicability_guard": "not_embedded",
         "model_type": model_type,
         "batching": "none",
+        **(
+            {"graph_output_names": graph_output_names(model)}
+            if graph_output_names(model) != output_names(model)
+            else {}
+        ),
     }
 
 

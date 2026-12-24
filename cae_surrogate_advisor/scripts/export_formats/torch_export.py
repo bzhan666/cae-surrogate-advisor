@@ -72,7 +72,7 @@ def _dynamic_arrays(model: dict, npz: np.lib.npyio.NpzFile) -> dict[str, np.ndar
 def _lti_arrays(model: dict, npz: np.lib.npyio.NpzFile) -> dict[str, np.ndarray]:
     a = np.asarray(npz["A"], dtype=float)
     b = np.asarray(npz["B"], dtype=float)
-    dt = float(model.get("sample_period", 1.0))
+    dt = float(model.get("sample_period") or 1.0)
     ad, bd = discretize_zoh(a, b, dt)
     return {
         "A": a, "B": b,

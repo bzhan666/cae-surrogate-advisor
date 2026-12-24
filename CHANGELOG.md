@@ -1,5 +1,130 @@
 # Changelog
 
+## v0.26.1 - 2026-12-24（真实 WS 数据全流程复跑：G0 深层包、TB 布局、LTI/LPV 缺陷、ONNX 图名冲突）
+
+### 背景
+
+v0.26.0 只对真实 Twin Builder 工作坊数据做了检测与推荐探针，拟合数字引自
+旧版本。本轮把 WS11.1 / 11.2 / 12.1-12.4 / 13.3 沿推荐路线真正跑完
+（`fit_surrogate` + 便携导出），暴露出一批只在真实导出目录上出现的缺陷。
+官方案例只作为推荐正确性与计算一致性的基准，全程不调用 Twin Builder。
+
+### Fixed
+
+- **G0 审计漏掉工作坊根目录下的包**：候选只扫 `2_TwinBuilder_files/*` 与
+  `*/*`、`*/*/*`，`WS13.2/Input files`、`WS13.3/2_TwinBuilder_files/<case>`、
+  `WS11.2/data` 这类深度 1 的包被跳过。候选模式补 `"*"`。
+- **Twin Builder 布局进入 `Dataset`**：`_dataset.py` 新增
+  `_tb_static_package`（`doe.csv` + `Snapshots/`，含 `2_TwinBuilder_files/`
+  前缀）与 `_tb_response_surface_dir`（`inputs.dat` + `outputs.dat`），
+  `load(root, params)` 先识别 TB 布局。Static ROM 用官方
+  `svdLearnSnapshots` / `buildLearnSnapshots` 划分训练/验证并带出
+  `official_rom` 摘要；Response Surface 按 `output_col` 取一列。
+- **Route E 多输出表的契约缺口**：`route_e_smt.py` 每次只拟合一个标量列
+  （设计如此，WS12.4 官方也是每列一张响应面），但多输出表上失败信息只说
+  "Route E exports one scalar output"，路线卡说"需要拟合 3 次"却没给选列
+  参数；更糟的是通用 `outputs.csv` 布局上 `output_col` 根本没被应用
+  （提示让传 `output_col`，传了也被忽略）。现在：
+  `Dataset.load(root, params)` 在通用 snapshot 布局真正按 `output_col`
+  （列名或 0 基索引）切列，`validation/` 目录同步切并做范围检查；field /
+  trajectory 布局传 `output_col` 报明确错误。多输出失败返回结构化
+  `details{required_parameter, reason, output_columns, fits_required,
+  example.params}`（`DatasetError.details` -> `--json-out` ->
+  `run_fitter` 透传），`ALLOWED_PARAMS["E"]` 含 `output_col`。
+- **`plan_training(route="E")` 不预选列**：多输出表现在
+  `commands.mcp.arguments.params="output_col=<第一列>"`，`data` 带
+  `output_columns` / `fits_required`，note 说明每列一次。
+- **Response Surface 目录布局缺样本数**：`twin_builder_response_surface`
+  目录上 `n_train` / `n_params` 为 null 并报两条假缺口；现在复用
+  `Dataset.load` 读表。Route E 数据充足性改用 QP 项数判据
+  （`1+d+d(d+1)/2`，每项 >= 2 样本），thin 提示写明项数。
+- **`discover_lti` 选错变体**：同深度候选按字母序取第一个，可能选到没有
+  `FitErrorInfo.txt` 的变体。现在优先选带 `FitErrorInfo.txt` 的（Twin Builder
+  实际拟合过的那个），其时域误差矩阵才是 vendor 基线。
+- **LTI 没有基线却报 compared**：`parse_fit_errors` 返回 `None` 时
+  `official_comparison_status` 为 `missing`，不再因空矩阵算出 0 误差。
+- **LTI/LPV 没有 `selected_deployable`**：拟合脚本新增 `--deployable-rel-l2`
+  （默认 0.05），输出 `selected_deployable` / `deployable_basis` /
+  `deployable_threshold`；`fit_surrogate` 把非 deployable 映射为
+  `status: not_deployable`。LPV 无 vendor 参考时
+  `deployable_basis=training_range_only`（只证明调度点在采样范围内，不证明
+  插值精度），有参考时 `training_range+reference_comparison`，并带 warning。
+- **LPV 缺参时先给候选**：`run_route_c(method="lpv")` 在缺少
+  `aedt_file` / `schedule_dataset` 时不再启动子进程，返回
+  `missing_parameters` + `_lpv_hint` 扫描到的 `.aedt` 文件与
+  `ProjectDataset` 名单；子脚本的 traceback 通过 `execution.report_tail`
+  回传，`run_rom_case.py` 恒 0 退出不再掩盖 fitter 失败。
+- **`fit_lpv.load_step` 把 p=1 匹配到 1.5 的文件**：glob
+  `f"{input}_{p:g}*.txt"` 会命中 `1.5LPM.txt`，Windows 字母序 `1.5` < `1LPM`，
+  p=1/2 的核取自 1.5/2.5 的阶跃响应。改为解析文件名前缀数字并
+  `math.isclose` 精确匹配；多个匹配报 `ambiguous step responses`。
+- **LTI 包丢采样周期**：`_export_lti` 不写 `sample_period`，推理、ONNX、
+  torch 全部静默按 1.0 s 离散（WS11.1 真值 1.0 s，夹具 2.0 s）。现在从
+  `channels[*].time` 的中位差计算并写入 `selected_model.json`。
+- **LPV 核长度不一致**：各阶跃文件时域不同，导出核长度取 max，而推理契约
+  要求等长。现在取公共时域 `[max(start), min(end)]`，记录
+  `kernel_time_range`、`source_horizon_max_s`、
+  `kernel_truncated_to_common_horizon`；无公共时域直接报错。
+- **ONNX 图输出名与输入名冲突**：TDVF 包把输出命名为输入名（`IGBT` ->
+  `IGBT`），checker 报 SSA 冲突，导出 `unverified`。新增
+  `graph_output_names()`，仅冲突的输出加 `__out1` 后缀（保序）；四个序列图
+  构建器与 `_validate_onnx` 使用图名，`export()` 在名字不同时报
+  `graph_output_names`，`output_names` 契约不变。
+- **ONNX 验证门限对近零参考失真**：参考接近 0 时 `rel_L2` 被 float32 噪声
+  放大。新增尺度感知的 `abs_tolerance`、`max_abs_diff`、`pass`（rel 或 abs
+  任一过门限即 pass），`threshold_pass` 改用 `pass`。
+- **`compact_exports` 剥掉 `sampling`**：model card 与 compact 读错层级
+  （`exports.onnx.sampling` -> `exports.onnx.validation.sampling`）；compact
+  现在保留 `sampling`，ONNX 契约明确 `time_input: false` 与 `required_dt`。
+- **Route B 默认核换成 TPS**：Twin Builder 包上高斯核条件数 7e10，float32
+  ONNX 诚实 `unverified`。默认改为 thin-plate-spline + 线性尾（`kernel` /
+  `rbf_degree`，TPS/gaussian/poly 三分支 NumPy + ONNX，contract 加
+  `poly_coefficients`）。WS12.2 条件数降到 3.3e2，ONNX 通过。
+- **ONNX 导出对显式 `null` 数值不健壮**：TPS 包的 `length_scale: null` 被
+  `float()` 直接炸掉（`onnx export failed`）。现在只有 gaussian 分支读取
+  `length_scale`；`sample_period` 的三处读取改为 `or 1.0`，与推理侧一致。
+  夹具 `pod_rbf_tps` 显式带 `length_scale: null` 锁住这条路径。
+- **A/B 逐快照指标与官方对比**：`snapshot_metrics` 产出 `per_snapshot`，
+  `official_comparison` 把我们的 relL2 与 `svdLearnSnapshots` /
+  `buildLearnSnapshots` 的 vendor `relErr` 逐快照并排；compact 剥
+  `per_snapshot`（完整行在 `metadata/manifest.json`）。
+- **测试夹具**：手写 run.json 缺 `schema_version` 被 `read_result` 静默拒绝，
+  改用 `result_contract.write_result`；`fit_b_gaussian` 的 compact 改从
+  manifest 读 `exports.onnx.validation.rows`。
+
+### Changed
+
+- Route B 默认核由 `gaussian` 改为 `thin_plate_spline`（`rbf_degree=1`）。
+  需要旧行为时传 `kernel=gaussian`（仍需 `length_scale`）。
+- Route E 在多输出表上必须显式 `output_col`（每列一张响应面）；错误体现
+  在带候选列名，`plan_training` 已预填第一列。`fit_surrogate` docstring
+  补齐 A/B/C/E/F 各自接受的 `params` 键。
+
+### Verified
+
+- 真实 WS 数据沿推荐路线全部跑通，七个案例的 ONNX roundtrip 均 `ok`
+  （逐项数字见 `references/RECOMMENDATION_BENCHMARK.md`）：WS12.1 A、
+  WS12.2 B、WS12.3 B、WS12.4 E、WS13.3 C、WS11.1 C/LTI、WS11.2 C/LPV。
+- WS11.1：4 个非零通道保留，`retained_relL2_max=1.455e-4`，
+  `sample_period=1.0 s`，官方对比 `compared`，逐通道
+  `ours/official = 0.268 / 1.00003 / 0.114 / 1.0000017`，ONNX `7.95e-8`。
+- WS11.2：`method=both`，调度点全在采样范围内，核截断到公共 300 s
+  （6001 步），ONNX `5.55e-8`；无 vendor 输出映射，
+  `deployable_basis=training_range_only`，LOO 探针 `11.75` 如实上报。
+- WS12.1 `1.151e-14`（vendor `2.925e-12`）；WS12.2 rank 4 TPS
+  `max 5.98e-2`（vendor `5.26e-1`）；WS12.3 rank 2 TPS `1.02e-5` ONNX；
+  WS12.4 `mode1=1.28e-3` / `mode2=1.36e-3` / `mode3=6.15e-1`；
+  WS13.3 NARX `9.36e-3`。
+- Windows 全套冒烟 **315 PASS / 2 SKIP**（posix-only 1、本机无
+  torch_geometric 的 MGN 端到端 1）；上一版 289/2，新增 26 项。
+  WS12.4 三列各自 `output_col` 拟合 + ONNX `ok`，数字与上表一致。
+  ruff（E/F/I/W）、pyflakes、compileall、mypy（74 文件）通过。
+
+### Not verified here
+
+- WS11.2 没有 vendor 输出映射，本轮只验证了范围与自洽性，没有与官方
+  预测逐点对比（需要 `reference_map` 指向 AEDT 数据集）。
+
 ## v0.26.0 - 2026-12-24（推荐正确性：Twin Builder 包三类分流、Route A 需 G1 EXACT、TFRecord 数据集 -> D；推荐基准表）
 
 ### 背景

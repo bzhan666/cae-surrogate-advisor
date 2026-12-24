@@ -34,12 +34,13 @@ LEGACY_FLAGS = {
     "lpv_method": "--lpv-method",
     "reference_map": "--reference-map",
     "zero_tolerance": "--zero-tolerance",
+    "deployable_rel_l2": "--deployable-rel-l2",
 }
 
 ALLOWED_PARAMS: dict[str, set[str]] = {
     "A": {"active_tolerance"},
-    "B": {"rank", "ridge", "length_scale"},
-    "E": {"active_tolerance"},
+    "B": {"rank", "ridge", "kernel", "rbf_degree", "length_scale"},
+    "E": {"active_tolerance", "output_col"},
     "F": {
         "method", "orders", "shift", "shifts", "steps", "horizon_factor",
         "horizon", "deployable_rel_l2", "ordering", "irka_tol", "irka_maxit",
@@ -199,11 +200,12 @@ def fit_metrics(payload: dict) -> dict:
     metrics: dict[str, Any] = {}
     validation = payload.get("validation")
     if isinstance(validation, dict):
-        # ``per_column`` is bounded but still one row per unresolved or worst
-        # resolved column; fit_model.json keeps it, the MCP payload only needs
-        # the aggregates and the named unresolved pairs.
+        # ``per_column`` / ``per_snapshot`` are bounded but still one row per
+        # column or validation snapshot; fit_model.json keeps them, the MCP
+        # payload only needs the aggregates and the named unresolved pairs.
         metrics["validation"] = {
-            key: value for key, value in validation.items() if key != "per_column"
+            key: value for key, value in validation.items()
+            if key not in ("per_column", "per_snapshot")
         }
     for key in (
         "spectral_radius", "stable", "library_vs_contract_rel_l2", "train_metrics",
@@ -291,6 +293,8 @@ def run_fitter(
         }
         if payload.get("error"):
             failure["error"] = str(payload["error"])
+        if isinstance(payload.get("details"), dict):
+            failure["details"] = payload["details"]
         progress = read_json_if_exists(fit_dir / "progress.json")
         if progress:
             failure["progress"] = progress

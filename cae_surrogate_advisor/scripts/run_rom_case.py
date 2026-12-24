@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -37,11 +38,15 @@ def compact_script_result(script: str, result: dict) -> dict | None:
             ),
         }
     if name == "fit_lti_state_space.py":
-        return {
+        compact = {
             key: result.get(key) for key in (
-                "retained_channels", "retained_relL2_max", "retained_relL2_mean"
+                "retained_channels", "retained_relL2_max", "retained_relL2_mean",
+                "selected_deployable", "deployable_basis", "deployable_threshold",
             )
         }
+        if "official_comparison_status" in result:
+            compact["official_comparison_status"] = result["official_comparison_status"]
+        return compact
     if name == "fit_lpv.py":
         primary = result.get("state_space_lpv") or result.get("causal_lpv") or {}
         compact = {
@@ -49,9 +54,20 @@ def compact_script_result(script: str, result: dict) -> dict | None:
             "outputs": primary.get("outputs"),
             "parameters": primary.get("parameters"),
             "steps": len(primary.get("validation_time") or []),
+            "selected_deployable": result.get("selected_deployable"),
+            "deployable_basis": result.get("deployable_basis"),
+            "deployable_threshold": result.get("deployable_threshold"),
         }
         if result.get("reference_comparison"):
             compact["reference_comparison"] = result["reference_comparison"]
+        loo = [
+            item.get("max_relL2_delta")
+            for model in (result.get("state_space_lpv"), result.get("causal_lpv"))
+            if model
+            for item in ((model.get("uncertainty") or {}).get("per_output") or {}).values()
+            if item.get("max_relL2_delta") is not None
+        ]
+        compact["leave_one_out_relL2_max"] = max(loo) if loo else None
         return compact
     return result
 
@@ -78,7 +94,16 @@ def discover_lti(root: Path) -> Path | None:
         if path.is_dir() and (path / "Input_PortNames.txt").is_file()
         and list(path.glob("*.out"))
     ]
-    return min(candidates, key=lambda path: len(path.parts)) if candidates else None
+    if not candidates:
+        return None
+    depth = min(len(path.parts) for path in candidates)
+    same_depth = sorted(
+        path for path in candidates if len(path.parts) == depth
+    )
+    # A variant that ships FitErrorInfo.txt is the one Twin Builder fitted;
+    # its time-domain error matrix is the vendor baseline for the comparison.
+    fitted = [path for path in same_depth if (path / "FitErrorInfo.txt").is_file()]
+    return (fitted or same_depth)[0]
 
 
 def discover_lpv(root: Path) -> Path | None:
@@ -192,12 +217,16 @@ def main() -> None:
     ap.add_argument("--lpv-method", choices=("state_space", "causal", "both"), default="both")
     ap.add_argument("--reference-map")
     ap.add_argument("--zero-tolerance", type=float, default=0.002)
+    ap.add_argument("--deployable-rel-l2", type=float, default=0.05,
+                    help="LTI/LPV relL2 ceiling for selected_deployable")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--export-dir", type=Path)
     ap.add_argument("--export-formats", default="onnx",
                     help="Comma-separated derived formats written into the package")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
+    if not math.isfinite(args.deployable_rel_l2) or args.deployable_rel_l2 <= 0:
+        raise SystemExit("deployable-rel-l2 must be a finite positive number")
 
     package_type = args.package_type
     if package_type == "auto":
@@ -226,7 +255,10 @@ def main() -> None:
         script = "route_fits/fit_dynamic_rom.py"
     elif package_type == "lti":
         package_root = discover_lti(args.root) or args.root
-        script_args = ["--package", str(package_root), "--zero-tolerance", str(args.zero_tolerance)]
+        script_args = [
+            "--package", str(package_root), "--zero-tolerance", str(args.zero_tolerance),
+            "--deployable-rel-l2", repr(args.deployable_rel_l2),
+        ]
         script = "route_fits/fit_lti_state_space.py"
     else:
         package_root = discover_lpv(args.root) or args.root
@@ -236,6 +268,7 @@ def main() -> None:
             "--data-root", str(package_root), "--aedt-file", str(args.aedt_file),
             "--schedule-dataset", args.schedule_dataset, "--amplitudes", args.amplitudes,
             "--method", args.lpv_method,
+            "--deployable-rel-l2", repr(args.deployable_rel_l2),
         ]
         if args.reference_map:
             script_args.extend(["--reference-map", args.reference_map])
@@ -266,6 +299,14 @@ def main() -> None:
                 if export_execution.get("compact") else str(args.export_dir)
             ),
         }
+    if package_type == "lti":
+        official_status = str(result.get("official_comparison_status") or "missing")
+    else:
+        official_status = (
+            "compared" if any(row.get("status") == "compared" for row in comparison)
+            else "missing" if package_type == "dynamic" and validation else
+            "no_vendor_baseline"
+        )
     payload = {
         "root": str(args.root),
         "package_type": package_type,
@@ -274,11 +315,7 @@ def main() -> None:
         "validation": validation if package_type == "dynamic" else None,
         "execution": execution,
         "official_comparison": comparison,
-        "official_comparison_status": (
-            "compared" if any(row.get("status") == "compared" for row in comparison)
-            else "missing" if package_type == "dynamic" and validation else
-            "no_vendor_baseline"
-        ),
+        "official_comparison_status": official_status,
         "export": export,
         "result_path": str(output_path),
     }

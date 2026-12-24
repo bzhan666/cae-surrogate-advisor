@@ -42,8 +42,19 @@ def read_ports(package: Path) -> tuple[list[str], list[str]]:
     return lines[0].split(), lines[1].split()
 
 
-def parse_fit_errors(package: Path) -> tuple[list[list[int]], list[list[float]]]:
-    text = (package / "FitErrorInfo.txt").read_text(errors="replace")
+def parse_fit_errors(
+    package: Path,
+) -> tuple[list[list[int]], list[list[float]]] | None:
+    """Vendor order / time-domain error matrices; ``None`` when not shipped.
+
+    Variants fitted with another method keep their error matrix under
+    ``Results/FitErrorInfo.txt`` in the frequency domain, which is not the
+    time-domain baseline this comparison needs.
+    """
+    path = package / "FitErrorInfo.txt"
+    if not path.is_file():
+        return None
+    text = path.read_text(errors="replace")
     order_match = re.search(r"(?:Final Order Matrix|Order matrix)\s*:\s*(.*)", text, re.S)
     error_match = re.search(r"Fitting error matrix in time domain\s*:\s*(.*)", text, re.S)
 
@@ -133,9 +144,15 @@ def fit_channel(t: np.ndarray, delta: np.ndarray) -> dict:
     return one
 
 
-def fit_package(package: Path, zero_tolerance: float) -> dict:
+def fit_package(
+    package: Path, zero_tolerance: float, deployable_rel_l2: float = 0.05,
+) -> dict:
+    if not np.isfinite(deployable_rel_l2) or deployable_rel_l2 <= 0.0:
+        raise ValueError("deployable_rel_l2 must be a finite positive number")
     inputs, outputs = read_ports(package)
-    official_orders, official_errors = parse_fit_errors(package)
+    official = parse_fit_errors(package)
+    official_orders = official[0] if official else []
+    official_errors = official[1] if official else []
     rows = []
     for input_index, input_name in enumerate(inputs):
         gains = []
@@ -186,14 +203,21 @@ def fit_package(package: Path, zero_tolerance: float) -> dict:
                 "time": time.tolist(),
             })
     retained = [row for row in rows if row["selected_order"]]
+    retained_max = max((row["relL2"] for row in retained), default=None)
     return {
         "package": str(package),
         "inputs": inputs,
         "outputs": outputs,
         "channels": rows,
         "retained_channels": len(retained),
-        "retained_relL2_max": max((row["relL2"] for row in retained), default=None),
+        "retained_relL2_max": retained_max,
         "retained_relL2_mean": float(np.mean([row["relL2"] for row in retained])) if retained else None,
+        "selected_deployable": bool(
+            retained and retained_max is not None and retained_max <= deployable_rel_l2
+        ),
+        "deployable_threshold": deployable_rel_l2,
+        "deployable_basis": "retained_channel_step_fit",
+        "official_comparison_status": "compared" if official else "missing",
         "domain_guard": {
             "policy": "time_domain_only",
             "source_excitation": "unit_step",
@@ -215,13 +239,16 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--package", required=True, type=Path)
     ap.add_argument("--zero-tolerance", type=float, default=0.002)
+    ap.add_argument("--deployable-rel-l2", type=float, default=0.05,
+                    help="retained_relL2_max must not exceed this to be deployable")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
-    result = fit_package(args.package, args.zero_tolerance)
+    result = fit_package(args.package, args.zero_tolerance, args.deployable_rel_l2)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     write_result(args.out, result)
     print(json.dumps({key: result[key] for key in
-                      ("retained_channels", "retained_relL2_max", "retained_relL2_mean")}))
+                      ("retained_channels", "retained_relL2_max", "retained_relL2_mean",
+                       "selected_deployable", "deployable_basis", "deployable_threshold")}))
 
 
 if __name__ == "__main__":

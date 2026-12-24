@@ -322,7 +322,10 @@ def main():
     for sub in sorted(d.glob("2_TwinBuilder_files/*")):
         if sub.is_dir():
             candidates.append(sub)
-    for pattern in ("*/*", "*/*/*"):
+    # Workshop roots place the package at depth 1 (`WS13.2/Input files`,
+    # `WS13.3/2_TwinBuilder_files/<case>`, `WS11.2/data`) as often as at
+    # depth 2 under 2_TwinBuilder_files.
+    for pattern in ("*", "*/*", "*/*/*"):
         for sub in sorted(d.glob(pattern)):
             if sub.is_dir() and sub not in candidates:
                 candidates.append(sub)

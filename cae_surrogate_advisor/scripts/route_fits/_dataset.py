@@ -19,6 +19,14 @@ Field (snapshot) layout:
   field data: per-column names cannot describe P columns.  When a
   outputs.json is present and its name count disagrees with P while
   ports.json declares fields, the field declaration wins.
+
+Twin Builder exports are recognised in place, so a workshop root can be
+passed as ``data_dir`` without a conversion step:
+  static ROM      <root>/[2_TwinBuilder_files/]<field>/{doe.csv, Snapshots/*.bin,
+                  settings.json, roms/*.rom}; the .rom learn/test split is the
+                  validation split when the header carries it
+  response surface <root>/[<sub>/]{inputs.dat, outputs.dat}; ``output_col``
+                  (name or 0-based index) selects the one scalar Route E fits
 """
 from __future__ import annotations
 
@@ -39,6 +47,19 @@ except ImportError:
         sys.path.insert(0, str(_SCRIPTS))
     from result_contract import named_ranges, write_result  # type: ignore[no-redef]
 
+try:
+    from ..g1_linearity import (
+        _resolve_split_indices,
+        load_static_rom_package,
+        read_table,
+    )
+except ImportError:
+    from g1_linearity import (  # type: ignore[no-redef]
+        _resolve_split_indices,
+        load_static_rom_package,
+        read_table,
+    )
+
 __all__ = [
     "Dataset",
     "DatasetError",
@@ -46,15 +67,26 @@ __all__ = [
     "field_columns",
     "grouped_ranges",
     "named_ranges",
+    "official_comparison",
     "per_field_metrics",
     "parse_params",
     "relative_l2",
+    "snapshot_metrics",
     "write_result",
 ]
 
 
 class DatasetError(ValueError):
-    """Raised when a dataset directory does not satisfy the convention."""
+    """Raised when a dataset directory does not satisfy the convention.
+
+    ``details`` carries structured context for the MCP layer (for example
+    the output columns a multi-output table offers when ``output_col`` is
+    missing) so a client can offer choices instead of parsing a traceback.
+    """
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details: dict[str, Any] = dict(details or {})
 
 
 def _scaled_norm(values: np.ndarray, axis: int | None = None):
@@ -163,6 +195,99 @@ def column_metrics(
         **({"per_column": per_column} if per_column else {}),
         **({"per_column_omitted": omitted} if omitted else {}),
         "warnings": warnings,
+    }
+
+
+def snapshot_metrics(pred, truth, indices=None) -> list[dict]:
+    """Per-snapshot relative L2: one row per validation parameter point.
+
+    ``indices`` are the producer's snapshot indices (the Twin Builder DOE
+    row numbers); without them the row number is the validation position.
+    """
+    pred_array = np.asarray(pred, dtype=float)
+    truth_array = np.asarray(truth, dtype=float)
+    if pred_array.ndim == 1:
+        pred_array = pred_array.reshape(1, -1)
+        truth_array = truth_array.reshape(1, -1)
+    labels = list(indices) if indices is not None else range(truth_array.shape[0])
+    return [
+        {"snapshot": int(labels[index]),
+         "relL2": relative_l2(pred_array[index], truth_array[index])}
+        for index in range(truth_array.shape[0])
+    ]
+
+
+def _official_rom_summary(rom_meta: dict | None, val_idx) -> dict | None:
+    """Vendor header facts restricted to the validation snapshots.
+
+    ``errorsmap`` semantics are not documented by the vendor; the first
+    entry per index is reported by magnitude only and is never mixed with
+    the open-source relL2 definition.
+    """
+    if not rom_meta:
+        return None
+    errors = rom_meta.get("errorsmap") or {}
+    rows = []
+    for index in ([] if val_idx is None else [int(item) for item in val_idx]):
+        entry = errors.get(str(index))
+        value = None
+        if isinstance(entry, list) and entry and isinstance(entry[0], (int, float)):
+            value = float(entry[0])
+        elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            value = float(entry)
+        rows.append({"snapshot": index, "vendor_relErr": value})
+    learn = rom_meta.get("svdLearnSnapshots") or rom_meta.get("buildLearnSnapshots") or []
+    return {
+        "file": rom_meta.get("file"),
+        "n_svd_modes": rom_meta.get("nbSvdModes"),
+        "sbrelErr": rom_meta.get("sbrelErr"),
+        "sbMaxAbsErr": rom_meta.get("sbMaxAbsErr"),
+        "n_learn": len(learn),
+        "n_validation": len(rows),
+        "validation": rows,
+        "note": (
+            "vendor relErr fields are compared by magnitude only; their "
+            "normalisation is not documented and is not the open-source relL2"
+        ),
+    }
+
+
+def official_comparison(official_rom: dict | None, validation: dict | None) -> dict:
+    """Vendor / open-source error side by side on the same validation split."""
+    if not official_rom or not validation:
+        return {"status": "no_vendor_baseline", "rows": []}
+    per_snapshot = {
+        int(row["snapshot"]): row
+        for row in validation.get("per_snapshot") or []
+    }
+    rows = []
+    for item in official_rom.get("validation") or []:
+        index = int(item["snapshot"])
+        rows.append({
+            "snapshot": index,
+            "vendor_relErr": item.get("vendor_relErr"),
+            "open_source_relL2": per_snapshot.get(index, {}).get("relL2"),
+        })
+    compared = [
+        row for row in rows
+        if row["vendor_relErr"] is not None and row["open_source_relL2"] is not None
+    ]
+    vendor = [float(row["vendor_relErr"]) for row in compared]
+    open_source = [float(row["open_source_relL2"]) for row in compared]
+    return {
+        "status": "compared" if compared else "no_vendor_baseline",
+        "n_learn": official_rom.get("n_learn"),
+        "n_validation": len(compared),
+        "vendor_n_svd_modes": official_rom.get("n_svd_modes"),
+        "vendor_sbrelErr": official_rom.get("sbrelErr"),
+        "vendor_sbMaxAbsErr": official_rom.get("sbMaxAbsErr"),
+        "vendor_relErr_max": max(vendor) if vendor else None,
+        "open_source_relL2_max": max(open_source) if open_source else None,
+        "open_source_over_vendor_max_ratio": (
+            max(open_source) / max(vendor) if vendor and max(vendor) > 0 else None
+        ),
+        "rows": rows,
+        "note": official_rom.get("note"),
     }
 
 
@@ -279,6 +404,186 @@ def _read_json(path: Path | None) -> dict:
     if not isinstance(payload, dict):
         raise DatasetError(f"{path.name} must contain a JSON object")
     return payload
+
+
+def _tb_static_package(root: Path) -> Path | None:
+    """Locate a Static ROM package (doe.csv + Snapshots/) under a workshop root."""
+    candidates = [
+        root,
+        *sorted(root.glob("2_TwinBuilder_files/*")),
+        *sorted(root.glob("*")),
+        *sorted(root.glob("*/*")),
+    ]
+    for path in candidates:
+        if (
+            path.is_dir()
+            and (path / "doe.csv").is_file()
+            and (path / "Snapshots").is_dir()
+        ):
+            return path
+    return None
+
+
+def _tb_response_surface_dir(root: Path) -> Path | None:
+    """Locate a Response Surface export (inputs.dat + outputs.dat)."""
+    for path in [root, *sorted(root.glob("*"))]:
+        if (
+            path.is_dir()
+            and (path / "inputs.dat").is_file()
+            and (path / "outputs.dat").is_file()
+        ):
+            return path
+    return None
+
+
+def _select_output_column(
+    names: list[str], values: np.ndarray, params: dict,
+) -> tuple[int | None, list[str], np.ndarray]:
+    """Apply ``output_col`` (name or 0-based index) to a multi-column table.
+
+    Returns the selected 0-based index (``None`` when ``output_col`` was not
+    given), the one-element name list and the matching column slice.
+    """
+    raw = params.get("output_col")
+    if raw is None:
+        return None, names, values
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise DatasetError("output_col must be a column name or a 0-based index")
+    if isinstance(raw, int) or str(raw).strip().isdigit():
+        index = int(raw)
+        if not 0 <= index < values.shape[1]:
+            raise DatasetError(
+                f"output_col={index} is outside 0..{values.shape[1] - 1} "
+                f"({', '.join(names)})"
+            )
+    else:
+        wanted = str(raw).strip().lower()
+        matches = [
+            index for index, name in enumerate(names)
+            if name.lower() == wanted
+        ]
+        if not matches:
+            raise DatasetError(
+                f"output_col={raw!r} is not a column of the table: "
+                f"{', '.join(names)}"
+            )
+        index = matches[0]
+    return index, [names[index]], values[:, [index]]
+
+
+def _sequential_holdout(
+    inputs: np.ndarray, outputs: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_validation = max(1, inputs.shape[0] // 5)
+    n_train = inputs.shape[0] - n_validation
+    return (
+        inputs[:n_train].copy(), outputs[:n_train].copy(),
+        inputs[n_train:].copy(), outputs[n_train:].copy(),
+    )
+
+
+def _load_twin_builder(cls: type["Dataset"], root: Path, params: dict) -> "Dataset | None":
+    """Load a Twin Builder Static ROM or Response Surface export in place."""
+    static = _tb_static_package(root)
+    if static is not None:
+        pkg = load_static_rom_package(static)
+        inputs = np.asarray(pkg["X"], dtype=float)
+        outputs = np.asarray(pkg["Y"], dtype=float)
+        mode, train_idx, val_idx, rom_meta = _resolve_split_indices(
+            inputs.shape[0], {}, pkg["rom_headers"]
+        )
+        validation_inputs: np.ndarray | None = None
+        validation_outputs: np.ndarray | None = None
+        validation_source = "none"
+        if train_idx is not None and val_idx is not None:
+            validation_inputs = inputs[val_idx]
+            validation_outputs = outputs[val_idx]
+            inputs = inputs[train_idx]
+            outputs = outputs[train_idx]
+            validation_source = "official_rom_split"
+        elif inputs.shape[0] >= 2:
+            inputs, outputs, validation_inputs, validation_outputs = (
+                _sequential_holdout(inputs, outputs)
+            )
+            validation_source = "holdout"
+        field_name = str(pkg["field_name"])
+        n_comp = int(pkg["n_comp"])
+        n_points = int(pkg["n_points"])
+        return cls(
+            root=root,
+            layout="snapshot",
+            input_names=[str(name) for name in pkg["input_names"]],
+            output_names=[],
+            input_units=[""] * inputs.shape[1],
+            output_units=[],
+            inputs=inputs,
+            outputs=outputs,
+            time=None,
+            validation_inputs=validation_inputs,
+            validation_outputs=validation_outputs,
+            validation_time=None,
+            validation_source=validation_source,
+            validation_indices=(
+                [int(item) for item in val_idx] if val_idx is not None else None
+            ),
+            ports={
+                "fields": [field_name],
+                "field_sizes": [n_comp],
+                "n_points": n_points,
+                "layout": "snapshot",
+                "source": "twin_builder_static_rom",
+                "package_root": str(pkg["root"]),
+                "split": mode,
+                **({
+                    "official_rom": _official_rom_summary(rom_meta, val_idx),
+                } if validation_source == "official_rom_split" else {}),
+            },
+            field_names=[field_name],
+            field_sizes=[n_comp],
+            n_points=n_points,
+        )
+
+    surface = _tb_response_surface_dir(root)
+    if surface is None:
+        return None
+    input_names, inputs = read_table(surface / "inputs.dat")
+    output_names, outputs = read_table(surface / "outputs.dat")
+    if inputs.shape[0] != outputs.shape[0]:
+        raise DatasetError(
+            f"inputs.dat and outputs.dat row counts differ: "
+            f"{inputs.shape[0]} != {outputs.shape[0]}"
+        )
+    _, output_names, outputs = _select_output_column(output_names, outputs, params)
+    validation_inputs = validation_outputs = None
+    validation_source = "none"
+    if inputs.shape[0] >= 2:
+        inputs, outputs, validation_inputs, validation_outputs = (
+            _sequential_holdout(inputs, outputs)
+        )
+        validation_source = "holdout"
+    return cls(
+        root=root,
+        layout="snapshot",
+        input_names=[str(name) for name in input_names],
+        output_names=[str(name) for name in output_names],
+        input_units=[""] * inputs.shape[1],
+        output_units=[""] * outputs.shape[1],
+        inputs=inputs,
+        outputs=outputs,
+        time=None,
+        validation_inputs=validation_inputs,
+        validation_outputs=validation_outputs,
+        validation_time=None,
+        validation_source=validation_source,
+        ports={
+            "layout": "snapshot",
+            "source": "twin_builder_response_surface",
+            "package_root": str(surface),
+        },
+        field_names=[str(name) for name in output_names],
+        field_sizes=[1] * outputs.shape[1],
+        n_points=1,
+    )
 
 
 def _as_name_list(value) -> tuple[list[str], list[str]]:
@@ -463,6 +768,7 @@ class Dataset:
     field_names: list[str]
     field_sizes: list[int]
     n_points: int
+    validation_indices: list[int] | None = None
 
     @property
     def n_train(self) -> int:
@@ -501,10 +807,15 @@ class Dataset:
             )
 
     @classmethod
-    def load(cls, root: str | Path) -> "Dataset":
+    def load(cls, root: str | Path, params: dict | None = None) -> "Dataset":
         root_path = Path(root).expanduser().resolve()
         if not root_path.is_dir():
             raise DatasetError(f"dataset directory not found: {root_path}")
+        params = params or {}
+        twin_builder = _load_twin_builder(cls, root_path, params)
+        if twin_builder is not None:
+            twin_builder.validate_shapes()
+            return twin_builder
         train_dir = root_path / "train" if (root_path / "train").is_dir() else root_path
         ports_path = next(
             (path for path in (root_path / "ports.json", train_dir / "ports.json")
@@ -558,6 +869,20 @@ class Dataset:
                     f"output columns ({outputs.shape[1]})"
                 )
 
+        selected_output_index: int | None = None
+        if params.get("output_col") is not None:
+            if declared_fields or layout != "snapshot":
+                raise DatasetError(
+                    "output_col applies to snapshot tables with named scalar "
+                    "outputs; this dataset declares "
+                    + ("ports.json fields" if declared_fields else f"a {layout} layout")
+                )
+            selected_output_index, output_names, outputs = _select_output_column(
+                output_names, outputs, params,
+            )
+            if selected_output_index is not None:
+                output_units = [output_units[selected_output_index]]
+
         if declared_fields:
             field_names = [
                 str(item.get("name") if isinstance(item, dict) else item)
@@ -581,10 +906,19 @@ class Dataset:
         validation_dir = root_path / "validation"
         if validation_dir.is_dir():
             validation = _load_samples(
-                validation_dir, layout, inputs.shape[1], outputs.shape[1]
+                validation_dir, layout, inputs.shape[1],
+                None if selected_output_index is not None else outputs.shape[1],
             )
             validation_inputs = np.asarray(validation["inputs"], dtype=float)
             validation_outputs = np.asarray(validation["outputs"], dtype=float)
+            if selected_output_index is not None:
+                if validation_outputs.shape[1] <= selected_output_index:
+                    raise DatasetError(
+                        f"validation outputs have {validation_outputs.shape[1]} "
+                        f"columns; output_col index {selected_output_index} is "
+                        "out of range"
+                    )
+                validation_outputs = validation_outputs[:, [selected_output_index]]
             validation_time = validation["time"]
             validation_source = "provided"
         elif layout == "snapshot" and inputs.shape[0] >= 2:

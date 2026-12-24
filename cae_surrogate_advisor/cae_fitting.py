@@ -50,6 +50,26 @@ def fit_surrogate(
     call fails; a successful fit is a deliverable and the caller owns its
     cleanup.  Route F gives the full-order truth rollout half of ``timeout``
     unless ``truth_budget_seconds`` is passed explicitly.
+
+    ``params`` is ``k=v;k=v`` (a JSON object or ``@file`` also works); the
+    accepted keys per route:
+
+    - A: ``active_tolerance``
+    - B: ``rank, ridge, kernel, rbf_degree, length_scale``
+    - E: ``active_tolerance, output_col``.  A table with several output
+      columns requires ``output_col=<name or 0-based index>``: each column
+      is one scalar response surface, so call once per column.  Without it
+      the call fails with ``details.output_columns`` / ``fits_required``.
+    - F: ``method, orders, shift, shifts, steps, horizon, horizon_factor,
+      deployable_rel_l2, ordering, irka_*, truth_budget_seconds,
+      truth_substeps``
+    - C: ``method=dmd|arx|dynamic|lti|lpv`` plus ``rank, deployable_rel_l2``
+      (dmd); ``csv, sep, time_col, input_cols, output_cols, train_frac,
+      per_channel`` (arx); or the ROM flags ``train, validation, aedt_file,
+      schedule_dataset, amplitudes, degree, memory, model_selection, alpha,
+      lpv_method, reference_map, zero_tolerance`` (dynamic/lti/lpv).
+
+    Unknown keys are rejected before any fitter starts.
     """
     if route not in ("A", "B", "C", "D", "E", "F"):
         return cae_runtime.cae_runtime_validation_error(

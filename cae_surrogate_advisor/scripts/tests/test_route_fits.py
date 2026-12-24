@@ -148,6 +148,27 @@ def run(ctx):
             },
             "request": {"inputs": {"p": [0.3], "q": [-0.2]}},
         },
+        "pod_rbf_tps": {
+            "model": {
+                "model_type": "pod_rbf",
+                "input_names": ["p", "q"],
+                "output_names": ["field"],
+                "kernel": "thin_plate_spline",
+                "rbf_degree": 1,
+                "length_scale": None,
+                "input_ranges": {"p": [-1.0, 1.0], "q": [-1.0, 1.0]},
+            },
+            "arrays": {
+                "basis": fit_rng.standard_normal((8, 3)),
+                "pod_mean": fit_rng.standard_normal(8),
+                "centers": fit_rng.standard_normal((5, 2)),
+                "weights": fit_rng.standard_normal((5, 3)),
+                "poly_coefficients": fit_rng.standard_normal((3, 3)),
+                "mu_mean": np.zeros(2),
+                "mu_std": np.ones(2),
+            },
+            "request": {"inputs": {"p": [0.3], "q": [-0.2]}},
+        },
         "dmd_operator": {
             "model": {
                 "model_type": "dmd_operator",
@@ -381,10 +402,46 @@ def run(ctx):
           and fit_onnx_ok(fit_a),
           json.dumps(fit_a.get("exports") or {})[:180])
 
+    fit_a_tb = mcp_mod.fit_surrogate(
+        route="A", data_dir=str(fx["static_rom"]),
+        output=str(work / "fit_a_tb"),
+    )
+    a_tb_model: dict = {}
+    if fit_a_tb.get("status") == "ok":
+        a_tb_model = json.loads(
+            (Path(str(fit_a_tb["fit_dir"])) / "fit_model.json").read_text(
+                encoding="utf8")
+        )
+    a_tb_comparison = (
+        (fit_a_tb.get("metrics") or {}).get("official_comparison") or {})
+    a_tb_snapshots = [
+        int(row["snapshot"])
+        for row in ((a_tb_model.get("validation") or {}).get("per_snapshot") or [])
+    ]
+    check("fit_surrogate route A on a Twin Builder static ROM package",
+          fit_a_tb.get("status") == "ok"
+          and a_tb_model.get("validation_source") == "official_rom_split"
+          and a_tb_model.get("n_validation") == 10
+          and a_tb_comparison.get("status") == "compared"
+          and a_tb_comparison.get("n_validation") == 10
+          and len(a_tb_snapshots) == 10
+          and all(index % 2 == 1 for index in a_tb_snapshots)
+          and fit_a_tb.get("metrics", {}).get("validation", {}).get(
+              "max_rel_l2", 1.0) <= 1e-10
+          and fit_onnx_ok(fit_a_tb),
+          f"src={a_tb_model.get('validation_source')} "
+          f"n={a_tb_model.get('n_validation')} "
+          f"cmp={a_tb_comparison.get('status')}/"
+          f"{a_tb_comparison.get('n_validation')} "
+          f"snap={a_tb_snapshots[:3]}")
+
     if have_ezyrb:
+        # Both synthetic fixtures below were generated from a Gaussian kernel,
+        # so they pin the explicit gaussian option; the real Twin Builder
+        # package below runs on the thin-plate-spline default.
         fit_b = mcp_mod.fit_surrogate(
             route="B", data_dir=str(fx["route_b_lowrank"]),
-            params="rank=3", output=str(work / "fit_b"),
+            params="rank=3;kernel=gaussian", output=str(work / "fit_b"),
         )
         check("fit_surrogate route B low-rank + ONNX",
               fit_b.get("status") == "ok"
@@ -407,7 +464,7 @@ def run(ctx):
               f"selection={b_model.get('ridge_selection')}")
         fit_b_field = mcp_mod.fit_surrogate(
             route="B", data_dir=str(fx["route_b_field"]),
-            params="rank=3", output=str(work / "fit_b_field"),
+            params="rank=3;kernel=gaussian", output=str(work / "fit_b_field"),
         )
         b_field_validation = (
             (fit_b_field.get("metrics") or {}).get("validation") or {})
@@ -421,11 +478,121 @@ def run(ctx):
               and b_field_validation.get("relative_l2", 1.0) < 1e-2
               and fit_onnx_ok(fit_b_field),
               json.dumps(b_field_per_field)[:220])
+        fit_b_tb = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["static_rom"]),
+            params="rank=3", output=str(work / "fit_b_tb"),
+        )
+        b_tb_model: dict = {}
+        if fit_b_tb.get("status") == "ok":
+            b_tb_model = json.loads(
+                (Path(str(fit_b_tb["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        b_tb_comparison = (
+            (fit_b_tb.get("metrics") or {}).get("official_comparison") or {})
+        check("fit_surrogate route B on a Twin Builder static ROM package",
+              fit_b_tb.get("status") == "ok"
+              and b_tb_model.get("validation_source") == "official_rom_split"
+              and b_tb_model.get("n_validation") == 10
+              and b_tb_comparison.get("status") == "compared"
+              and b_tb_comparison.get("n_validation") == 10
+              and fit_b_tb.get("metrics", {}).get("validation", {}).get(
+                  "max_rel_l2", 1.0) <= 1e-10
+              and fit_onnx_ok(fit_b_tb),
+              f"src={b_tb_model.get('validation_source')} "
+              f"cmp={b_tb_comparison.get('status')}/"
+              f"{b_tb_comparison.get('n_validation')}")
+        b_tb_arrays: dict = {}
+        if fit_b_tb.get("status") == "ok":
+            with np.load(
+                Path(str(fit_b_tb["fit_dir"])) / "fit_model.npz", allow_pickle=False
+            ) as b_tb_npz:
+                b_tb_arrays = {key: b_tb_npz[key] for key in b_tb_npz.files}
+        b_tb_library = fit_b_tb.get("metrics", {}).get("library_vs_contract_rel_l2")
+        check("fit_surrogate route B default kernel is the EZyRB thin-plate spline",
+              b_tb_model.get("kernel") == "thin_plate_spline"
+              and b_tb_model.get("rbf_degree") == 1
+              and b_tb_model.get("length_scale") is None
+              and b_tb_model.get("length_scale_selection") == "not_applicable"
+              and b_tb_arrays.get("poly_coefficients") is not None
+              and b_tb_arrays["poly_coefficients"].shape
+              == (1 + len(b_tb_model.get("input_names", [])), int(b_tb_model.get("rank", -1)))
+              and isinstance(b_tb_library, float) and b_tb_library <= 1e-8
+              and fit_onnx_ok(fit_b_tb),
+              f"kernel={b_tb_model.get('kernel')} degree={b_tb_model.get('rbf_degree')} "
+              f"poly={b_tb_arrays.get('poly_coefficients', np.zeros(0)).shape} "
+              f"library={b_tb_library}")
+        # The gaussian system on this package is ill-conditioned (cond ~1e11):
+        # the float32 graph is honest about it instead of claiming a pass.
+        fit_b_gaussian = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["static_rom"]),
+            params="rank=3;kernel=gaussian", output=str(work / "fit_b_gaussian"),
+        )
+        b_gaussian_model: dict = {}
+        if fit_b_gaussian.get("status") == "ok":
+            b_gaussian_model = json.loads(
+                (Path(str(fit_b_gaussian["fit_dir"])) / "fit_model.json").read_text(
+                    encoding="utf8")
+            )
+        # The compact MCP payload drops per-request rows; the package manifest
+        # keeps the full export validation, so read the rows from there.
+        b_gaussian_manifest_path = (
+            Path(str(fit_b_gaussian.get("package_dir"))) / "metadata" / "manifest.json"
+            if fit_b_gaussian.get("package_dir") else None
+        )
+        b_gaussian_manifest: dict = {}
+        if b_gaussian_manifest_path and b_gaussian_manifest_path.is_file():
+            b_gaussian_manifest = json.loads(
+                b_gaussian_manifest_path.read_text(encoding="utf-8-sig"))
+        b_gaussian_onnx = (
+            b_gaussian_manifest.get("exports", {}).get("onnx")
+            or (fit_b_gaussian.get("exports") or {}).get("onnx") or {}
+        )
+        b_gaussian_rows = (b_gaussian_onnx.get("validation") or {}).get("rows") or []
+        check("fit_surrogate route B gaussian option keeps LOO length scale",
+              fit_b_gaussian.get("status") == "ok"
+              and b_gaussian_model.get("kernel") == "gaussian"
+              and b_gaussian_model.get("rbf_degree") == -1
+              and b_gaussian_model.get("length_scale_selection") == "loo"
+              and isinstance(b_gaussian_model.get("length_scale"), float)
+              and fit_b_gaussian.get("metrics", {}).get(
+                  "library_vs_contract_rel_l2", 1.0) <= 1e-8
+              and b_gaussian_onnx.get("status") in ("ok", "unverified")
+              and len(b_gaussian_rows) == 3
+              and all({"rel_L2", "max_abs_diff", "pass"} <= set(row)
+                      for row in b_gaussian_rows)
+              and (b_gaussian_onnx.get("status") == "ok")
+              == (b_gaussian_onnx.get("validation", {}).get("threshold_pass") is True),
+              f"kernel={b_gaussian_model.get('kernel')} "
+              f"ls={b_gaussian_model.get('length_scale')} "
+              f"library={fit_b_gaussian.get('metrics', {}).get('library_vs_contract_rel_l2')} "
+              f"onnx={b_gaussian_onnx.get('status')} "
+              f"cond={b_gaussian_model.get('kernel_condition_number')}")
+        fit_b_bad_kernel = mcp_mod.fit_surrogate(
+            route="B", data_dir=str(fx["static_rom"]),
+            params="rank=3;kernel=cubic", output=str(work / "fit_b_bad_kernel"),
+        )
+        check("fit_surrogate route B rejects an unknown kernel",
+              fit_b_bad_kernel.get("status") == "error"
+              and "kernel must be one of" in " ".join([
+                  str(fit_b_bad_kernel.get("error") or ""),
+                  str(fit_b_bad_kernel.get("error_tail") or ""),
+              ]),
+              f"status={fit_b_bad_kernel.get('status')} "
+              f"error={str(fit_b_bad_kernel.get('error'))[:80]}")
     else:
         check("fit_surrogate route B low-rank + ONNX", None, "EZyRB not installed")
         check("fit_surrogate route B records adaptive ridge", None, "EZyRB not installed")
         check("fit_surrogate route B field layout per_field", None,
               "EZyRB not installed")
+        check("fit_surrogate route B on a Twin Builder static ROM package", None,
+              "EZyRB not installed")
+        check("fit_surrogate route B default kernel is the EZyRB thin-plate spline",
+              None, "EZyRB not installed")
+        check("fit_surrogate route B gaussian option keeps LOO length scale",
+              None, "EZyRB not installed")
+        check("fit_surrogate route B rejects an unknown kernel",
+              None, "EZyRB not installed")
 
     fit_arx = mcp_mod.fit_surrogate(
         route="C", data_dir=str(fx["route_c_arx"]),
@@ -524,8 +691,101 @@ def run(ctx):
               and fit_e.get("metrics", {}).get("validation", {}).get("max_rel_l2", 1.0) <= 1e-6
               and fit_onnx_ok(fit_e),
               json.dumps(fit_e.get("exports") or {})[:180])
+        fit_e_tb = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(fx["response_surface"]),
+            params="output_col=mode1", output=str(work / "fit_e_tb"),
+        )
+        fit_e_tb_ambiguous = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(fx["response_surface"]),
+            output=str(work / "fit_e_tb_ambiguous"),
+        )
+        ambiguous_details = fit_e_tb_ambiguous.get("details") or {}
+        check("fit_surrogate route E on a Twin Builder response surface",
+              fit_e_tb.get("status") == "ok"
+              and (fit_e_tb.get("metrics") or {}).get("validation", {}).get(
+                  "max_rel_l2", 1.0) <= 1e-8
+              and fit_onnx_ok(fit_e_tb)
+              and fit_e_tb_ambiguous.get("status") == "error"
+              and "output_col" in " ".join([
+                  str(fit_e_tb_ambiguous.get("error") or ""),
+                  str(fit_e_tb_ambiguous.get("error_tail") or ""),
+                  str(fit_e_tb_ambiguous.get("report_tail") or ""),
+              ]),
+              f"selected={fit_e_tb.get('status')} "
+              f"ambiguous={fit_e_tb_ambiguous.get('status')}")
+        check("fit_surrogate route E multi-output failure is structured",
+              ambiguous_details.get("required_parameter") == "output_col"
+              and ambiguous_details.get("output_columns")
+              == ["mode1", "mode2", "mode3"]
+              and ambiguous_details.get("fits_required") == 3
+              and str((ambiguous_details.get("example") or {}).get(
+                  "params", "")).startswith("output_col="),
+              json.dumps(ambiguous_details)[:200])
+
+        # Generic train/inputs.csv + outputs.csv table: output_col selects
+        # by name or 0-based index on both the train and validation split.
+        multi = work / "route_e_multi"
+        (multi / "train").mkdir(parents=True)
+        (multi / "validation").mkdir(parents=True)
+        rng = np.random.default_rng(31)
+        x_train = rng.uniform(-1.0, 1.0, size=(20, 2))
+        x_valid = rng.uniform(-1.0, 1.0, size=(6, 2))
+
+        def surfaces(x):
+            return np.column_stack([
+                x[:, 0] ** 2 + 0.5, 3.0 * x[:, 1] - 1.0, x[:, 0] * x[:, 1],
+            ])
+
+        np.savetxt(multi / "train" / "inputs.csv", x_train, delimiter=",")
+        np.savetxt(multi / "train" / "outputs.csv", surfaces(x_train), delimiter=",")
+        np.savetxt(multi / "validation" / "inputs.csv", x_valid, delimiter=",")
+        np.savetxt(multi / "validation" / "outputs.csv", surfaces(x_valid), delimiter=",")
+        (multi / "inputs.json").write_text(
+            json.dumps({"names": ["x1", "x2"]}), encoding="utf8")
+        (multi / "outputs.json").write_text(
+            json.dumps({"names": ["a", "b", "c"]}), encoding="utf8")
+        fit_e_multi_name = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(multi), params="output_col=c",
+            output=str(work / "fit_e_multi_name"),
+        )
+        fit_e_multi_index = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(multi), params="output_col=0",
+            output=str(work / "fit_e_multi_index"),
+        )
+        fit_e_multi_none = mcp_mod.fit_surrogate(
+            route="E", data_dir=str(multi), output=str(work / "fit_e_multi_none"),
+        )
+
+        def selected_output(result):
+            model_path = Path(str(result.get("fit_dir") or "")) / "fit_model.json"
+            if result.get("status") != "ok" or not model_path.is_file():
+                return None
+            return json.loads(model_path.read_text(encoding="utf8")).get(
+                "output_names", [None])[0]
+
+        check("fit_surrogate route E output_col selects a column of a generic table",
+              fit_e_multi_name.get("status") == "ok"
+              and selected_output(fit_e_multi_name) == "c"
+              and fit_e_multi_index.get("status") == "ok"
+              and selected_output(fit_e_multi_index) == "a"
+              and (fit_e_multi_name.get("metrics") or {}).get(
+                  "validation", {}).get("max_rel_l2", 1.0) <= 1e-8
+              and fit_e_multi_none.get("status") == "error"
+              and (fit_e_multi_none.get("details") or {}).get("output_columns")
+              == ["a", "b", "c"],
+              f"name={fit_e_multi_name.get('status')}/"
+              f"{selected_output(fit_e_multi_name)} "
+              f"index={fit_e_multi_index.get('status')}/"
+              f"{selected_output(fit_e_multi_index)} "
+              f"none={fit_e_multi_none.get('status')}")
     else:
         check("fit_surrogate route E quadratic + ONNX", None, "SMT not installed")
+        check("fit_surrogate route E on a Twin Builder response surface", None,
+              "SMT not installed")
+        check("fit_surrogate route E multi-output failure is structured", None,
+              "SMT not installed")
+        check("fit_surrogate route E output_col selects a column of a generic table",
+              None, "SMT not installed")
 
     canonical_keys = {"max_rel_l2", "mean_rel_l2", "max_abs"}
     canonical_results = {"A": fit_a, "C/arx": fit_arx}

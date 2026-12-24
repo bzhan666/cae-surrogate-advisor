@@ -17,7 +17,9 @@ try:
         Dataset,
         DatasetError,
         column_metrics,
+        official_comparison,
         parse_params,
+        snapshot_metrics,
         write_result,
     )
 except ImportError:
@@ -29,7 +31,9 @@ except ImportError:
         Dataset,
         DatasetError,
         column_metrics,
+        official_comparison,
         parse_params,
+        snapshot_metrics,
         write_result,
     )
 
@@ -69,7 +73,11 @@ def fit(dataset: Dataset, params: dict) -> dict:
         validation_design = np.column_stack(
             [np.ones(validation_inputs.shape[0]), z[:, active]]
         )
-        validation = column_metrics(validation_design @ coefficients, validation_outputs)
+        validation_prediction = validation_design @ coefficients
+        validation = column_metrics(validation_prediction, validation_outputs)
+        validation["per_snapshot"] = snapshot_metrics(
+            validation_prediction, validation_outputs, dataset.validation_indices
+        )
 
     unit = next((value for value in dataset.output_units if value), "")
     model = {
@@ -93,6 +101,9 @@ def fit(dataset: Dataset, params: dict) -> dict:
     }
     if validation is not None:
         model["validation"] = validation
+        model["official_comparison"] = official_comparison(
+            dataset.ports.get("official_rom"), validation
+        )
     arrays = {
         "B": np.asarray(coefficients, dtype=float),
         "mu_mean": np.asarray(mean, dtype=float),
@@ -124,6 +135,7 @@ def main() -> None:
             "fit_model": str(fit_json),
             "fit_npz": str(fit_npz),
             "validation": result["validation"],
+            "official_comparison": result["model"].get("official_comparison"),
             "train_metrics": result["model"]["train_metrics"],
         })
     print(f"Route A fit written to {fit_json}")

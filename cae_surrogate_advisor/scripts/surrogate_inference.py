@@ -278,14 +278,28 @@ def _predict_pod_rbf(
     weights = np.asarray(npz["weights"], dtype=float)
     basis = np.asarray(npz["basis"], dtype=float)
     pod_mean = np.asarray(npz["pod_mean"], dtype=float)
-    length_scale = float(model.get("length_scale", 1.0))
-    if not np.isfinite(length_scale) or length_scale <= 0.0:
-        raise ValueError("length_scale must be a positive number")
     distances = standardized[None, :] - centers
-    kernel = np.exp(
-        -np.sum(distances ** 2, axis=1) / (2.0 * length_scale ** 2)
-    )
-    field = pod_mean + basis @ (kernel @ weights)
+    squared = np.maximum(np.sum(distances ** 2, axis=1), 0.0)
+    # Packages written before the kernel was recorded are Gaussian.
+    kernel_name = str(model.get("kernel", "gaussian")).strip().lower()
+    if kernel_name == "thin_plate_spline":
+        coefficients = squared * np.log(np.sqrt(squared) + 1e-300)
+        coefficients = coefficients @ weights
+        poly_coefficients = (
+            np.asarray(npz["poly_coefficients"], dtype=float)
+            if "poly_coefficients" in npz.files else None
+        )
+        if poly_coefficients is not None:
+            design = np.concatenate(([1.0], standardized))
+            coefficients = coefficients + design @ poly_coefficients
+    elif kernel_name == "gaussian":
+        length_scale = float(model.get("length_scale", 1.0))
+        if not np.isfinite(length_scale) or length_scale <= 0.0:
+            raise ValueError("length_scale must be a positive number")
+        coefficients = np.exp(-squared / (2.0 * length_scale ** 2)) @ weights
+    else:
+        raise ValueError(f"unsupported pod_rbf kernel {kernel_name!r}")
+    field = pod_mean + basis @ coefficients
     names_out = list(
         model.get("output_names") or model.get("field_names") or ["field"]
     )

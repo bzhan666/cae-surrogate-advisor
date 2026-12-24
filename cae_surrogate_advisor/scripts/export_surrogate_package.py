@@ -203,11 +203,23 @@ def _export_lti(payload: dict, model_dir: Path) -> dict:
     detail = export_lti(payload, model_dir)
     (model_dir / "lti_model.npz").replace(model_dir / "selected_model.npz")
     state_space = np.load(model_dir / "selected_model.npz", allow_pickle=False)
+    # The package step is the identification grid: inference, the ONNX and
+    # the torch graphs all discretize A, B with it, so it must be recorded
+    # instead of silently falling back to 1 s.
+    steps = [
+        np.diff(np.asarray(row["time"], dtype=float))
+        for row in payload.get("channels", [])
+        if isinstance(row, dict) and len(row.get("time") or []) > 1
+    ]
+    sample_period = (
+        float(np.median(np.concatenate(steps))) if steps else None
+    )
     model = {
         "model_type": "continuous_lti_state_space",
         "input_names": payload.get("inputs", []),
         "output_names": payload.get("outputs", []),
         "state_names": [str(item) for item in state_space["states"].tolist()],
+        **({"sample_period": sample_period} if sample_period else {}),
         "deployment_formats": ["npz", "modelica"],
         "discretization": "exact zero-order hold via scipy.linalg.expm",
         "usage": (
@@ -256,6 +268,8 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
         "prediction": np.asarray(model["prediction"], dtype=float),
     }
     kernel_keys = []
+    kernel_time: np.ndarray | None = None
+    source_horizon_max = None
     if package_root:
         try:
             from .route_fits.fit_lpv import impulse_response, load_step
@@ -265,19 +279,47 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
                 load_step,
             )
 
-        for input_name in inputs:
-            for parameter in parameters:
-                raw_time, response = load_step(Path(package_root), input_name, float(parameter))
-                local_time = np.arange(raw_time[0], raw_time[-1] + dt / 2.0, dt)
-                local_response = np.column_stack([
-                    np.interp(local_time, raw_time, response[:, column])
-                    for column in range(len(outputs))
-                ])
-                key = f"kernel__{input_name}__{parameter:.16g}"
-                arrays[key] = impulse_response(local_time, local_response)
-                kernel_keys.append(key)
+        steps = {}
+        for parameter in parameters:
+            for input_name in inputs:
+                steps[(input_name, float(parameter))] = load_step(
+                    Path(package_root), input_name, float(parameter)
+                )
+        if steps:
+            # Twin Builder step files may have different horizons; one shared
+            # grid keeps every kernel the same length, which the inference
+            # contract (equal kernel horizons) requires.
+            t_start = max(float(raw_time[0]) for raw_time, _ in steps.values())
+            t_end = min(float(raw_time[-1]) for raw_time, _ in steps.values())
+            source_horizon_max = max(
+                float(raw_time[-1] - raw_time[0]) for raw_time, _ in steps.values()
+            )
+            if t_end - t_start < dt:
+                raise ValueError(
+                    "LPV step files share no common time horizon: "
+                    f"latest start {t_start:g}s, earliest end {t_end:g}s"
+                )
+            kernel_time = np.arange(t_start, t_end + dt / 2.0, dt)
+            for input_name in inputs:
+                for parameter in parameters:
+                    raw_time, response = steps[(input_name, float(parameter))]
+                    local_response = np.column_stack([
+                        np.interp(kernel_time, raw_time, response[:, column])
+                        for column in range(len(outputs))
+                    ])
+                    key = f"kernel__{input_name}__{parameter:.16g}"
+                    arrays[key] = impulse_response(kernel_time, local_response)
+                    kernel_keys.append(key)
     np.savez_compressed(model_dir / "selected_model.npz", **arrays)  # type: ignore[arg-type]
-    kernel_steps = max((len(arrays[key]) for key in kernel_keys), default=0)
+    kernel_steps = len(kernel_time) if kernel_time is not None else 0
+    kernel_time_range = None
+    kernel_truncated = False
+    if kernel_time is not None and kernel_steps:
+        kernel_time_range = [float(kernel_time[0]), float(kernel_time[-1])]
+        kernel_truncated = bool(
+            source_horizon_max is not None
+            and source_horizon_max > (kernel_time[-1] - kernel_time[0]) + dt / 2.0
+        )
     model_json = {
         "model_type": model_type,
         "input_names": inputs,
@@ -299,11 +341,16 @@ def _export_lpv(payload: dict, model_dir: Path, package_root: str | None) -> dic
             ),
             "kernel_dt": dt if kernel_keys else None,
             "kernel_steps": kernel_steps if kernel_keys else None,
+            "kernel_time_range": kernel_time_range,
+            "source_horizon_max_s": source_horizon_max,
+            "kernel_truncated_to_common_horizon": kernel_truncated,
             "note": (
                 "PCHIP parameter interpolation and schedule lookup are clamped to "
                 "the exported domain. Inference reports applicability.status="
                 "'out_of_domain' when a request leaves it; pass ood_policy='error' "
                 "to reject such requests."
+                " Kernels are resampled onto the horizon shared by every step "
+                "file; longer step files are truncated to it."
             ),
         },
         "usage": (
@@ -385,8 +432,9 @@ def _write_metadata(
         "result_payload": {
             key: payload[key] for key in (
                 "model_selection", "selected_deployable", "retained_channels",
-                "retained_relL2_max", "retained_relL2_mean", "n_snapshots",
-                "input_ranges", "output_ranges",
+                "retained_relL2_max", "retained_relL2_mean", "deployable_basis",
+                "deployable_threshold", "n_snapshots", "input_ranges",
+                "output_ranges",
             ) if key in payload
         },
     }
@@ -426,13 +474,35 @@ def _write_metadata(
     elif kind == "lti":
         metrics.update({
             key: payload.get(key) for key in (
-                "retained_channels", "retained_relL2_max", "retained_relL2_mean"
+                "retained_channels", "retained_relL2_max", "retained_relL2_mean",
+                "selected_deployable", "deployable_basis", "deployable_threshold",
             )
         })
     elif kind == "lpv":
         metrics["reference_comparison"] = payload.get("reference_comparison")
+        metrics.update({
+            key: payload.get(key) for key in (
+                "selected_deployable", "deployable_basis", "deployable_threshold",
+            )
+        })
+        lpv_model = payload.get("causal_lpv") or payload.get("state_space_lpv") or {}
+        per_output = (lpv_model.get("uncertainty") or {}).get("per_output") or {}
+        loo = [
+            item.get("max_relL2_delta")
+            for item in per_output.values()
+            if item.get("max_relL2_delta") is not None
+        ]
+        metrics["deployable_inside_training_range"] = lpv_model.get(
+            "deployable_inside_training_range"
+        )
+        metrics["leave_one_out_relL2_max"] = max(loo) if loo else None
+        metrics["leave_one_out_relL2_source"] = (
+            (lpv_model.get("uncertainty") or {}).get("source") if loo else None
+        )
     else:
         metrics.update(_validation_block(payload))
+        if payload.get("official_comparison") is not None:
+            metrics["official_comparison"] = payload["official_comparison"]
     _json(validation_dir / "metrics.json", metrics)
 
     reports = package_dir / "reports"
@@ -447,6 +517,20 @@ def _write_metadata(
         "- Intended use: offline surrogate inference from finished simulation data.",
         "- Out of scope: live data, state estimation, online calibration and drift monitoring.",
     ]
+    onnx_entry = (exports or {}).get("onnx") or {}
+    onnx_sampling = (onnx_entry.get("validation") or {}).get("sampling") or {}
+    onnx_dt = onnx_sampling.get("required_dt")
+    if onnx_sampling and onnx_entry.get("status") != "skipped":
+        if onnx_dt:
+            model_card.append(
+                f"- ONNX graph: resample requests to dt={onnx_dt:g} s before calling it; "
+                "`inference/predict.py` resamples request time itself, the ONNX graph does not."
+            )
+        else:
+            model_card.append(
+                "- ONNX graph: one row per discrete model step; "
+                "`inference/predict.py` is the reference for request time handling."
+            )
     (reports / "model_card.md").write_text("\n".join(model_card) + "\n", encoding="utf8")
     validation_report = [
         "# Validation Report", "",

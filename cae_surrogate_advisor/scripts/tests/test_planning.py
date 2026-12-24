@@ -122,6 +122,46 @@ def run(ctx):
           plan_scalar.get("route") == "E"
           and plan_scalar.get("intent_routing", {}).get("candidate_routes")
           == ["E", "B"])
+    plan_e_table = mcp_mod.plan_training(fx["response_surface"], route="E")
+    e_arguments = plan_e_table.get("commands", {}).get("mcp", {}).get("arguments", {})
+    table_rows = len(
+        (fx["response_surface"] / "inputs.dat")
+        .read_text(encoding="utf8").strip().splitlines()
+    ) - 1
+    check("mcp plan E on a multi-output table pre-selects output_col",
+          plan_e_table.get("route") == "E"
+          and e_arguments.get("params") == "output_col=mode1"
+          and plan_e_table.get("data", {}).get("output_columns")
+          == ["mode1", "mode2", "mode3"]
+          and plan_e_table.get("data", {}).get("fits_required") == 3
+          and plan_e_table.get("data", {}).get("n_train") == table_rows
+          and plan_e_table.get("data", {}).get("n_params") == 2
+          and plan_e_table.get("data", {}).get("data_sufficient_heuristic") is True
+          and "output_col" in plan_e_table["commands"]["mcp"].get("note", "")
+          and not any("thin data" in gap or "could not be established" in gap
+                      for gap in plan_e_table.get("gaps", [])),
+          json.dumps(plan_e_table.get("data", {}))[:200])
+    thin = work / "thin_surface"
+    thin.mkdir()
+    (thin / "inputs.dat").write_text(
+        "par1 ; par2\n"
+        + "\n".join(f"{i / 10} ; {((i * 3) % 7) / 10}" for i in range(8)) + "\n",
+        encoding="utf8")
+    (thin / "outputs.dat").write_text(
+        "y1 ; y2\n" + "\n".join(f"{i * i / 100} ; {-i / 10}" for i in range(8)) + "\n",
+        encoding="utf8")
+    (thin / "config.json").write_text(json.dumps({
+        "package_type": "response_surface", "data_root": str(thin),
+        "evaluation": "loo",
+    }), encoding="utf8")
+    plan_e_thin = mcp_mod.plan_training(str(thin), route="E")
+    check("mcp plan E thin data counts QP terms instead of parameters",
+          plan_e_thin.get("data", {}).get("data_sufficient_heuristic") is False
+          and plan_e_thin.get("data", {}).get("fits_required") == 2
+          and any("6 terms" in gap for gap in plan_e_thin.get("gaps", []))
+          and plan_e_thin.get("commands", {}).get("mcp", {}).get(
+              "arguments", {}).get("params") == "output_col=y1",
+          json.dumps(plan_e_thin.get("gaps", []))[:200])
     plan_assumed = mcp_mod.plan_training(series_dir, route="AUTO")
     check("mcp plan default intent is scalar and flagged assumed",
           plan_assumed.get("task_intent") == "scalar"

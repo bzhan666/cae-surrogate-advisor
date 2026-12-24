@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 from smoke_lib import (
@@ -9,6 +10,7 @@ from smoke_lib import (
     export_onnx,
     lpv_export_accepted,
     lpv_torch_accepted,
+    mcp_mod,
     np,
     onnx_accepted,
     surrogate_inf,
@@ -171,6 +173,19 @@ def run(ctx):
     check("LTI ONNX contract",
           onnx_accepted(lti_onnx) and bool(lti_onnx.get("sha256")),
           json.dumps(lti_onnx.get("validation", lti_onnx))[:400])
+    lti_model = json.loads(
+        (work / "export_lti/model/selected_model.json").read_text(encoding="utf-8-sig")
+    )
+    lti_sampling = (lti_onnx.get("validation") or {}).get("sampling") or {}
+    check("LTI ONNX declares the sampling its graph assumes",
+          isinstance(lti_model.get("sample_period"), float)
+          and lti_model["sample_period"] > 0.0
+          and lti_sampling.get("required_dt") == lti_model.get("sample_period")
+          and lti_sampling.get("time_input") is False
+          and lti_sampling.get("resampling") == "none"
+          and lti_sampling.get("off_grid_policy") == "resample_to_required_dt"
+          and "predict.py" in str(lti_sampling.get("reference", "")),
+          json.dumps(lti_sampling)[:300])
     lti_torch = lti_manifest.get("exports", {}).get("torch", {})
     check("LTI torch contract",
           torch_accepted(lti_torch),
@@ -252,6 +267,96 @@ def run(ctx):
           and not (work / "export_lpv" / "export_result.json").exists(),
           str(sorted(str(item.relative_to(work / "export_lpv"))
                      for item in (work / "export_lpv").rglob("__pycache__"))))
+    lpv_model = json.loads(
+        (work / "export_lpv/model/selected_model.json").read_text(encoding="utf-8-sig")
+    )
+    lpv_sampling = (lpv_onnx.get("validation") or {}).get("sampling") or {}
+    check("LPV ONNX declares the sampling its graph assumes",
+          lpv_sampling.get("required_dt")
+          == (lpv_model.get("domain_guard") or {}).get("kernel_dt")
+          and lpv_sampling.get("time_input") is False
+          and lpv_sampling.get("off_grid_policy") == "resample_to_required_dt",
+          json.dumps(lpv_sampling)[:300])
+    model_card = (work / "export_lpv/reports/model_card.md").read_text(encoding="utf8")
+    check("model card states the ONNX resampling requirement",
+          "ONNX graph: resample requests to dt=" in model_card
+          and "predict.py" in model_card
+          and "resamples request time itself" in model_card,
+          model_card[-400:])
+    # Twin Builder step files do not have to share one horizon; the exporter
+    # must truncate every kernel to the common one and say so.
+    mixed_root = work / "lpv_mixed_horizon"
+    shutil.copytree(fx["lpv_thermal"], mixed_root)
+    short_step = mixed_root / "heat_b_1LPM.txt"
+    kept = []
+    for line in short_step.read_text(encoding="utf8").splitlines():
+        text = line.strip()
+        if text and not text.startswith("//") and float(text.split()[1]) <= 2.0 + 1e-9:
+            kept.append(text)
+    short_step.write_text("//TimeStep flowtime out_temp\n" + "\n".join(kept) + "\n",
+                          encoding="utf8")
+    mixed_export = mcp_mod.export_surrogate(
+        result=str(lpv_run["result_path"]),
+        output=str(work / "export_lpv_mixed"),
+        package_root=str(mixed_root),
+        export_formats="onnx",
+    )
+    mixed_dir = work / "export_lpv_mixed"
+    mixed_model_path = mixed_dir / "model/selected_model.json"
+    mixed_model = (json.loads(mixed_model_path.read_text(encoding="utf-8-sig"))
+                   if mixed_model_path.is_file() else {})
+    kernel_lengths = {}
+    mixed_npz_path = mixed_dir / "model/selected_model.npz"
+    if mixed_npz_path.is_file():
+        with np.load(mixed_npz_path) as mixed_npz:
+            kernel_lengths = {
+                key: int(mixed_npz[key].shape[0])
+                for key in mixed_npz.files if key.startswith("kernel__")
+            }
+    mixed_guard = mixed_model.get("domain_guard") or {}
+    check("LPV export truncates kernels to the shared step horizon",
+          mixed_export.get("returncode") == 0
+          and mixed_guard.get("kernel_truncated_to_common_horizon") is True
+          and len(set(kernel_lengths.values())) == 1
+          and len(kernel_lengths) == 10
+          and abs(float(mixed_guard.get("kernel_time_range", [0, 0])[-1]) - 2.0) < 1e-9
+          and lpv_export_accepted(mixed_export.get("exports", {}).get("onnx", {})),
+          json.dumps({
+              "returncode": mixed_export.get("returncode"),
+              "guard": mixed_guard,
+              "lengths": sorted(set(kernel_lengths.values())),
+              "n_kernels": len(kernel_lengths),
+          })[:400])
+    # "<input>_<p>*.txt" must not let p=1 pick up the p=1.5 step file.
+    from route_fits.fit_lpv import load_step
+    step_root = work / "lpv_step_lookup"
+    step_root.mkdir(parents=True, exist_ok=True)
+    (step_root / "h_1LPM.txt").write_text(
+        "//TimeStep flowtime out\n0 0 10\n1 1 11\n", encoding="utf8")
+    (step_root / "h_1.5LPM.txt").write_text(
+        "//TimeStep flowtime out\n0 0 20\n1 1 21\n", encoding="utf8")
+    lookup_error = ""
+    lookup_values = {}
+    try:
+        for step_parameter in (1.0, 1.5):
+            _, lookup_response = load_step(step_root, "h", step_parameter)
+            lookup_values[step_parameter] = float(lookup_response[0, 0])
+    except Exception as exc:
+        lookup_error = str(exc)
+    (step_root / "h_01LPM.txt").write_text(
+        "//TimeStep flowtime out\n0 0 30\n1 1 31\n", encoding="utf8")
+    try:
+        load_step(step_root, "h", 1.0)
+        ambiguous_error = ""
+    except ValueError as exc:
+        ambiguous_error = str(exc)
+    check("LPV step lookup matches the parameter exactly",
+          lookup_values == {1.0: 10.0, 1.5: 20.0}
+          and not lookup_error
+          and "ambiguous step responses" in ambiguous_error
+          and "h_01LPM.txt" in ambiguous_error,
+          json.dumps({"values": lookup_values, "error": lookup_error,
+                      "ambiguous": ambiguous_error[:160]}))
 
     rc, out = run([
         run_rom, "--root", str(fx["lpv_coarse"]), "--package-type", "lpv",

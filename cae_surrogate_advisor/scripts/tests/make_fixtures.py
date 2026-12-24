@@ -349,6 +349,8 @@ def build_static_rom(root, n=20, n_points=12, seed=8):
         "sbrelErr": 1e-13,
         "sbMaxAbsErr": 1e-14,
         "svdLearnSnapshots": list(range(0, n, 2)),
+        # vendor per-snapshot errors on the held-out half (odd indices)
+        "errorsmap": {str(i): [1e-13] for i in range(1, n, 2)},
     }).encode("utf8") + b"\x00\x01\x02\x03"
     rom_prefix = np.asarray([1, len(rom_hdr)], dtype="<u4").tobytes()
     (root / "roms" / "myROM.rom").write_bytes(rom_prefix + rom_hdr)

@@ -48,7 +48,6 @@ Notes on the table:
 - A Static ROM package that is NOT_LINEAR is still a Static ROM package; the
   official non-linear Static ROM is POD plus a response surface, which is
   Route B, not an affine fit.
-- Recorded open-source fits on the real workshop data (see CHANGELOG,
   v0.5/v0.9 and the Dynamic ROM entries): WS12.1 max test relL2 `1.151e-14`
   (LOO `1.380e-14`); WS12.2 affine test relL2 `7.115e-02` with 99.9% energy
   in 3-5 modes; WS12.3 affine LOO relL2 `2.106e+01` with 99.67% in one mode;
@@ -56,6 +55,37 @@ Notes on the table:
   `mode3=1.065e+00`; WS13.3 NARX max relL2 `7.85e-04`; WS11.1 LTI 6/6
   channels, max relL2 `6.64e-04`; WS11.2 LPV rolled the official 6001-step
   flow schedule.
+
+## Recorded open-source fits (v0.26.1, real workshop data)
+
+Every case was re-run through the route above (`fit_surrogate` plus the
+portable export; Twin Builder is not called). "Ours" is the open-source
+relL2. The official column quotes the workbook's own error report where the
+package ships one; `validation/metrics.json` records that `relErr` and relL2
+are not metrically equivalent.
+
+| Case | Route | Open-source result | Official comparison |
+|---|---|---|---|
+| WS12.1 | A | max test relL2 `1.151e-14` over 15 snapshots | `compared`: vendor `relErr` max `2.925e-12`, ours max `1.151e-14` |
+| WS12.2 | B | POD rank 4, thin-plate-spline kernel (cond `3.3e2`), ONNX roundtrip `1.52e-6` | `compared`: ours max `5.98e-2`, vendor `relErr` max `5.26e-1` over 9 snapshots |
+| WS12.3 | B | POD rank 2, thin-plate-spline kernel (cond `1.08e4`), ONNX roundtrip `1.02e-5` | `no_vendor_baseline` (the package ships no `.rom`) |
+| WS12.4 | E | per `output_col`: `mode1=1.28e-3`, `mode2=1.36e-3`, `mode3=6.15e-1` | `no_vendor_baseline` |
+| WS13.3 | C | NARX `max_rel_l2=9.36e-3`, deployable | `no_vendor_baseline` (dynamic package) |
+| WS11.1 | C | LTI 4 retained channels, max `1.455e-4`, `sample_period=1.0 s`, ONNX roundtrip `7.95e-8` | `compared`: retained/official fit-error ratios `0.268`, `1.00003`, `0.114`, `1.0000017` |
+| WS11.2 | C | LPV (state-space + causal), schedule inside the sampled range, kernels truncated to the shared 300 s (6001 steps), ONNX roundtrip `5.55e-8` | `no_vendor_baseline`; `deployable_basis=training_range_only` |
+
+Notes:
+
+- WS12.2 / WS12.3 were reported with an affine fit before v0.26.0, when the
+  recommendation was wrong. The Route B numbers above replace them.
+- WS11.2 ships no output map, so nothing compares its prediction with the
+  workbook. `deployable_basis` therefore says `training_range_only`; the
+  state-space fit metric against the 132 step-response channels
+  (`relL2_max=1.58e-1`) and the leave-one-scheduling-point-out probe
+  (`11.75`, a PCHIP smoothness measure) are reported, not hidden, and the
+  probe does not gate deployability.
+- WS13.3 was run with the default NARX settings; the earlier `7.85e-4` came
+  from a different memory/degree setting, so the two are not comparable.
 
 ## Knowledge map, section 12
 

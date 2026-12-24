@@ -40,12 +40,13 @@ _REQUIRED = {
 
 _OPTIONAL = {
     "dmd_operator": ("B",),
+    "pod_rbf": ("poly_coefficients",),
 }
 
 _SHAPE_RULES = {
     "pod_rbf": {
         "basis": 2, "pod_mean": 1, "centers": 2, "weights": 2,
-        "mu_mean": 1, "mu_std": 1,
+        "mu_mean": 1, "mu_std": 1, "poly_coefficients": 2,
     },
     "dmd_operator": {
         "A_tilde": 2, "modes": 2, "eigvals": 1, "B": 2,
@@ -91,6 +92,17 @@ def _validate_shapes(model_type: str, arrays: dict[str, np.ndarray]) -> None:
             raise FitResultError("mu_std must match mu_mean")
         if not np.all(arrays["mu_std"] > 0.0):
             raise FitResultError("mu_std must be strictly positive")
+        poly = arrays.get("poly_coefficients")
+        if poly is not None:
+            if poly.shape[1] != basis.shape[1]:
+                raise FitResultError(
+                    "poly_coefficients columns must match basis columns"
+                )
+            if poly.shape[0] not in (1, 1 + centers.shape[1]):
+                raise FitResultError(
+                    "poly_coefficients rows must be 1 (constant tail) or "
+                    "1 + input count (linear tail)"
+                )
     elif model_type == "dmd_operator":
         a_tilde, modes, eigvals = (
             arrays["A_tilde"], arrays["modes"], arrays["eigvals"]

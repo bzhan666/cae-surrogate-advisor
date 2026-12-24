@@ -50,6 +50,26 @@ def output_names(model: dict) -> list[str]:
     )
 
 
+def graph_output_names(model: dict) -> list[str]:
+    """ONNX value names are unique graph-wide.
+
+    TDVF step packages name an output after its input (``IGBT`` feeds
+    ``IGBT``), which the checker rejects as an SSA violation.  Only the
+    colliding graph outputs get a suffix; ``output_names`` stays the
+    contract and the order is preserved.
+    """
+    used = set(model.get("input_names") or [])
+    names: list[str] = []
+    for name in output_names(model):
+        candidate, index = name, 1
+        while candidate in used:
+            candidate = f"{name}__out{index}"
+            index += 1
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
 def input_ranges(model: dict, names: list[str]) -> dict:
     ranges = model.get("input_ranges") or {}
     return {
@@ -100,7 +120,7 @@ def probe_requests(model: dict, npz: np.lib.npyio.NpzFile) -> list[dict]:
             request["schedule_time"] = request["time"]
             request["schedule_value"] = [schedule_value] * n_steps
         elif model_type == "continuous_lti_state_space":
-            dt = float(model.get("sample_period", 1.0))
+            dt = float(model.get("sample_period") or 1.0)
             request["time"] = (np.arange(n_steps) * dt).tolist()
         elif model_type == "dmd_operator":
             order = int(np.asarray(npz["A_tilde"]).shape[0])

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sys
 
 from smoke_lib import (
@@ -218,6 +219,17 @@ def run(ctx):
           mcp_scalar_csv.get("kind") == "simcenter_scalar_table"
           and mcp_scalar_csv.get("tables", [{}])[0].get("n_rows") == 60
           and mcp_scalar_csv.get("tables", [{}])[0].get("n_columns") == 5)
+    # Workshop roots (``Module 12 - Static ROM/WS12.1``) place the package
+    # one level below the directory the user passes in.
+    ws_root = work / "ws_depth1_root"
+    shutil.copytree(fx["static_rom"], ws_root / "WS12.1", dirs_exist_ok=True)
+    ws_g0 = mcp_mod.g0_audit(str(ws_root), response_format="report")
+    check("mcp g0 audits a workshop root above the package",
+          ws_g0.get("kind") == "twin_builder_static_package"
+          and ws_g0.get("returncode") == 0
+          and "Static ROM package" in str(ws_g0.get("report", "")),
+          json.dumps({key: ws_g0.get(key) for key in ("kind", "returncode")})
+          + str(ws_g0.get("report", ""))[-300:])
     rc, out = run([scal, "--config", str(fx["scalar_csv_id"] / "config.json")])
     check("scalar CSV drops leading id column",
           rc == 0 and "EXACT affine/linear map" in out

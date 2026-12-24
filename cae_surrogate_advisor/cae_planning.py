@@ -77,6 +77,32 @@ def resolve_path(base: Path, value: str) -> Path:
     return path.resolve() if path.is_absolute() else (base / path).resolve()
 
 
+def _load_scalar_table(cfg_path: Path, cfg: dict):
+    """Load a named scalar snapshot table with the fitters' own loader.
+
+    Returns ``None`` for anything that is not readable as a snapshot table
+    of named scalar outputs (fields, trajectories, broken layouts).
+    """
+    from .scripts.route_fits._dataset import Dataset
+
+    try:
+        dataset = Dataset.load(resolve_data_root(cfg_path, cfg), {})
+    except Exception:
+        return None
+    if dataset.layout != "snapshot" or dataset.n_points != 1:
+        return None
+    return dataset
+
+
+def output_column_names(cfg_path: Path, cfg: dict) -> list[str] | None:
+    """Named scalar output columns of a table (Route E fits one per call)."""
+    table = _load_scalar_table(cfg_path, cfg)
+    if table is None:
+        return None
+    names = [str(name) for name in table.output_names]
+    return names or None
+
+
 def count_numeric_rows(path: Path) -> int | None:
     if not path.exists() or not path.is_file():
         return None
@@ -155,6 +181,22 @@ def count_training_samples(cfg_path: Path, cfg: dict) -> dict:
                 "order": ev.get("order"),
                 "inputs": ev.get("inputs"),
                 "outputs": ev.get("outputs"),
+            }
+        if kind == "twin_builder_response_surface":
+            table = _load_scalar_table(cfg_path, cfg)
+            if table is None:
+                return {
+                    "n_train": None, "n_test": None,
+                    "source": "response surface (table could not be read)",
+                }
+            total: int | None = int(table.inputs.shape[0]) + (
+                int(table.validation_inputs.shape[0])
+                if table.validation_inputs is not None else 0
+            )
+            return {
+                "n_train": total,
+                "n_test": None,
+                "source": "response surface (LOO over all design points)",
             }
         return {"n_train": None, "n_test": None, "source": "unknown directory layout"}
     if pkg == "response_surface":
@@ -344,6 +386,9 @@ def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
         kind, evidence = detect(cfg_path)
         if kind == "state_space_lti":
             return evidence.get("inputs")
+        if kind == "twin_builder_response_surface":
+            table = _load_scalar_table(cfg_path, cfg)
+            return int(table.inputs.shape[1]) if table is not None else None
         return _directory_parameter_count(cfg_path)
     if cfg_path.is_file() and cfg_path.suffix.lower() in (".mat", ".red"):
         kind, evidence = detect(cfg_path)
@@ -881,7 +926,18 @@ def plan_training_impl(
         if n_train is not None and n_params not in (None, 0)
         else None
     )
-    data_sufficient = None if route == "A" or ratio is None else ratio >= 10
+    # Route E fits a quadratic polynomial: 1 + d + d(d+1)/2 SMT QP terms.
+    # Two samples per term is the meaningful sufficiency test there; the
+    # generic >= 10 samples per parameter heuristic stays for the rest.
+    n_terms = 1 + n_params + n_params * (n_params + 1) // 2 if n_params else None
+    if route == "E" and n_train is not None and n_terms:
+        data_sufficient = n_train >= 2 * n_terms
+    else:
+        data_sufficient = None if route == "A" or ratio is None else ratio >= 10
+    output_columns = output_column_names(cfg_path, cfg) if route == "E" else None
+    fits_required = (
+        len(output_columns) if output_columns and len(output_columns) > 1 else None
+    )
 
     if route == "D":
         goal_guidance = {
@@ -923,6 +979,14 @@ def plan_training_impl(
                 "loaders/twin_builder_exports.py converts producer exports"
             ),
         }
+        if route == "E" and output_columns and fits_required:
+            commands["mcp"]["arguments"]["params"] = f"output_col={output_columns[0]}"
+            commands["mcp"]["note"] = (
+                f"the table has {fits_required} output columns "
+                f"({', '.join(output_columns)}); Route E fits one scalar "
+                "response surface per call - pass params "
+                "output_col=<name or 0-based index> and call once per column"
+            )
     elif route == "D":
         data_root = str(resolve_data_root(cfg_path, cfg))
         docker_image = ROUTE_LIBRARIES_DETAIL[route].get(
@@ -1016,11 +1080,19 @@ def plan_training_impl(
     if n_params is None and route != "F":
         gaps.append("input-parameter dimension could not be established")
     if data_sufficient is False:
-        gaps.append(
-            f"thin data: {n_train} samples for {n_params} parameters "
-            f"({ratio} per parameter); the heuristic wants >= 10 - reduce "
-            "inputs, add cases or expect overfitting"
-        )
+        if route == "E" and n_terms:
+            gaps.append(
+                f"thin data: {n_train} samples for a quadratic response "
+                f"surface in {n_params} inputs ({n_terms} terms); the "
+                "heuristic wants >= 2 samples per term - add design points "
+                "or expect overfitting"
+            )
+        else:
+            gaps.append(
+                f"thin data: {n_train} samples for {n_params} parameters "
+                f"({ratio} per parameter); the heuristic wants >= 10 - reduce "
+                "inputs, add cases or expect overfitting"
+            )
     if route == "D" and not (entrypoint_path and entrypoint_path.exists()):
         gaps.append(
             "no training entrypoint was provided or it does not exist; "
@@ -1088,6 +1160,8 @@ def plan_training_impl(
             "n_params": n_params,
             "samples_per_parameter": ratio,
             "data_sufficient_heuristic": data_sufficient,
+            **({"output_columns": output_columns} if output_columns else {}),
+            **({"fits_required": fits_required} if fits_required else {}),
         },
         "loss_design": loss_design(route, goal),
         "normalization": (

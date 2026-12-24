@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -27,10 +29,26 @@ except ImportError:
     from fit_lti_state_space import fit_channel  # type: ignore[no-redef]
 
 
+_PARAMETER_PREFIX = re.compile(r"^([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)")
+
+
 def load_step(root: Path, input_name: str, parameter: float) -> tuple[np.ndarray, np.ndarray]:
-    matches = list(root.glob(f"{input_name}_{parameter:g}*.txt"))
+    # "<input>_<p:g>*.txt" also accepts 1.5 for p=1 and 2.5 for p=2, and the
+    # glob order is filesystem dependent, so parse the parameter from the name.
+    prefix = f"{input_name}_"
+    matches = []
+    for candidate in root.glob(f"{prefix}*.txt"):
+        match = _PARAMETER_PREFIX.match(candidate.name[len(prefix):])
+        if match and math.isclose(float(match.group(1)), float(parameter),
+                                  rel_tol=1e-9, abs_tol=1e-12):
+            matches.append(candidate)
     if not matches:
         raise FileNotFoundError(f"step response for {input_name}, p={parameter}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"ambiguous step responses for {input_name}, p={parameter}: "
+            + ", ".join(sorted(item.name for item in matches))
+        )
     rows = []
     for line in matches[0].read_text(errors="replace").splitlines():
         text = line.strip()
@@ -210,6 +228,42 @@ def attach_lpv_uncertainty(result: dict, root: Path, amplitudes: list[float]) ->
     return result
 
 
+def attach_lpv_deployability(result: dict, threshold: float) -> dict:
+    """Decide deployability from the schedule guard and the reference run.
+
+    The leave-one-scheduling-point-out score is a smoothness probe of the
+    PCHIP kernel, not an error against the vendor truth, so it is reported but
+    never gates deployability.
+    """
+    if not np.isfinite(threshold) or threshold <= 0.0:
+        raise ValueError("deployable_rel_l2 must be a finite positive number")
+    models = [
+        model
+        for name in ("state_space_lpv", "causal_lpv")
+        if isinstance((model := result.get(name)), dict)
+    ]
+    inside = bool(models) and all(
+        model.get("deployable_inside_training_range") for model in models
+    )
+    reference = result.get("reference_comparison") or {}
+    reference_errors = [
+        float(metrics["relL2_absolute"])
+        for method in reference.values()
+        for metrics in method.values()
+        if metrics.get("relL2_absolute") is not None
+    ]
+    if reference_errors:
+        basis = "training_range+reference_comparison"
+        deployable = inside and max(reference_errors) <= threshold
+    else:
+        basis = "training_range_only"
+        deployable = inside
+    result["selected_deployable"] = bool(deployable)
+    result["deployable_threshold"] = float(threshold)
+    result["deployable_basis"] = basis
+    return result
+
+
 def fit_local_state_space(root: Path, parameters: np.ndarray,
                           inputs: list[str], outputs: list[str]) -> dict:
     """Identify a diagonal continuous state-space realization at each p."""
@@ -346,6 +400,8 @@ def main() -> None:
     ap.add_argument("--method", choices=("state_space", "causal", "both"), default="both")
     ap.add_argument("--reference-map",
                     help="comma-separated AEDT dataset:output pairs for comparison")
+    ap.add_argument("--deployable-rel-l2", type=float, default=0.05,
+                    help="reference relL2_absolute must not exceed this to be deployable")
     ap.add_argument("--out", required=True, type=Path)
     args = ap.parse_args()
     try:
@@ -402,6 +458,7 @@ def main() -> None:
                 }
             comparison[method] = method_metrics
         result["reference_comparison"] = comparison
+    result = attach_lpv_deployability(result, args.deployable_rel_l2)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     write_result(args.out, result)
     primary = result.get("state_space_lpv") or result.get("causal_lpv") or {}
@@ -414,6 +471,19 @@ def main() -> None:
     }
     if result.get("reference_comparison"):
         compact["reference_comparison"] = result["reference_comparison"]
+    compact.update({
+        "selected_deployable": result["selected_deployable"],
+        "deployable_basis": result["deployable_basis"],
+        "deployable_threshold": result["deployable_threshold"],
+    })
+    loo = [
+        item.get("max_relL2_delta")
+        for model in (result.get("state_space_lpv"), result.get("causal_lpv"))
+        if model
+        for item in ((model.get("uncertainty") or {}).get("per_output") or {}).values()
+        if item.get("max_relL2_delta") is not None
+    ]
+    compact["leave_one_out_relL2_max"] = max(loo) if loo else None
     print(json.dumps(compact, allow_nan=False))
 
 

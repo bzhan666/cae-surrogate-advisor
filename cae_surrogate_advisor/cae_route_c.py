@@ -54,6 +54,11 @@ def route_c_args(params: dict) -> list[str]:
             if not math.isfinite(magnitude) or magnitude < 0:
                 raise ValueError(f"{key} must be a finite non-negative number")
             args.extend([flag, repr(magnitude)])
+        elif key == "deployable_rel_l2":
+            threshold = float_param(params, key, -1.0)
+            if not math.isfinite(threshold) or threshold <= 0:
+                raise ValueError("deployable_rel_l2 must be a finite positive number")
+            args.extend([flag, repr(threshold)])
         elif key == "amplitudes":
             args.extend([flag, validate_amplitudes(str(params[key]))])
         elif key == "model_selection":
@@ -71,6 +76,28 @@ def route_c_args(params: dict) -> list[str]:
     return args
 
 
+def _lpv_hint(source: Path) -> dict:
+    """Best-effort list of project files and schedule datasets for LPV."""
+    aedt_files = sorted({
+        path.resolve()
+        for path in (source, *source.glob("*"), *source.glob("*/*"))
+        if path.is_file() and path.suffix.lower() == ".aedt"
+        and path.stat().st_size <= 64 * 1024 * 1024
+    })
+    datasets: dict[str, list[str]] = {}
+    for path in aedt_files[:4]:
+        try:
+            from .scripts.loaders.twin_builder_exports import read_datasets
+
+            datasets[str(path)] = sorted(read_datasets(path))
+        except Exception as exc:  # the hint must never mask the real error
+            datasets[str(path)] = [f"<unreadable: {exc}>"]
+    return {
+        "aedt_files": [str(path) for path in aedt_files],
+        "schedule_datasets": datasets,
+    }
+
+
 def run_route_c(
     source: Path,
     method: str,
@@ -81,6 +108,25 @@ def run_route_c(
     timeout: int,
 ) -> dict:
     """Run the Dynamic/LTI/LPV baseline through run_rom_case.py."""
+    if method == "lpv":
+        missing_parameters = [
+            key for key in ("aedt_file", "schedule_dataset")
+            if not str(params.get(key, "")).strip()
+        ]
+        if missing_parameters:
+            return cae_runtime.cae_runtime_validation_error(
+                "Route C/LPV needs "
+                + " and ".join(f"{key}=..." for key in missing_parameters)
+                + " (params: aedt_file=<project.aedt>;"
+                  "schedule_dataset=<ProjectDataset name>;"
+                  "amplitudes=<comma list>;lpv_method=state_space|causal|both)",
+                missing_parameters=missing_parameters,
+                next_step=(
+                    "pass the Twin Builder project file and the schedule "
+                    "dataset name listed in schedule_datasets"
+                ),
+                **_lpv_hint(source),
+            )
     out_path = fit_dir / "route_c_result.json"
     args = [
         sys.executable, str(scripts_dir() / "run_rom_case.py"),
@@ -96,6 +142,10 @@ def run_route_c(
         args, timeout=2 * timeout + 60,
     )
     run_payload = read_result_if_exists(out_path.with_suffix(".run.json"))
+    execution = run_payload.get("execution") or {}
+    # run_rom_case.py always exits 0 so that its JSON summary reaches the
+    # caller; the fitter's own status lives in the structured result.
+    script_returncode = execution.get("returncode")
     export_payload = run_payload.get("export") or {}
     manifest_payload = read_result_if_exists(
         package_dir / "metadata" / "manifest.json"
@@ -107,10 +157,20 @@ def run_route_c(
     missing = [row for row in comparison if row.get("status") != "compared"]
     metrics_payload = read_json_if_exists(package_dir / "validation" / "metrics.json")
     detail = manifest_payload.get("model_detail") or {}
-    status = "ok" if returncode == 0 else "error"
-    if returncode == 0 and metrics_payload.get("selected_deployable") is False:
+    failed = returncode != 0 or script_returncode not in (None, 0)
+    status = "error" if failed else "ok"
+    if not failed and metrics_payload.get("selected_deployable") is False:
         status = "not_deployable"
     diagnostic = combine_output(stdout, stderr)
+    official_status = (
+        str(run_payload.get("official_comparison_status") or "missing")
+        if run_payload.get("package_type") == "lti"
+        else (
+            "compared" if compared
+            else "missing" if validation
+            else "no_vendor_baseline"
+        )
+    )
     result: dict[str, Any] = {
         "route": "C",
         "method": method,
@@ -120,22 +180,28 @@ def run_route_c(
         "package_dir": str(package_dir) if package_dir.is_dir() else None,
         "exported": export_payload.get("returncode") == 0 and exported(exports),
         "deployable": metrics_payload.get("selected_deployable"),
+        "deployable_basis": metrics_payload.get("deployable_basis"),
         "metrics": {
             "validation": validation,
-            "official_comparison_status": (
-                "compared" if compared
-                else "missing" if validation
-                else "no_vendor_baseline"
-            ),
+            "official_comparison_status": official_status,
             "official_comparison_count": len(compared),
             "official_comparison_missing": len(missing),
         },
         "exports": exports,
-        "returncode": returncode,
+        "returncode": script_returncode if isinstance(script_returncode, int) else returncode,
         "report_tail": diagnostic[-4000:],
     }
+    if metrics_payload.get("deployable_basis") == "training_range_only":
+        result["warnings"] = [(
+            "no vendor reference was supplied: deployable only certifies that "
+            "the schedule stays inside the sampled parameter range; "
+            "interpolation accuracy is unverified (pass reference_map)"
+        )]
     if status == "error":
-        missing = cae_runtime.missing_from_diagnostic(diagnostic)
+        fitter_tail = str(execution.get("report_tail") or "").strip()
+        if fitter_tail:
+            result["report_tail"] = fitter_tail[-4000:] + "\n" + result["report_tail"]
+        missing = cae_runtime.missing_from_diagnostic(result["report_tail"])
         if missing:
             result["error"] = "missing required libraries for this route"
             result["missing_libraries"] = missing
@@ -143,4 +209,9 @@ def run_route_c(
                 cae_runtime.LIBRARY_SPECS[name]["install"]
                 for name in missing if name in cae_runtime.LIBRARY_SPECS
             ]
+        else:
+            result["error"] = (
+                f"Route C/{method} failed with return code "
+                f"{result['returncode']}; see error_tail"
+            )
     return result

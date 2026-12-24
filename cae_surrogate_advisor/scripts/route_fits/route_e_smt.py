@@ -58,7 +58,19 @@ def fit(dataset: Dataset, params: dict) -> dict:
     x = np.asarray(dataset.inputs, dtype=float)
     y = np.asarray(dataset.outputs, dtype=float)
     if y.shape[1] != 1:
-        raise DatasetError("Route E exports one scalar output per sample")
+        names = [str(name) for name in dataset.output_names]
+        raise DatasetError(
+            f"Route E exports one scalar output per sample; this table has "
+            f"{y.shape[1]} ({', '.join(names)}); pass "
+            "output_col=<name or 0-based index>",
+            details={
+                "required_parameter": "output_col",
+                "reason": "multi_output_table",
+                "output_columns": names,
+                "fits_required": len(names),
+                "example": {"params": f"output_col={names[0] if names else 0}"},
+            },
+        )
     n_samples, n_inputs = x.shape
     std = x.std(axis=0)
     tolerance = float(params.get("active_tolerance", 1e-12))
@@ -167,9 +179,19 @@ def main() -> None:
     parser.add_argument("--params", default="")
     parser.add_argument("--json-out", type=Path)
     args = parser.parse_args()
-    params = parse_params(args.params)
-    dataset = Dataset.load(args.data_dir)
-    result = fit(dataset, params)
+    try:
+        params = parse_params(args.params)
+        dataset = Dataset.load(args.data_dir, params)
+        result = fit(dataset, params)
+    except ValueError as exc:
+        if args.json_out:
+            # Structured failure for the MCP layer; the traceback still
+            # reaches stderr and the exit code stays non-zero.
+            failure: dict = {"status": "error", "route": "E", "error": str(exc)}
+            if isinstance(exc, DatasetError) and exc.details:
+                failure["details"] = exc.details
+            write_result(args.json_out, failure)
+        raise
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     fit_json = output_dir / "fit_model.json"

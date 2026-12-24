@@ -56,6 +56,12 @@ follow one layout:
 layout. Route F takes a state-space input instead of a dataset directory
 (see below); Route D runs through the explicit job flow below.
 
+Route E fits one scalar column per call. On a table with several output
+columns (`outputs.dat` / `outputs.csv`), pass
+`params="output_col=<name or 0-based index>"` and call once per column; without
+it the call fails with `details.output_columns`, `fits_required` and an
+example. `plan_training(route="E")` pre-fills the first column.
+
 ## Route D jobs
 
 Route D is the only route that starts a training process, and only when the
