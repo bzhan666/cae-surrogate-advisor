@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -45,20 +46,43 @@ def run(ctx):
     if fx.get("tfrecord") is None:
         print("SKIP  tfrecord adapter (tensorflow not installed)", flush=True)
     else:
+        tfrecord = fx["tfrecord"]
         rc, out = run([fmt, "--file", str(fx["tfrecord"] / "train.tfrecord"),
                        "--max-records", "1"])
         check("tfrecord adapter", rc == 0 and "TFRecord:" in out
               and "velocity:" in out and "pressure:" in out)
-        kind, evidence = mcp_mod._detect(fx["tfrecord"] / "train.tfrecord")
-        check("mcp tfrecord dispatch",
-              kind == "format_adapter" and evidence["format"] == "tfrecord")
-        mcp_tfrecord = mcp_mod.g0_audit(str(fx["tfrecord"] / "train.tfrecord"))
+        # meta.json beside the shards marks a MeshGraphNet dataset (Route D).
+        kind, evidence = mcp_mod._detect(tfrecord / "train.tfrecord")
+        kind_dir, _ = mcp_mod._detect(tfrecord)
+        check("mcp tfrecord dataset dispatch (shard + directory)",
+              kind == "tfrecord_mgn_dataset"
+              and kind_dir == "tfrecord_mgn_dataset"
+              and evidence["n_tfrecords"] >= 1
+              and evidence["file"].endswith("train.tfrecord"))
+        mcp_tfrecord = mcp_mod.g0_audit(str(tfrecord / "train.tfrecord"))
         check("mcp tfrecord g0 chain",
-              mcp_tfrecord["returncode"] == 0
+              mcp_tfrecord.get("kind") == "tfrecord_mgn_dataset"
+              and mcp_tfrecord.get("recommended_route") == "D"
+              and mcp_tfrecord["returncode"] == 0
+              and bool(mcp_tfrecord.get("fields"))
               and "report_head" not in mcp_tfrecord)
+        # Without meta.json the shard is only a format conversion.
+        bare = work / "bare_tfrecord"
+        bare.mkdir()
+        shutil.copyfile(tfrecord / "train.tfrecord", bare / "train.tfrecord")
+        kind_bare, ev_bare = mcp_mod._detect(bare / "train.tfrecord")
+        mcp_bare = mcp_mod.g0_audit(str(bare / "train.tfrecord"))
+        # The record decoder needs meta.json (mesh size, field names), so the
+        # audit must say so instead of pretending the shard is model-ready.
+        check("mcp tfrecord without meta.json stays a format adapter",
+              kind_bare == "format_adapter" and ev_bare["format"] == "tfrecord"
+              and mcp_bare.get("kind") == "format_adapter"
+              and mcp_bare["returncode"] != 0
+              and "meta.json" in mcp_bare.get("report_head", "")
+              and mcp_bare.get("next_step") == "resolve the format adapter error first")
         converted = work / "mcp_tfrecord.npz"
         mcp_convert = mcp_mod.convert_format(
-            str(fx["tfrecord"] / "train.tfrecord"),
+            str(tfrecord / "train.tfrecord"),
             output=str(converted),
         )
         check("mcp format conversion",

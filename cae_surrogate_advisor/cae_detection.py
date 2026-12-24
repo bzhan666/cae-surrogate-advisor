@@ -37,11 +37,25 @@ KIND_ROUTE_TABLE = {
     },
     "mesh_dataset_split_dirs": {
         "routes": ["B", "D"],
-        "reason": "mesh dataset with train/test splits; POD+regression or neural operator",
+        "reason": (
+            "mesh dataset with train/test splits (geometry-varying); Route B "
+            "baseline after the G1 verdict, Route D hand-off for "
+            "geometry-varying fields"
+        ),
+    },
+    "mesh_dataset_manifest": {
+        "routes": ["A", "B", "D"],
+        "reason": (
+            "fixed-mesh parametric field dataset (manifest + samples); "
+            "EXACT -> A, NOT_LINEAR low-rank -> B, high-rank -> D"
+        ),
     },
     "mesh_files_dir": {
-        "routes": ["A", "B"],
-        "reason": "fixed-mesh field files; affine basis or POD+regression",
+        "routes": ["A", "B", "D"],
+        "reason": (
+            "fixed-mesh field files; EXACT -> A, NOT_LINEAR low-rank -> B, "
+            "high-rank -> D"
+        ),
     },
     "simcenter_scalar_table": {
         "routes": ["E"],
@@ -49,7 +63,27 @@ KIND_ROUTE_TABLE = {
     },
     "twin_builder_package": {
         "routes": ["C", "D"],
-        "reason": "Twin Builder package; dynamic ROM or parametric",
+        "reason": (
+            "Twin Builder dynamic package (scenario _exc/_out time series, LPV "
+            "dataInfo or thermal-id step responses); transient dynamics -> "
+            "Route C"
+        ),
+    },
+    "twin_builder_static_package": {
+        "routes": ["A", "B"],
+        "reason": (
+            "Twin Builder Static ROM package (Snapshots + doe.csv); EXACT -> A, "
+            "NOT_LINEAR low-rank -> B; a scalar QOI is derived from the "
+            "predicted field"
+        ),
+    },
+    "twin_builder_response_surface": {
+        "routes": [],
+        "scalar_routes": ["E"],
+        "reason": (
+            "Twin Builder Response Surface package (inputs.dat/outputs.dat); "
+            "scalar QOI -> Route E"
+        ),
     },
     "state_space_lti": {
         "routes": ["F"],
@@ -62,12 +96,26 @@ KIND_ROUTE_TABLE = {
 }
 
 CONFIG_PKG_ROUTE = {
-    "static_rom": "static_rom",
-    "response_surface": "response_surface",
+    "static_rom": "twin_builder_static_package",
+    "response_surface": "twin_builder_response_surface",
 }
 
 STATE_SPACE_KEYS = ("A", "B", "C", "D", "E")
 RED_PROJECT_TYPE = "STATESPACE"
+
+# Twin Builder exports: a Static ROM package carries field snapshots and a
+# DOE; a dynamic package carries scenario time series, LPV training files or
+# thermal-id step responses; a Response Surface package is a scalar table.
+TB_FIELD_MARKERS = frozenset({"Snapshots", "doe.csv"})
+TB_SCALAR_MARKERS = frozenset({"inputs.dat", "outputs.dat"})
+TB_DYNAMIC_MARKERS = frozenset({"dataInfo.txt", "Input_PortNames.txt"})
+TB_PACKAGE_ROLES = ("dynamic", "static", "response_surface")
+TB_ROLE_KIND = {
+    "dynamic": "twin_builder_package",
+    "static": "twin_builder_static_package",
+    "response_surface": "twin_builder_response_surface",
+}
+TB_PACKAGE_KINDS = tuple(TB_ROLE_KIND.values())
 
 DETECT_MAX_DEPTH = 6
 PRUNED_DIRECTORY_NAMES = {
@@ -257,6 +305,93 @@ def npz_state_space(path: Path) -> dict | None:
     }
 
 
+def _tfrecord_meta(directory: Path) -> bool:
+    """A MeshGraphNet-style dataset directory: ``meta.json`` beside the shards."""
+    if not directory.is_dir() or not (directory / "meta.json").is_file():
+        return False
+    return any(item.is_file() and item.suffix.lower() in (".tfrecord", ".tfrec")
+               for item in directory.iterdir())
+
+
+def _tfrecord_evidence(directory: Path, file: Path | None = None) -> dict:
+    shards = [item.name for item in directory.iterdir()
+              if item.is_file() and item.suffix.lower() in (".tfrecord", ".tfrec")]
+    evidence: dict = {"meta": str(directory / "meta.json"), "n_tfrecords": len(shards)}
+    if file is not None:
+        evidence["file"] = str(file)
+    return evidence
+
+
+def _has_scenario_files(files: set[str]) -> bool:
+    return (any(name.endswith("_exc.csv") for name in files)
+            and any(name.endswith("_out.csv") for name in files))
+
+
+def _scenario_dir(directory: Path) -> bool:
+    """A Dynamic ROM scenario directory: ``<name>/<name>_{exc,out}.csv``."""
+    return ((directory / f"{directory.name}_exc.csv").is_file()
+            and (directory / f"{directory.name}_out.csv").is_file())
+
+
+def _tb_package_role(directory: Path) -> str | None:
+    """Classify one Twin Builder package directory from its own evidence."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return None
+    files = {item.name for item in entries if item.is_file()}
+    dirs = {item.name for item in entries if item.is_dir()}
+    if _has_scenario_files(files):
+        return "dynamic"
+    if any(_scenario_dir(directory / name) for name in dirs):
+        return "dynamic"
+    if TB_FIELD_MARKERS & (files | dirs):
+        return "static"
+    if TB_SCALAR_MARKERS <= files:
+        return "response_surface"
+    if TB_DYNAMIC_MARKERS & files:
+        return "dynamic"
+    return None
+
+
+def _twin_builder_role(path: Path) -> tuple[str | None, dict]:
+    """Classify a Twin Builder export root: itself, direct children, or
+    grandchildren (``2_TwinBuilder_files/<pkg>``, ``Input files/<scenario>``,
+    ``<LTI variant>/<method>``). Dynamic wins over static on mixed roots."""
+    evidence: dict = {"top": sorted(item.name for item in path.iterdir())[:12]}
+    roles: list[str] = []
+    own = _tb_package_role(path)
+    if own:
+        roles.append(own)
+    children = sorted(child for child in path.iterdir() if child.is_dir())
+    for child in children:
+        if _scenario_dir(child):
+            roles.append("dynamic")
+            evidence.setdefault("scenario_dirs", []).append(child.name)
+            continue
+        role = _tb_package_role(child)
+        if role:
+            roles.append(role)
+            evidence.setdefault("package_dirs", []).append(child.name)
+    for child in children:
+        for grand in sorted(item for item in child.iterdir() if item.is_dir()):
+            if _scenario_dir(grand):
+                roles.append("dynamic")
+                evidence.setdefault("scenario_dirs", []).append(f"{child.name}/{grand.name}")
+                continue
+            role = _tb_package_role(grand)
+            if role:
+                roles.append(role)
+                evidence.setdefault("package_dirs", []).append(f"{child.name}/{grand.name}")
+    for key in ("scenario_dirs", "package_dirs"):
+        if key in evidence:
+            evidence[key] = evidence[key][:8]
+    for role in TB_PACKAGE_ROLES:
+        if role in roles:
+            return role, evidence
+    return None, evidence
+
+
 def detect(path: Path) -> tuple[str, dict]:
     if path.is_file():
         state_space = state_space_evidence(path)
@@ -273,6 +408,9 @@ def detect(path: Path) -> tuple[str, dict]:
                 "suffix": path.suffix.lower(),
                 "header": head.splitlines()[:3],
             }
+        if (path.suffix.lower() in (".tfrecord", ".tfrec")
+                and _tfrecord_meta(path.parent)):
+            return "tfrecord_mgn_dataset", _tfrecord_evidence(path.parent, path)
         detected_format = adapter_format(path)
         if detected_format:
             return "format_adapter", {
@@ -285,58 +423,17 @@ def detect(path: Path) -> tuple[str, dict]:
         return "unknown_file", {"suffix": path.suffix}
 
     names = {item.name for item in path.iterdir()}
-    dynamic_scenarios = []
-    nested_packages = []
-    for child in path.iterdir():
-        if not child.is_dir():
-            continue
-        child_files = {item.name for item in child.iterdir() if item.is_file()}
-        if (any(name.endswith("_exc.csv") for name in child_files)
-                and any(name.endswith("_out.csv") for name in child_files)):
-            dynamic_scenarios.append(child.name)
-        if child.name == "2_TwinBuilder_files":
-            for sub in child.iterdir():
-                if not sub.is_dir():
-                    continue
-                sub_files = {item.name for item in sub.iterdir() if item.is_file()}
-                sub_dirs = {item.name for item in sub.iterdir() if item.is_dir()}
-                direct_marker = bool({
-                    "Snapshots", "doe.csv", "settings.json", "dataInfo.txt",
-                    "Input_PortNames.txt", "inputs.dat", "outputs.dat",
-                } & sub_files)
-                scenario_marker = (
-                    any(name.endswith("_exc.csv") for name in sub_files)
-                    and any(name.endswith("_out.csv") for name in sub_files)
-                )
-                nested_marker = bool({
-                    "Snapshots", "doe.csv", "settings.json", "dataInfo.txt",
-                    "Input_PortNames.txt", "inputs.dat", "outputs.dat",
-                } & sub_dirs)
-                grandchildren = [item for item in sub.iterdir() if item.is_dir()]
-                nested_scenario = any(
-                    (grandchild / f"{grandchild.name}_exc.csv").is_file()
-                    and (grandchild / f"{grandchild.name}_out.csv").is_file()
-                    for grandchild in grandchildren
-                )
-                if direct_marker or scenario_marker or nested_marker or nested_scenario:
-                    nested_packages.append(f"{child.name}/{sub.name}")
+    if _tfrecord_meta(path):
+        return "tfrecord_mgn_dataset", _tfrecord_evidence(path)
     if "system" in names and (
         "constant" in names
         or any(name.endswith(".foam") or name.endswith(".OpenFOAM") for name in names)
     ):
         return "openfoam_case", {"top": sorted(names)[:12]}
-    if {
-        "Snapshots", "doe.csv", "settings.json", "dataInfo.txt",
-        "Input_PortNames.txt", "inputs.dat", "outputs.dat",
-    } & names or \
-            any(name.endswith("_exc.csv") or name.endswith("_out.csv") for name in names) or \
-            dynamic_scenarios or nested_packages:
-        evidence = {"top": sorted(names)[:12]}
-        if dynamic_scenarios:
-            evidence["scenario_dirs"] = sorted(dynamic_scenarios)[:8]
-        if nested_packages:
-            evidence["package_dirs"] = sorted(nested_packages)[:8]
-        return "twin_builder_package", evidence
+    tb_role, tb_evidence = _twin_builder_role(path)
+    if tb_role:
+        kind = TB_ROLE_KIND[tb_role]
+        return kind, {"package_role": tb_role, **tb_evidence}
     if "manifest.json" in names and "samples" in names:
         return "mesh_dataset_manifest", {"manifest": "manifest.json"}
     if any(name.endswith(".data") for name in names):
@@ -430,7 +527,7 @@ def detect(path: Path) -> tuple[str, dict]:
 def config_to_kind(cfg: dict) -> str:
     package = str(cfg.get("package_type", "")).strip().lower()
     if package in CONFIG_PKG_ROUTE:
-        return package
+        return CONFIG_PKG_ROUTE[package]
     if "splits" in cfg:
         return "mesh_dataset_split_dirs"
     if "field_names" in cfg and "trajectory_length" in cfg:

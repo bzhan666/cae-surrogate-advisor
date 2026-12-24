@@ -524,8 +524,14 @@ def acceptance_checklist(route: str) -> list[str]:
     ]
 
 
-def _kind_routes(kind: str, task_intent: str) -> list[str]:
-    """Routes a detected kind may use for the requested deliverable."""
+def _kind_routes(kind: str, task_intent: str, g1_verdict: str = "") -> list[str]:
+    """Routes a detected kind may use for the requested deliverable.
+
+    Route A (affine static ROM) is only eligible when the G1 linearity gate
+    reports EXACT.  With no verdict or a NOT_LINEAR verdict it is dropped, so
+    the next candidate (POD/EZyRB for low-rank data, neural operators
+    otherwise) carries the recommendation instead of an unverified affine fit.
+    """
     entry = KIND_ROUTE_TABLE.get(kind)
     if not entry:
         return []
@@ -535,10 +541,27 @@ def _kind_routes(kind: str, task_intent: str) -> list[str]:
     allowed = routes_for_intent(task_intent)
     if allowed is not None:
         routes = [route for route in routes if route in allowed]
+    if "A" in routes and g1_verdict != "EXACT":
+        routes = [route for route in routes if route != "A"]
     return routes
 
 
-def auto_route(g1_config: str, task_intent: str = "") -> dict:
+def _route_a_note(kind: str, task_intent: str, g1_verdict: str) -> str:
+    """Why Route A is (or is not) among the candidates for this kind."""
+    if "A" not in _kind_routes(kind, task_intent, "EXACT"):
+        return ""
+    if g1_verdict == "EXACT":
+        return ""
+    if g1_verdict == "NOT_LINEAR":
+        return "Route A (affine static ROM) excluded: G1 reports NOT_LINEAR"
+    return (
+        "Route A (affine static ROM) is only eligible when G1 reports EXACT "
+        "- pass g1_verdict from g1_linearity; without a verdict the next "
+        "candidate is recommended"
+    )
+
+
+def auto_route(g1_config: str, task_intent: str = "", g1_verdict: str = "") -> dict:
     """Recommend a route from the data layout, then by what is runnable here.
 
     Feasible routes win in kind-priority order; a route that is only feasible
@@ -546,25 +569,50 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
     runnable on this machine the recommendation still names the data-driven
     route and reports ``feasible: False``: which algorithm fits the data must
     not depend on what happens to be installed.
+
+    ``g1_verdict`` is the normalised G1 linearity verdict (``EXACT`` or
+    ``NOT_LINEAR``; empty when G1 has not been run).  It gates Route A only.
     """
+    verdict = str(g1_verdict or "").strip().upper()
+    if verdict not in ("", "EXACT", "NOT_LINEAR"):
+        return {
+            "route": None,
+            "reason": (
+                f"unknown g1_verdict {g1_verdict!r}; use '' (G1 not run), "
+                "EXACT or NOT_LINEAR"
+            ),
+        }
     feasibility = route_feasibility()
     raw_path = Path(g1_config).expanduser()
     discover_hint = (
         "; consult references/PHYSICSNEMO_EXAMPLES.md or "
         "physicsnemo-discover skill for model pairing"
     )
+    source = ["config"]
+
+    def finish(result: dict) -> dict:
+        result.setdefault("detection_source", source[0])
+        result["g1_verdict"] = verdict or None
+        return result
 
     def match_entry(kind: str) -> dict | None:
         entry: dict[str, Any] | None = KIND_ROUTE_TABLE.get(kind)
         if not entry:
             return None
-        routes_for_kind = _kind_routes(kind, task_intent)
+        intent_routes = _kind_routes(kind, task_intent, "EXACT")
+        routes_for_kind = _kind_routes(kind, task_intent, verdict)
         route_reason = str(entry["reason"])
+        a_note = _route_a_note(kind, task_intent, verdict)
+        if a_note:
+            route_reason = f"{route_reason}; {a_note}"
         if not routes_for_kind:
             reason = route_reason
-            if task_intent:
+            if task_intent and not intent_routes:
                 reason = f"{route_reason}; no route serves task_intent={task_intent!r}"
-            return {"route": None, "kind": kind, "reason": reason}
+            return finish({
+                "route": None, "kind": kind, "reason": reason,
+                "intent_candidate_routes": intent_routes,
+            })
         missing_installs: list[str] = []
         for route in routes_for_kind:
             availability = feasibility[route]
@@ -593,6 +641,7 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                     "route": route,
                     "kind": kind,
                     "candidate_routes": routes_for_kind,
+                    "intent_candidate_routes": intent_routes,
                     "feasible": True,
                     "reason": reason,
                     "execution_mode": availability.get("execution_mode"),
@@ -610,7 +659,7 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                             "; runs in Docker image "
                             f"{availability['docker']['image']}"
                         )
-                return matched
+                return finish(matched)
             missing_installs.extend(availability["install_commands"])
         docker_hint = ""
         for route in routes_for_kind:
@@ -622,10 +671,11 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                 )
                 break
         first = routes_for_kind[0]
-        return {
+        return finish({
             "route": first,
             "kind": kind,
             "candidate_routes": routes_for_kind,
+            "intent_candidate_routes": intent_routes,
             "feasible": False,
             "execution_mode": None,
             "reason": (
@@ -635,35 +685,68 @@ def auto_route(g1_config: str, task_intent: str = "") -> dict:
                 + "; ".join(dict.fromkeys(missing_installs))
                 + docker_hint
             ),
-        }
+        })
 
     if raw_path.is_dir() or (
         raw_path.is_file()
-        and raw_path.suffix.lower() in (".vtk", ".vtu", ".vtp", ".mat", ".red")
+        and raw_path.suffix.lower() in (
+            ".vtk", ".vtu", ".vtp", ".mat", ".red", ".tfrecord", ".tfrec",
+            ".csv", ".tsv", ".data",
+        )
     ):
         kind, _ = detect(raw_path)
         matched = match_entry(kind)
         if matched:
+            matched["detection_source"] = "layout"
             return matched
+        layout_kind: str | None = kind
+    else:
+        layout_kind = None
 
     cfg_path = resolve_config(g1_config)
     if not cfg_path.exists():
-        return {"route": None, "reason": f"config not found: {g1_config}"}
+        return finish({"route": None, "reason": f"config not found: {g1_config}"})
+    if cfg_path.is_dir():
+        # A data directory may carry its own config.json (fixture and
+        # exported-package convention); otherwise the layout said all it can.
+        inner = cfg_path / "config.json"
+        if inner.is_file():
+            cfg_path = inner
+        else:
+            return finish({
+                "route": None,
+                "reason": (
+                    f"cannot determine route from the data layout (detected "
+                    f"kind {layout_kind!r}); pass a G1 config JSON for the "
+                    "data-driven recommendation, or an explicit route"
+                ),
+            })
+    if cfg_path.suffix.lower() != ".json":
+        # A data file (CSV/TDVH/mesh/TFRecord) rather than a config: the
+        # layout already carried everything the recommendation needs.
+        return finish({
+            "route": None,
+            "reason": (
+                f"cannot determine route from data layout (file kind "
+                f"{layout_kind!r}); pass a G1 config JSON for the "
+                "data-driven recommendation, or an explicit route"
+            ),
+        })
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
-        return {"route": None, "reason": f"config not valid JSON: {exc}"}
+        return finish({"route": None, "reason": f"config not valid JSON: {exc}"})
     matched = match_entry(config_to_kind(cfg))
     if matched:
         return matched
 
-    return {
+    return finish({
         "route": None,
         "reason": (
             "cannot determine route from data layout; provide an explicit "
             "route or a G1 config for data-driven recommendation"
         ),
-    }
+    })
 
 
 def plan_training_impl(
@@ -674,10 +757,12 @@ def plan_training_impl(
     max_epochs: int = 300,
     training_entrypoint: str = "",
     task_intent: str = "",
+    g1_verdict: str = "",
 ) -> dict:
     """Generate the full open-source implementation plan."""
     route = route.upper()
     task_intent = str(task_intent or "").strip().lower()
+    verdict = str(g1_verdict or "").strip().upper()
     intent_assumed = not task_intent
     if intent_assumed:
         task_intent = "scalar"
@@ -687,6 +772,13 @@ def plan_training_impl(
                 f"unknown task_intent {task_intent!r}; "
                 "use scalar, field or both"
             )
+        }
+    if verdict not in ("", "EXACT", "NOT_LINEAR"):
+        return {
+            "error": (
+                f"unknown g1_verdict {g1_verdict!r}; use '' (G1 not run), "
+                "EXACT or NOT_LINEAR"
+            ),
         }
     auto_route_info = None
     if not route:
@@ -698,9 +790,12 @@ def plan_training_impl(
             )
         }
     if route == "AUTO":
-        auto_route_info = auto_route(g1_config, task_intent)
+        auto_route_info = auto_route(g1_config, task_intent, verdict)
         if not auto_route_info.get("route"):
-            return {"error": auto_route_info.get("reason", "cannot auto-route")}
+            return {
+                "error": auto_route_info.get("reason", "cannot auto-route"),
+                "auto_route_info": auto_route_info,
+            }
         route = auto_route_info["route"]
     if route not in ROUTE_ARCHITECTURE:
         return {"error": f"unknown route {route!r}; use AUTO/A/B/C/D/E/F"}
@@ -708,8 +803,11 @@ def plan_training_impl(
     cfg_path = resolve_config(g1_config)
     if not cfg_path.exists():
         return {"error": f"config not found: {g1_config}"}
+    suffix = cfg_path.suffix.lower()
     if cfg_path.is_dir():
         cfg = {"data_root": str(cfg_path)}
+    elif suffix != ".json":
+        cfg = {"data_root": str(cfg_path.parent), "file": cfg_path.name}
     else:
         try:
             cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -717,21 +815,23 @@ def plan_training_impl(
             return {"error": f"config not valid JSON: {exc}"}
 
     allowed_routes = routes_for_intent(task_intent)
-    if cfg_path.is_dir() or (
-        cfg_path.is_file() and cfg_path.suffix.lower() in (".mat", ".red")
-    ):
+    if cfg_path.is_dir() or suffix != ".json":
         detected_kind = detect(cfg_path)[0]
     else:
         detected_kind = config_to_kind(cfg)
-    candidate_routes = (
-        list(auto_route_info.get("candidate_routes") or [])
-        if auto_route_info
-        else _kind_routes(detected_kind, task_intent)
-    )
+    if auto_route_info:
+        candidate_routes = list(auto_route_info.get("candidate_routes") or [])
+        intent_candidates = list(auto_route_info.get("intent_candidate_routes") or [])
+    else:
+        candidate_routes = _kind_routes(detected_kind, task_intent, verdict)
+        intent_candidates = _kind_routes(detected_kind, task_intent, "EXACT")
     serves_intent = (
-        route in candidate_routes
-        if candidate_routes
+        route in intent_candidates
+        if intent_candidates
         else (allowed_routes is None or route in allowed_routes)
+    )
+    route_eligible = (
+        route in candidate_routes if candidate_routes else serves_intent
     )
     intent_routing = {
         "task_intent": task_intent,
@@ -741,7 +841,11 @@ def plan_training_impl(
             sorted(allowed_routes) if allowed_routes else None
         ),
         "route_serves_intent": serves_intent,
+        "route_eligible": route_eligible,
+        "g1_verdict": verdict or None,
     }
+    if intent_candidates and intent_candidates != candidate_routes:
+        intent_routing["intent_candidate_routes"] = intent_candidates
     if auto_route_info and auto_route_info.get("fallback_from"):
         intent_routing["fallback_from"] = auto_route_info["fallback_from"]
 
@@ -930,6 +1034,37 @@ def plan_training_impl(
             "task_intent was not provided; assumed 'scalar' - confirm the "
             "deliverable (field/scalar/both) with the user before training"
         )
+    if route == "A" and not route_eligible:
+        if verdict == "NOT_LINEAR":
+            gaps.append(
+                "route A contradicts the G1 verdict NOT_LINEAR: an affine "
+                "static ROM cannot represent the nonlinearity - use "
+                "route='B' (POD + interpolation) or route='auto'"
+            )
+        else:
+            gaps.append(
+                "route A (affine static ROM) requires g1_verdict='EXACT' from "
+                "g1_linearity; none was passed - run G1 and pass the verdict, "
+                "or use route='auto'"
+            )
+    elif (
+        auto_route_info
+        and "A" in intent_candidates
+        and "A" not in candidate_routes
+    ):
+        if verdict == "NOT_LINEAR":
+            # The exclusion is the intended outcome, not a missing input;
+            # say which route carried the recommendation instead.
+            gaps.append(
+                "Route A (affine static ROM) excluded by the G1 verdict "
+                f"NOT_LINEAR; route {route} is the recommended candidate"
+            )
+        else:
+            gaps.append(
+                "Route A (affine static ROM) was not considered: no g1_verdict "
+                "was passed - run g1_linearity and pass g1_verdict='EXACT' to "
+                "make A eligible for affine data"
+            )
     if not serves_intent:
         gaps.append(
             f"route {route} does not serve task_intent {task_intent!r}; "
@@ -941,6 +1076,7 @@ def plan_training_impl(
         "task_intent": task_intent,
         "intent_assumed": intent_assumed,
         "intent_routing": intent_routing,
+        "g1_verdict": verdict or None,
         "goal": goal,
         "goal_guidance": goal_guidance,
         "architecture": ROUTE_ARCHITECTURE[route],

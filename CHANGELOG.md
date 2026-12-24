@@ -1,5 +1,96 @@
 # Changelog
 
+## v0.26.0 - 2026-12-24（推荐正确性：Twin Builder 包三类分流、Route A 需 G1 EXACT、TFRecord 数据集 -> D；推荐基准表）
+
+### 背景
+
+用户澄清：WS 案例是 Ansys Twin Builder 官方案例，只用于检验本项目的推荐与
+调用计算是否与官方工作流一致，不是本项目的依赖。本轮按项目最初的知识地图
+§12 工程选型表逐行核对 `plan_training(route="AUTO")`，发现三类问题：
+Twin Builder 包不分 static / response_surface / dynamic 全部走同一张路由表；
+Route A 不看 G1 判定就被推荐；MGN 的 TFRecord 数据集被当成纯格式转换。
+
+### Fixed
+
+- **Twin Builder 包按角色分流**：`detect` 新增 kind
+  `twin_builder_static_package`（`Snapshots` + `doe.csv`，候选 A/B）与
+  `twin_builder_response_surface`（`inputs.dat` / `outputs.dat`，候选 E）；
+  `twin_builder_package` 只保留动态包（`<scenario>_exc.csv` / `_out.csv`、
+  `dataInfo.txt`、`Input_PortNames.txt`，候选 C）。角色扫描覆盖根目录、
+  子目录与孙子目录（`2_TwinBuilder_files/<pkg>`、`Input files/<scenario>`、
+  `<LTI 变体>/<方法>`），混合根目录里动态优先。修复前 WS12.4 Response
+  Surface 与 WS12.x Static ROM 都被当成动态包推荐 C。
+- **Route A 需要 `g1_verdict="EXACT"`**：`_kind_routes` 在判定不是 EXACT 时
+  把 A 从候选中剔除。AUTO + NOT_LINEAR 时 gap 写 "Route A (affine static
+  ROM) excluded by the G1 verdict NOT_LINEAR; route B is the recommended
+  candidate"；未传判定时写 "was not considered: no g1_verdict was passed"。
+  显式 `route="A"` 不再静默通过：无判定 `route_eligible: false` +
+  "requires g1_verdict='EXACT'"，NOT_LINEAR 时 `route_eligible: false` +
+  "contradicts the G1 verdict"。修复前 WS12.2 / 12.3（NOT_LINEAR）在候选
+  `[A, B]` 里被推荐 A。
+- **MGN TFRecord 数据集 -> Route D**：`.tfrecord` 且同目录有 `meta.json`
+  时 `detect` 返回 `tfrecord_mgn_dataset`（目录与单分片都认），不再落到
+  `format_adapter`。无 `meta.json` 的裸分片仍是 `format_adapter`，G0 审计
+  如实报 "meta.json not found next to the tfrecord"，`next_step` 改为
+  "resolve the format adapter error first"（之前失败时仍写 "use the
+  audited arrays to assemble a model-ready dataset"）。
+- **config 入口的 kind 映射**：`CONFIG_PKG_ROUTE` 把
+  `package_type: static_rom / response_surface` 映射到新 kind，
+  `package_type` 字符串本身不变。
+- **`mesh_files_dir` / `mesh_dataset_manifest` 候选加入 D**（知识地图 §12
+  "固定网格完整流场 -> POD+MLP / FNO"）：EXACT -> A，NOT_LINEAR 低秩 -> B，
+  高秩 -> D。
+- **非 JSON 数据文件 / 目录作为 `g1_config` 的文案**：之前只说
+  "config not found"，现在说明这是数据文件，应传 config.json 或把数据目录
+  直接交给 `plan_training`。
+- **`g1-geometry` 冒烟复用 `--workdir` 时崩溃**：`copytree` 目标已存在
+  （`FileExistsError`），测试先清理目标。
+
+### Added
+
+- `plan_training(..., g1_verdict="")`：`""`（未跑 G1）/ `EXACT` /
+  `NOT_LINEAR`，非法值返回 `unknown g1_verdict`。
+- 报告与 compact 都带 `g1_verdict`；`auto_route_info` 带
+  `detection_source`（`layout` / `config`）与 `g1_verdict`；
+  `intent_routing` 带 `route_eligible`、`intent_candidate_routes`
+  （G1 剔除前的候选）。AUTO 失败时 error 附 `auto_route_info`。
+- `g0_audit` 对 `tfrecord_mgn_dataset` 的记录级审计（子进程
+  `format_adapters.py --max-records 1`，返回 `fields`、
+  `recommended_route: "D"`）。
+- `references/RECOMMENDATION_BENCHMARK.md`：官方案例 WS12.1-12.4 /
+  13.1-13.3 / 11.1-11.2 与知识地图 §12 每一行的期望路由、显式路由与
+  G1 判定的组合，以及 "逆问题 / 同化 / 状态估计不是代理路由" 的边界。
+  SKILL.md、G2、两个 README 指向它。
+- `test_recommend.py`（`--only recommend`，40 项）：路线可行性全部固定为
+  feasible，期望路由不随本机安装变化。
+
+### Changed（破坏性，仅 detect kind 字符串）
+
+- `detect` kind `static_rom` -> `twin_builder_static_package`，
+  `response_surface` -> `twin_builder_response_surface`；config 里的
+  `package_type` 取值不变。按 kind 字符串匹配的下游需同步。
+- AUTO 路由下未传 `g1_verdict` 的 Static ROM 数据不再推荐 A（改为 B +
+  gap 说明）；需要 A 的调用必须传 `g1_verdict="EXACT"`。
+
+### Verified
+
+- 本机对真实 WS 数据的检测探针 9/9：WS12.1 / 12.2 / 12.3 顶层目录与
+  `2_TwinBuilder_files/<pkg>` 均 `twin_builder_static_package`（static），
+  WS12.4 `twin_builder_response_surface`，WS13.1 / 13.2 / 13.3 与 WS11.1 /
+  11.2 `twin_builder_package`（dynamic）。
+- 30 条推荐探针（mock 全路线可行）与基准表逐行一致。
+- Windows 全套冒烟 **289 PASS / 2 SKIP**（posix-only 1、本机无
+  torch_geometric 的 MGN 端到端 1）；上一版 248/2，新增 41 项
+  （`recommend` 40、`adapters` 1）。ruff（E/F/I/W）、pyflakes、compileall、
+  mypy（74 文件）通过。
+
+### Not verified here
+
+- 真实 WS 数据本轮只做了检测与推荐探针，没有重跑 G1 / 拟合；历史一致性
+  数字（WS12.1 `1.151e-14`、WS12.2 `7.115e-02`、WS12.3 `2.106e+01`、
+  WS12.4 逐输出、WS13.3 `7.85e-04`、WS11.1 `6.64e-04`、WS11.2 6001 步）
+  引自之前版本的条目，本轮未重算。
+
 ## v0.25.3 - 2026-12-24（Route F 真值受限标记 + 极点分解；Route D 发行版歧义；progress 时钟；冒烟路径）
 
 ### Fixed

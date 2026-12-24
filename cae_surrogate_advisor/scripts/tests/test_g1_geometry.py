@@ -92,7 +92,8 @@ def run(ctx):
 
     mcp_g0_static = mcp_mod.g0_audit(str(fx["static_rom"]))
     check("mcp g0 twin builder subprocess",
-          mcp_g0_static.get("returncode") == 0
+          mcp_g0_static.get("kind") == "twin_builder_static_package"
+          and mcp_g0_static.get("returncode") == 0
           and "report_head" not in mcp_g0_static)
     mcp_dynamic = mcp_mod.g0_audit(str(fx["dynamic_rom"]))
     check("mcp g0 twin builder dynamic scenarios",
@@ -119,6 +120,8 @@ def run(ctx):
           is False,
           json.dumps(series_caps.get("scalar_qoi"))[:200])
     inputs_only = work / "inputs_only_series"
+    # --workdir may be reused across runs; copytree refuses an existing target.
+    shutil.rmtree(inputs_only, ignore_errors=True)
     shutil.copytree(fx["parametric_series"], inputs_only)
     for qoi in inputs_only.glob("*/forces.json"):
         qoi.unlink()

@@ -4,15 +4,22 @@ Select the route AFTER the G1 verdict. The spectrum below spans classical ROM,
 classical ML, and neural operators - they are complementary, not an upgrade
 ladder (a neural operator is not "POD 2.0").
 
+The expected recommendation for every layout the advisor can detect is
+tabulated and tested in `references/RECOMMENDATION_BENCHMARK.md` (the
+official Twin Builder workshops as reference cases plus the engineering
+selection table of the project knowledge map).
+
 ## Route selection by data characteristics
 
 `plan_training(route="auto")` matches data type to the best route. There is no
 fixed priority order - each route is a primary recommendation when the data
-matches its strengths:
+matches its strengths. Route A only enters the candidate list with
+`g1_verdict="EXACT"` passed from `g1_linearity`; without a verdict AUTO
+recommends the next candidate and the gap says why A was skipped.
 
 | Data characteristic | Best route |
 |---------------------|-----------|
-| EXACT affine/linear map | A |
+| EXACT affine/linear map (`g1_verdict="EXACT"`) | A |
 | Fixed-mesh field, NOT_LINEAR, low-rank | B |
 | Transient/scenario dynamics | C |
 | Scalar response surface | E |
@@ -81,7 +88,7 @@ matches its strengths:
 
    | `task_intent` | Gate chain | Candidate routes |
    |---|---|---|
-   | `scalar` | scalar G1 (`scalar_linearity_check`) | E, B (A when affine) |
+   | `scalar` | scalar G1 (`scalar_linearity_check`) | E, B (A only with `g1_verdict="EXACT"`) |
    | `field` | geometry-varying G1 (resample + affine + POD spectrum) | B when the spectrum decays fast; otherwise G3 -> D |
    | `both` | scalar chain first (cheap; its nonlinearity verdict is a prior for the field chain), then the field chain | both lists |
 

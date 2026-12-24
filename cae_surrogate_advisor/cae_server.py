@@ -15,6 +15,7 @@ from typing import Any, Literal
 from . import __version__ as package_version
 from . import cae_docker, cae_runtime
 from . import cae_route_d as _route_d
+from .cae_detection import TB_PACKAGE_KINDS
 from .cae_detection import adapter_format as _adapter_format
 from .cae_detection import detect as _detect
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
@@ -527,7 +528,7 @@ def _g0_audit_impl(path: str) -> dict:
         out["evidence"] = ev
         out.update(_task_intent_hint(out.get("capabilities", {})))
         return out
-    if kind == "twin_builder_package":
+    if kind in TB_PACKAGE_KINDS:
         rc, txt, stderr = cae_runtime.cae_runtime_run(
             [sys.executable, str(SCRIPTS / "g0_audit.py"),
                                 "--dir", str(p)])
@@ -537,6 +538,8 @@ def _g0_audit_impl(path: str) -> dict:
             "returncode": rc,
             "report": _combine_output(txt, stderr)[-8000:],
         }
+    if kind == "tfrecord_mgn_dataset":
+        return _audit_tfrecord(p, ev)
     if kind == "state_space_lti":
         return _audit_state_space(p, ev)
     if kind == "format_adapter":
@@ -553,7 +556,9 @@ def _g0_audit_impl(path: str) -> dict:
             "returncode": rc,
             "report": _combine_output(txt, _stderr)[-8000:],
             "next_step": (
-                "export CGNS to VTU before G1"
+                "resolve the format adapter error first"
+                if rc != 0
+                else "export CGNS to VTU before G1"
                 if ev["format"] == "cgns"
                 else "use the audited arrays to assemble a model-ready dataset"
             ),
@@ -678,6 +683,68 @@ def _g0_audit_impl(path: str) -> dict:
     return {"kind": kind, "evidence": ev,
             "verdict_hint": "format not recognised - export to VTU/VTP/CSV "
                             "or add an adapter; the advisor stops here (G0)"}
+
+
+def _audit_tfrecord(path: Path, evidence: dict) -> dict:
+    """Record-level G0 audit for a MeshGraphNet-style TFRecord dataset."""
+    shard: Path | None = path if path.is_file() else None
+    if shard is None:
+        for item in sorted(path.iterdir()):
+            if item.is_file() and item.suffix.lower() in (".tfrecord", ".tfrec"):
+                shard = item
+                break
+    out: dict[str, Any] = {
+        "kind": "tfrecord_mgn_dataset",
+        "evidence": evidence,
+        "recommended_route": "D",
+        "recommended_model": (
+            "MeshGraphNet (message passing on the mesh graph); Transolver or "
+            "DoMINO when the geometry varies or global attention is needed"
+        ),
+        "verdict_hint": (
+            "transient mesh-graph snapshots; Route D trains a neural "
+            "operator on the graph"
+        ),
+    }
+    if shard is None:
+        out["returncode"] = None
+        out["error"] = "no .tfrecord shard found beside meta.json"
+        out["recommended_route"] = None
+        out["verdict_hint"] = (
+            "TFRecord dataset layout recognised but no shard could be audited"
+        )
+        return out
+    with tempfile.TemporaryDirectory(prefix="cae_tfrecord_") as tmp:
+        result_path = Path(tmp) / "result.json"
+        returncode, txt, stderr = cae_runtime.cae_runtime_run(
+            [
+                sys.executable, str(SCRIPTS / "format_adapters.py"),
+                "--file", str(shard), "--format", "tfrecord",
+                "--max-records", "1", "--json-out", str(result_path),
+            ],
+            timeout=600,
+        )
+        try:
+            structured = read_result(result_path)
+        except Exception:
+            structured = {}
+    out["shard"] = str(shard)
+    out["returncode"] = returncode
+    if returncode != 0:
+        out["error"] = _combine_output(txt, stderr)[-2000:] or "tfrecord audit failed"
+        out["report"] = out["error"]
+        out["recommended_route"] = None
+        out["verdict_hint"] = (
+            "TFRecord dataset recognised but the record audit failed "
+            "(tensorflow missing or a malformed shard); fix before Route D"
+        )
+        return out
+    out["records_read"] = structured.get("records_read")
+    out["fields"] = structured.get("fields")
+    out["next_step"] = (
+        'plan_training(<dataset dir>, route="AUTO", task_intent="field")'
+    )
+    return out
 
 
 def g0_audit(
@@ -941,10 +1008,16 @@ def plan_training(
     training_entrypoint: str = "",
     response_format: Literal["compact", "report"] = "compact",
     task_intent: Literal["", "scalar", "field", "both"] = "",
+    g1_verdict: Literal["", "EXACT", "NOT_LINEAR"] = "",
 ) -> dict:
-    """Compact open-source route and implementation plan."""
+    """Compact open-source route and implementation plan.
+
+    Pass the verdict of g1_linearity as ``g1_verdict``: Route A (affine
+    static ROM) is only eligible for EXACT data; without a verdict AUTO
+    recommends the next candidate and says so.
+    """
     result = _plan_training_impl(g1_config, route, goal, gpu, max_epochs,
-                                 training_entrypoint, task_intent)
+                                 training_entrypoint, task_intent, g1_verdict)
     if response_format == "report":
         return result
     if result.get("error"):
@@ -952,6 +1025,7 @@ def plan_training(
             "error": result["error"],
             "task_intent": result.get("task_intent", task_intent or "scalar"),
             "intent_assumed": result.get("intent_assumed", not task_intent),
+            "auto_route_info": result.get("auto_route_info"),
         }
     availability = result.get("route_availability", {})
     return _compact({
@@ -960,6 +1034,7 @@ def plan_training(
         "task_intent": result.get("task_intent"),
         "intent_assumed": result.get("intent_assumed"),
         "intent_routing": result.get("intent_routing"),
+        "g1_verdict": result.get("g1_verdict"),
         "goal": result.get("goal"),
         "goal_guidance": result.get("goal_guidance"),
         "architecture": result.get("architecture"),

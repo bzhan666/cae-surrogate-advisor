@@ -10,7 +10,7 @@ structured evidence.
 | `g0_audit(path)` | Detect and inventory supported CAE packages; report field/scalar `capabilities` and set `task_intent_required` when both are present | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
-| `plan_training(..., task_intent="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable | none |
+| `plan_training(..., task_intent="", g1_verdict="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable; `g1_verdict` (`""`/`EXACT`/`NOT_LINEAR`, from `g1_linearity`) gates Route A | none |
 | `scaffold_training(data_dir, output, ...)` | Write a self-contained Route D job directory (config, generated runner, requirements) | writes the job directory; never starts training |
 | `run_training(job_dir, ...)` | Start a scaffolded Route D job as a detached subprocess | starts `train.py`; writes `job.json` and `train.log` |
 | `job_status(job_dir, ...)` | Report job state, process liveness and a log tail | finalizes a stale job |
@@ -53,6 +53,9 @@ those files and does not scrape verdict text or parse JSON from stdout.
   (`package_type: "static_rom"` / `"response_surface"`); the exports are
   fixtures and comparison baselines only
 - Simcenter scalar `.data` tables and CSV/TSV time series
+- MeshGraphNet-style TFRecord datasets (`meta.json` + `.tfrecord` shards) ->
+  `recommended_route: "D"`; a shard without `meta.json` is only a format
+  conversion and the audit says so
 - Fixed-mesh and geometry-varying sample packages
 
 ## Local execution entries
@@ -173,8 +176,11 @@ OpenCode:
    needed (`field`, `scalar` or `both`) instead of assuming one.
 3. `g1_linearity(config)` returns the gate verdict and numeric evidence.
 4. G2/G3 choose the route and architecture from that evidence and the
-   confirmed task intent.
-5. `plan_training(..., task_intent=...)` returns the open-source primary
+   confirmed task intent. Pass the verdict as `plan_training(g1_verdict=...)`:
+   Route A is a candidate only for `EXACT`; with `NOT_LINEAR` the candidates
+   drop A and the gap says why. The expected route per layout is
+   `references/RECOMMENDATION_BENCHMARK.md`.
+5. `plan_training(..., task_intent=..., g1_verdict=...)` returns the open-source primary
    stack, runtime,
    alternatives, implementation recipe and missing install commands. Routes
    A/B/C/E return `commands.mcp`, a ready `fit_surrogate` call, with

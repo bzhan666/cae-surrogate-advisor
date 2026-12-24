@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.25.3
+version: 0.26.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -36,7 +36,7 @@ tools instead of recreating commands:
 | `g0_audit` | identify and inventory a CAE package |
 | `g1_linearity` | run static affine/superposition or scalar/static-ROM gates |
 | `convert_format` | audit/convert CGNS, TFRecord, d3plot |
-| `plan_training` | route-specific open-source implementation plan |
+| `plan_training` | route-specific open-source implementation plan; pass `g1_verdict` (gates Route A) and `task_intent` |
 | `scaffold_training` | write a Route D job directory; never start training |
 | `run_training` | explicitly start a scaffolded Route D job (asynchronous; native or PhysicsNeMo Docker image) |
 | `job_status` | poll a Route D job and read its log tail |
@@ -96,9 +96,12 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
 2. **G1 linearity/superposition**: fit on train only, evaluate on the producer
    validation split, report max per-field/per-output error and train-mean
    baseline. See `references/G1_LINEARITY_ROM.md`.
-3. **G2 route**: A exact linear basis; B POD + surrogate; C dynamic ROM / ARX /
-   DMD; E scalar response surface; F projection ROM. See
-   `references/G2_ROUTE_SELECTION.md`.
+3. **G2 route**: pass the G1 verdict as `plan_training(g1_verdict=...)`; A
+   (exact linear basis) is eligible only for `EXACT`, otherwise AUTO
+   recommends B (POD + surrogate) and says why A was skipped. C dynamic ROM /
+   ARX / DMD; E scalar response surface; F projection ROM. The expected
+   route for every known layout is `references/RECOMMENDATION_BENCHMARK.md`;
+   rules in `references/G2_ROUTE_SELECTION.md`.
 4. **G3 neural route (Route D)**: when data characteristics indicate that
    classical routes are not a good fit. **Preferred**: delegate model discovery
    to `physicsnemo-discover` when that skill is available. If unavailable, fall

@@ -326,6 +326,11 @@ python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py
 The suite can be started from any working directory: the test subprocesses
 get the checkout on `PYTHONPATH`. `--only route-f,...` runs a subset and
 `--workdir` chooses where fixtures and outputs go.
+`--only recommend` runs the recommendation benchmark
+(`references/RECOMMENDATION_BENCHMARK.md`): every detectable layout, the
+official Twin Builder workshops as reference cases and the knowledge-map
+selection table, with route feasibility pinned so the expected route does
+not depend on what is installed on the machine.
 
 CI runs compile, pyflakes, ruff and mypy over the whole package on Python
 3.10-3.13 for Linux and Windows. A separate Ubuntu adapter job installs
