@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import time
 from pathlib import Path
 
 from smoke_lib import (
@@ -902,6 +903,190 @@ def run(ctx):
               "max_rel_l2": heat2d_validation.get("max_rel_l2"),
               "progress": progress_payload.get("phase")})[:400])
 
+    # ---- v0.25.3 P2-A / P3-E: when the reference's own BDF2 error exceeds
+    # the measured error, the number is the reference's, not the ROM's.  The
+    # fit says so (reference_limited plus a warning carrying the bound and
+    # the cost of a finer reference), breaks the estimate down by ROM pole,
+    # and records how much of the FOM spectrum the ROM carries so the
+    # estimate's scope (slow-mode proxy) is visible.  At the default 1e-4
+    # threshold this fit is vetoed (estimate > threshold / 2), so the
+    # selection_reason carries the veto, not the order commentary.  The
+    # additive effective_relative_l2 rule is unchanged.
+    heat2d_warnings = [str(item) for item in heat2d_model.get("warnings") or []]
+    heat2d_shares = heat2d_projection.get("estimate_pole_shares") or {}
+    heat2d_top = heat2d_shares.get("top_poles") or []
+    heat2d_scan = heat2d_model.get("order_scan") or []
+    heat2d_reason = str(heat2d_model.get("selection_reason") or "")
+    heat2d_bound_text = (
+        f"bounded by {float(heat2d_validation.get('max_rel_l2') or 0.0) + float(heat2d_estimate):.3g}"
+        if heat2d_estimate is not None else "bounded by ?"
+    )
+    check("route F flags a reference-limited fit and breaks the estimate down by pole",
+          heat2d_validation.get("reference_limited") is True
+          and heat2d_validation.get("reference_limited_by") == "estimate_exceeds_measured"
+          and (heat2d_model.get("train_metrics") or {}).get("reference_limited") is True
+          and all("reference_limited" in row for row in heat2d_scan)
+          and any("dominated by the reference's own" in item for item in heat2d_warnings)
+          and any(heat2d_bound_text in item and "S=8 needs about" in item
+                  for item in heat2d_warnings)
+          and heat2d_estimate is not None
+          and heat2d_shares.get("substeps") == 4
+          and 0.0 <= float(heat2d_shares.get("relative_l2_modal", -1.0)) <= 1.0
+          and 1 <= len(heat2d_top) <= 3
+          and all(0.0 <= float(pole["share"]) <= 1.0
+                  and np.isfinite(float(pole["h_abs_lambda"]))
+                  and np.isfinite(float(pole["real"])) and np.isfinite(float(pole["imag"]))
+                  for pole in heat2d_top)
+          and sum(float(pole["share"]) for pole in heat2d_top) <= 1.0 + 1e-12
+          and isinstance(heat2d_projection.get("spectral_reach"), float)
+          and 0.0 < float(heat2d_projection["spectral_reach"]) < 1.0
+          and "vetoed: reference discretization error estimate" in heat2d_reason
+          and heat2d_model.get("selected_deployable") is False,
+          json.dumps({
+              "limited": heat2d_validation.get("reference_limited"),
+              "by": heat2d_validation.get("reference_limited_by"),
+              "warnings": heat2d_warnings, "shares": heat2d_shares,
+              "reach": heat2d_projection.get("spectral_reach"),
+              "reason": heat2d_reason[-200:]})[:600])
+
+    # The same FOM with a threshold the estimate can resolve.  Orders 20-36
+    # have converged: their max_rel_l2 agree to 1e-7 while the estimate is
+    # 4.5e-4, so the measured error is the reference's and the flag must hold
+    # on every row (a per-row "estimate > measured" test flips on 1e-3
+    # noise here).  The order commentary then names the plateau.
+    plateau_model: dict = {}
+    plateau_error = ""
+    try:
+        plateau_fit = projection.fit(
+            heat2d_path, projection.parse_params(
+                "orders=20,28,36;irka_dense_limit=4;truth_substeps=4;deployable_rel_l2=0.02"))
+        plateau_model = plateau_fit["model"]
+    except Exception as exc:  # noqa: BLE001
+        plateau_error = f"{type(exc).__name__}: {exc}"
+    plateau_validation = plateau_model.get("validation") or {}
+    plateau_scan = plateau_model.get("order_scan") or []
+    plateau_reason = str(plateau_model.get("selection_reason") or "")
+    check("route F flags a converged order scan as reference-limited on every row",
+          not plateau_error
+          and plateau_validation.get("reference_limited") is True
+          and plateau_validation.get("reference_limited_by") == "candidates_share_the_reference_error"
+          and all(row.get("reference_limited") is True for row in plateau_scan)
+          and len(plateau_scan) == 3
+          and plateau_model.get("selected_order") == 20
+          and plateau_model.get("selected_deployable") is True
+          and "orders 20/28/36 indistinguishable at S=4 (reference-limited)" in plateau_reason
+          and "smallest deployable order selected" in plateau_reason
+          and "vetoed" not in plateau_reason,
+          plateau_error or json.dumps({
+              "limited": plateau_validation.get("reference_limited"),
+              "by": plateau_validation.get("reference_limited_by"),
+              "rows": [(row["order"], row["max_rel_l2"], row["reference_limited"]) for row in plateau_scan],
+              "estimate": (plateau_model.get("projection") or {}).get("reference_error_estimate"),
+              "reason": plateau_reason[-240:]})[:600])
+
+    # Orders 8-24 under the same threshold: order 8 carries real ROM error
+    # (1.85e-3 against a 4.7e-4 estimate), so the candidates are told apart
+    # and the reason must not call them indistinguishable.
+    spread_model: dict = {}
+    spread_error = ""
+    try:
+        spread_fit = projection.fit(
+            heat2d_path, projection.parse_params(
+                "orders=8,16,24;irka_dense_limit=4;truth_substeps=4;deployable_rel_l2=0.02"))
+        spread_model = spread_fit["model"]
+    except Exception as exc:  # noqa: BLE001
+        spread_error = f"{type(exc).__name__}: {exc}"
+    spread_validation = spread_model.get("validation") or {}
+    spread_reason = str(spread_model.get("selection_reason") or "")
+    check("route F does not call distinguishable orders indistinguishable",
+          not spread_error
+          and spread_validation.get("reference_limited") is True
+          and spread_validation.get("reference_limited_by") == "estimate_exceeds_measured"
+          and spread_model.get("selected_order") == 8
+          and spread_model.get("selected_deployable") is True
+          and "reference-limited at S=4" in spread_reason
+          and "indistinguishable" not in spread_reason
+          and "smallest deployable order selected" in spread_reason,
+          spread_error or json.dumps({
+              "by": spread_validation.get("reference_limited_by"),
+              "rows": [(row["order"], row["max_rel_l2"], row["reference_limited"])
+                       for row in spread_model.get("order_scan") or []],
+              "reason": spread_reason[-240:]})[:600])
+
+    # An exact reference has nothing to estimate: the small diagonal system
+    # reports no reference_limited, no pole breakdown and no scope warning.
+    small_projection = small_model.get("projection") or {}
+    check("route F reports no reference limit on an exact reference",
+          (small_model.get("validation") or {}).get("reference_limited") is False
+          and (small_model.get("validation") or {}).get("reference_limited_by") == "none"
+          and "estimate_pole_shares" not in small_projection
+          and small_projection.get("reference_error_estimate") is None
+          and isinstance(small_projection.get("spectral_reach"), float)
+          and 0.0 < float(small_projection["spectral_reach"]) <= 1.0
+          and not any("spectral_reach" in str(item) for item in small_model.get("warnings") or []),
+          json.dumps({"limited": (small_model.get("validation") or {}).get("reference_limited"),
+                      "reach": small_projection.get("spectral_reach"),
+                      "estimate": small_projection.get("reference_error_estimate")})[:300])
+
+    # ---- v0.25.3 P3-E: the estimate is a BDF2 rollout of the selected ROM,
+    # so it only sees the modes the ROM carries.  On a FOM whose spectrum
+    # spans ten decades a slow-mode ROM has spectral_reach ~ 1e-9 and the
+    # warning says the estimate bounds the slow-mode error alone.  Whether
+    # the FOM's own BDF2 truth error plateaus depends on the modal weights,
+    # so the truth-vs-exact and estimate numbers are recorded in the
+    # detail, not asserted beyond their range.  n > 1000 keeps the
+    # reference on the BDF2 path; the spectrum stops at 1e8 so the
+    # shift-invert LU pivot ratio (min/max |diag U|, 2.5e-11 here) stays
+    # above the 1e-12 singularity guard.
+    rng_e = np.random.default_rng(3)
+    n_e = 1600
+    lam_e = -np.exp(rng_e.uniform(np.log(2.5e-3), np.log(1e8), n_e))
+    wide_path = work / "wide_dense.npz"
+    np.savez(wide_path, A=np.diag(lam_e), B=np.ones((n_e, 1)), C=np.ones((1, n_e)))
+    wide_error = ""
+    wide_model: dict = {}
+    plateau: dict = {}
+    try:
+        wide_fit = projection.fit(wide_path, projection.parse_params("orders=12;steps=60;truth_substeps=4"))
+        wide_model = wide_fit["model"]
+        wide_proj = wide_model.get("projection") or {}
+        wide_dt, wide_steps = float(wide_proj["dt"]), int(wide_proj["steps"])
+        fom_e = state_space.standardize(state_space.load_state_space(wide_path))
+        exact_e = projection.zoh_step_response(
+            fom_e.A, fom_e.B, fom_e.C, fom_e.D, wide_dt, wide_steps)
+        plateau = {
+            f"truth_S{sub}": float(projection.relative_l2(projection.step_response(
+                fom_e.A, fom_e.B, fom_e.C, fom_e.D,
+                wide_dt, wide_steps, 3000, substeps=sub, scheme="bdf2"), exact_e))
+            for sub in (4, 16)
+        }
+        plateau["estimate_S4"] = wide_proj.get("reference_error_estimate")
+        plateau["estimate_S16"] = projection._reference_error_estimate(
+            wide_fit["arrays"]["A"], wide_fit["arrays"]["B"], wide_fit["arrays"]["C"],
+            np.zeros((1, 1)), wide_fit["arrays"]["step_response"], wide_dt, 3000, 16)
+    except Exception as exc:  # noqa: BLE001
+        wide_error = f"{type(exc).__name__}: {exc}"
+    wide_proj = wide_model.get("projection") or {}
+    wide_warnings = [str(item) for item in wide_model.get("warnings") or []]
+    top_shares = [
+        float(pole["share"])
+        for pole in (wide_proj.get("estimate_pole_shares") or {}).get("top_poles") or []
+    ]
+    plateau_values = [plateau.get(key) for key in ("truth_S4", "truth_S16", "estimate_S16")]
+    check("route F reports spectral reach and the estimate's slow-mode scope on a wide-spectrum FOM",
+          not wide_error
+          and wide_proj.get("reference_discretization") == "bdf2_substeps"
+          and wide_proj.get("truth_substeps_per_sample") == 4
+          and isinstance(wide_proj.get("reference_error_estimate"), float)
+          and isinstance(wide_proj.get("spectral_reach"), float)
+          and float(wide_proj["spectral_reach"]) < 1e-4
+          and any("fast modes are outside the reference proxy" in item for item in wide_warnings)
+          and len(top_shares) == 3
+          and all(0.0 <= share <= 1.0 for share in top_shares)
+          and all(isinstance(value, float) and 0.0 < value < 1.0 for value in plateau_values),
+          (wide_error or json.dumps({"reach": wide_proj.get("spectral_reach"),
+                                      "plateau": plateau, "warnings": wide_warnings}))[:700])
+
     # A truth budget that cannot afford a single substep must fail before
     # the rollout starts, with the numbers in the message.
     precheck_error = ""
@@ -973,18 +1158,47 @@ def run(ctx):
     metrics_b = dataset.column_metrics(pred_b, truth_b)
     zero_b = dataset.column_metrics(
         np.full((steps_b + 1, 2), 1e-6), np.zeros((steps_b + 1, 2)))
+    ratio_b = dataset.column_metrics(pred_b, truth_b, unresolved_ratio=0.5)
+    try:
+        dataset.column_metrics(pred_b, truth_b, unresolved_ratio=-1.0)
+        ratio_error = ""
+    except ValueError as exc:
+        ratio_error = str(exc)
     check("route F column metrics exclude unresolved columns from max_rel_l2 and name them",
           metrics_b["unresolved_columns"] == [2]
           and 1.0e-6 < float(metrics_b["max_rel_l2"]) < 1.3e-6
           and metrics_b["warnings"] == []
           and [row["column"] for row in metrics_b["per_column"]] == [0, 1, 2]
-          and all(row["relL2"] is None and row["unresolved"] is True
+          and all(isinstance(row["relL2"], float) and np.isfinite(row["relL2"])
                   for row in metrics_b["per_column"] if row["column"] == 2)
+          and abs(float(metrics_b["unresolved_rel_l2_max"])
+                  - next(row["relL2"] for row in metrics_b["per_column"] if row["column"] == 2)) < 1e-18
+          and abs(float(metrics_b["max_truth_norm"]) - float(np.linalg.norm(truth_b[:, 0]))) < 1e-9
+          and float(metrics_b["unresolved_ratio"]) == 1e-6
+          and ratio_b["unresolved_columns"] == [1, 2]
+          and float(ratio_b["unresolved_ratio"]) == 0.5
+          and "non-negative" in ratio_error
           and np.isfinite(float(zero_b["max_rel_l2"]))
           and zero_b["unresolved_columns"] == [0, 1]
           and zero_b["max_rel_l2"] > 1.0
+          and float(zero_b["unresolved_rel_l2_max"]) > 1.0
           and any("no resolvable" in item for item in zero_b["warnings"]),
-          json.dumps({"three_column": metrics_b, "all_zero": zero_b})[:400])
+          json.dumps({"three_column": metrics_b, "ratio_0.5": ratio_b["unresolved_columns"],
+                      "all_zero": zero_b, "ratio_error": ratio_error})[:400])
+
+    # ---- v0.25.3 P3-C (4): the relevance gate is a relative-error rule, so
+    # an excluded column with a large absolute error is a real defect and
+    # still vetoes.  MotorShaft's excluded pairs (error 4.4e-10 against a
+    # 473 largest column at a 5e-5 threshold) must not trip it.
+    veto_none = projection._unresolved_veto(
+        [{"error_norm": 4.4e-10}, {"error_norm": 1.0e-11}], 473.0, 5e-5)
+    veto_hit = projection._unresolved_veto([{"error_norm": 0.1}], 1.0, 1e-4)
+    check("route F unresolved-column backstop vetoes only on absolute error",
+          veto_none is None and veto_hit is not None
+          and "absolute error 0.1" in veto_hit and "0.0001 x 1" in veto_hit
+          and projection._unresolved_veto([], 1.0, 1e-4) is None
+          and projection._unresolved_veto([{"error_norm": 0.1}], 0.0, 1e-4) is None,
+          f"{veto_none} | {veto_hit}")
 
     # ---- v0.25.2 P1-B (4): an output row with zero C and D is structurally
     # dead and is dropped from validation like a dead input, so it can be
@@ -1065,6 +1279,28 @@ def run(ctx):
           and payload_kept == payload_later
           and not list(progress_dir.glob("*.tmp")),
           json.dumps({"later": payload_later, "kept_phase": payload_kept.get("phase")})[:300])
+
+    # ---- v0.25.3 P3-A: run_fitter only mkdirs the output directory, so a
+    # progress.json left by an earlier run used to lend its started_unix to
+    # the new fit and elapsed_s included the gap between the two runs (a
+    # 0.04 s fit reported 10979 s).  The fit entry starts a fresh clock.
+    stale_path = progress_dir / "stale_progress.json"
+    stale_path.write_text(json.dumps({
+        "phase": "export", "started_unix": time.time() - 10000.0, "elapsed_s": 10000.4,
+    }), encoding="utf8")
+    projection._Progress(stale_path, fresh=True).write("load")
+    first_write = json.loads(stale_path.read_text(encoding="utf8"))
+    stale_fit = projection.fit(
+        small_path, projection.parse_params("steps=20"), progress_path=stale_path)
+    second_write = json.loads(stale_path.read_text(encoding="utf8"))
+    check("route F starts a new fit's progress clock instead of inheriting a stale file",
+          first_write["elapsed_s"] < 1.0
+          and first_write["started_unix"] > time.time() - 60.0
+          and second_write["started_unix"] >= first_write["started_unix"]
+          and second_write["started_unix"] > time.time() - 120.0
+          and second_write["elapsed_s"] < 120.0
+          and not (stale_fit["model"].get("projection") or {}).get("error"),
+          json.dumps({"first": first_write, "second": second_write})[:300])
 
     # ---- v0.25.2 P3: a fitter killed by the timeout used to return
     # returncode 124 with an empty error; the phase and the sample counters

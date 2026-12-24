@@ -98,6 +98,16 @@ _PROGRESS_EVERY = 10
 # BDF2 reference error was measured low enough to resolve a 1e-4 threshold
 # on the MotorShaft FOM.
 _TRUTH_TARGET_SUBSTEPS = 4
+# The reference error estimate is a BDF2 rollout of the selected ROM, so it
+# only sees the modes the ROM carries.  When the ROM's fastest pole is this
+# far below the FOM's Gershgorin bound, the FOM has fast modes the estimate
+# cannot represent; it then bounds the slow-mode error alone and says so.
+_SPECTRAL_REACH_SLOW = 1e-4
+# Once the ROMs have converged, every candidate measures the reference's own
+# error and "estimate > measured" is decided by 1e-3 noise.  A candidate spread
+# no wider than the estimate, with the estimate at least this share of the
+# measured error, is the same fact read off the scan instead of off one row.
+_REFERENCE_SHARE_MIN = 0.5
 # Dominant-pole search on a large sparse FOM.  The first shift-invert point
 # sits this far left of the origin (relative to the Gershgorin bound); every
 # round that lands among fast poles moves the shift to -min|p| / shrink, at
@@ -561,13 +571,15 @@ class _Progress:
     creates a second one for the export phase), so ``elapsed_s`` is wall time
     since the fit started rather than since the newest instance.  The file is
     replaced atomically; a reader never sees a half-written JSON and a failed
-    write leaves the previous content in place.
+    write leaves the previous content in place.  ``fresh=True`` (the fit
+    entry) ignores a file left by an earlier run in the same output
+    directory; the later instances of the same run read the new start.
     """
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, fresh: bool = False) -> None:
         self._path = path
         self._started_unix: float | None = None
-        if path is None:
+        if path is None or fresh:
             return
         try:
             previous = json.loads(path.read_text(encoding="utf8"))
@@ -734,11 +746,13 @@ def zoh_step_response(
     return out
 
 
-def _truth_budget_hint(steps: int, t_solve: float, t_factor: float) -> str:
-    """Cost of a ``_TRUTH_TARGET_SUBSTEPS`` reference in budget and timeout terms."""
-    target = steps * _TRUTH_TARGET_SUBSTEPS * t_solve + 2.0 * t_factor
+def _truth_budget_hint(
+    steps: int, t_solve: float, t_factor: float, substeps: int = _TRUTH_TARGET_SUBSTEPS,
+) -> str:
+    """Cost of a ``substeps``-per-sample reference in budget and timeout terms."""
+    target = steps * int(substeps) * t_solve + 2.0 * t_factor
     return (
-        f"S={_TRUTH_TARGET_SUBSTEPS} needs about {target:.3g} s of truth budget "
+        f"S={int(substeps)} needs about {target:.3g} s of truth budget "
         f"(fit_surrogate timeout >= {2.0 * target:.3g} s)"
     )
 
@@ -1143,6 +1157,135 @@ def _reference_error_estimate(
     )
 
 
+def estimate_pole_shares(
+    a_r: np.ndarray, b_r: np.ndarray, c_r: np.ndarray, dt: float, steps: int,
+    substeps: int, top: int = 3,
+) -> dict[str, Any] | None:
+    """Per-pole share of the reference error estimate (diagnostic only).
+
+    Diagonalizes the selected ROM and repeats the reference's BDF2 rollout
+    (two backward-Euler half steps to start, exactly as :func:`_rollout`) on
+    every scalar mode ``x' = lam x + 1``, comparing it with the exact unit
+    step ``(exp(lam t) - 1) / lam`` on the sample grid.  A mode's share is
+    its input/output gain ``|V^-1 B_j|^2 |C v_j|^2`` times the squared rollout
+    error, divided by the gain-weighted exact response.  It answers *which*
+    poles make the estimate fall slowly with ``substeps``: a pole with
+    ``h |lam|`` of order one is outside BDF2's asymptotic range, so its error
+    drops by much less than 4x per substep doubling.  ``None`` when the ROM
+    cannot be diagonalized, a rollout diverges, or nothing is excited; the
+    caller reports the estimate without this breakdown then.
+    """
+    try:
+        values, vectors = np.linalg.eig(np.asarray(a_r, dtype=complex))
+        inverse = np.linalg.inv(vectors)
+    except np.linalg.LinAlgError:
+        return None
+    gains_in = inverse @ np.asarray(b_r, dtype=complex)
+    gains_out = np.asarray(c_r, dtype=complex) @ vectors
+    weights = (
+        np.sum(np.abs(gains_in) ** 2, axis=1) * np.sum(np.abs(gains_out) ** 2, axis=0)
+    )
+    count = values.size
+    if not count or not (np.isfinite(values).all() and np.isfinite(weights).all()):
+        return None
+    substeps = max(int(substeps), 1)
+    h = float(dt) / substeps
+    den_start = 1.0 - 0.5 * h * values
+    den_step = 3.0 - 2.0 * h * values
+    if np.any(np.abs(den_start) < 1e-300) or np.any(np.abs(den_step) < 1e-300):
+        return None
+    times = np.arange(int(steps) + 1) * float(dt)
+    slow = np.abs(values) < 1e-300
+    safe = np.where(slow, 1.0, values)
+    exact = np.where(
+        slow[None, :], times[:, None], np.expm1(times[:, None] * safe[None, :]) / safe[None, :],
+    )
+    rollout = np.zeros((int(steps) + 1, count), dtype=complex)
+    state = ((0.5 * h) / den_start + 0.5 * h) / den_start
+    previous = np.zeros(count, dtype=complex)
+    if substeps == 1:
+        rollout[1] = state
+    for k in range(1, int(steps) * substeps):
+        following = (4.0 * state - previous + 2.0 * h) / den_step
+        previous, state = state, following
+        if (k + 1) % substeps == 0:
+            rollout[(k + 1) // substeps] = state
+    if not (np.isfinite(rollout).all() and np.isfinite(exact).all()):
+        return None
+    error_energy = np.sum(np.abs(rollout - exact) ** 2, axis=0) * weights
+    response_energy = np.sum(np.abs(exact) ** 2, axis=0) * weights
+    total_error = float(error_energy.sum())
+    total_response = float(response_energy.sum())
+    if not (total_error > 0.0 and total_response > 0.0):
+        return None
+    ranked = np.argsort(-error_energy)
+    return {
+        "substeps": substeps,
+        "relative_l2_modal": float(np.sqrt(total_error / total_response)),
+        "top_poles": [
+            {
+                "real": float(values[j].real),
+                "imag": float(values[j].imag),
+                "share": float(error_energy[j] / total_error),
+                "h_abs_lambda": float(h * abs(values[j])),
+            }
+            for j in ranked[: max(int(top), 1)]
+        ],
+    }
+
+
+def _reference_limited(item: dict[str, Any]) -> bool:
+    """True when the reference's own error estimate exceeds the measured error."""
+    estimate = item.get("reference_error_estimate")
+    measured = (item.get("metrics") or {}).get("relative_l2")
+    return bool(
+        estimate is not None
+        and measured is not None
+        and float(measured) > 0.0
+        and float(estimate) > float(measured)
+    )
+
+
+def _plateau_limited(
+    items: list[dict[str, Any]], estimate: float | None, measured_max: float | None,
+) -> bool:
+    """True when the stable candidates all sit on a value the estimate explains.
+
+    Converged ROMs differ by far less than the reference's own error, so
+    the measured error is the reference's, not the ROM's; this is the
+    reference-limited fact seen across the scan rather than in one row.
+    """
+    if estimate is None or measured_max is None or len(items) < 2:
+        return False
+    maxima = [float(item["metrics"]["max_rel_l2"]) for item in items]
+    return bool(
+        max(maxima) - min(maxima) <= float(estimate)
+        and float(estimate) >= _REFERENCE_SHARE_MIN * float(measured_max)
+    )
+
+
+def _unresolved_veto(
+    unresolved_pairs: list[dict[str, Any]], max_truth_norm: float, threshold: float,
+) -> str | None:
+    """Absolute backstop for columns the relevance gate excluded.
+
+    Exclusion is a relative-error rule (truth norm below the gate).  An
+    excluded column whose absolute error is large against the largest
+    column is a real defect (a near-zero output predicted with a large
+    signal), not a denominator artifact, so it must still veto.
+    """
+    if not unresolved_pairs or max_truth_norm <= 0.0:
+        return None
+    worst = max(float(entry.get("error_norm") or 0.0) for entry in unresolved_pairs)
+    if worst <= threshold * max_truth_norm:
+        return None
+    return (
+        f"an unresolved output column has absolute error {worst:.3g}, above "
+        f"deployable_rel_l2 x max_truth_norm ({threshold:.3g} x {max_truth_norm:.3g}); "
+        "a near-zero output is predicted with a large signal"
+    )
+
+
 def effective_relative_l2(item: dict[str, Any]) -> float | None:
     """Measured ``max_rel_l2`` plus the reference's own discretization estimate.
 
@@ -1192,7 +1335,7 @@ def _select(candidates: list[dict[str, Any]], threshold: float) -> tuple[dict[st
 def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[str, Any]:
     config = settings(params)
     total_started = time.perf_counter()
-    progress = _Progress(progress_path)
+    progress = _Progress(progress_path, fresh=True)
     progress.write("load", source=str(source))
     system = load_state_space(source)
     fom_report = describe(system)
@@ -1427,7 +1570,24 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
     d_full = d_dense.copy()
     zoh_check = _implicit_euler_deviation(a_r, b_r, c_r, d_r, chosen["prediction"], dt, dense_limit)
     reference_error_estimate = chosen["reference_error_estimate"]
+    stable_built = [item for item in built if item["stable"]]
+    plateau_limited = _plateau_limited(
+        stable_built, reference_error_estimate, chosen["metrics"].get("max_rel_l2"),
+    )
     poles_sel = np.linalg.eigvals(a_r)
+    # Informational: how much of the FOM's spectral range the ROM carries.
+    # A small value means the estimate below is a slow-mode proxy only.
+    fom_spectral_bound = gershgorin_magnitude(a_std)
+    spectral_reach = (
+        float(np.max(np.abs(poles_sel)) / fom_spectral_bound)
+        if poles_sel.size and np.isfinite(poles_sel).all() and fom_spectral_bound > 0.0
+        else None
+    )
+    truth_substeps = truth_meta["truth_substeps_per_sample"]
+    pole_shares = (
+        estimate_pole_shares(a_r, b_r, c_r, dt, steps, int(truth_substeps))
+        if reference_error_estimate is not None and truth_substeps else None
+    )
     channels: list[dict[str, Any]] = []
     for input_index, input_name in enumerate(fom.input_names):
         for output_index, output_name in enumerate(fom.output_names):
@@ -1452,6 +1612,7 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "mean_rel_l2": item["metrics"]["mean_rel_l2"],
             "reference_error_estimate": item.get("reference_error_estimate"),
             "effective_relative_l2": effective_relative_l2(item),
+            "reference_limited": _reference_limited(item) or plateau_limited,
             "seconds": round(float(item["seconds"]), 3),
             "spectral_abscissa": item["spectral_abscissa"],
             **({"error": item["error"]} if item.get("error") else {}),
@@ -1486,11 +1647,7 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "the BDF2 reference rollout on the selected ROM diverged, so the "
             "reference's discretization error could not be estimated"
         )
-    if deployable_vetoes:
-        selected_deployable = False
-        selection_reason = f"{selection_reason}; vetoed: {'; '.join(deployable_vetoes)}"
     warnings: list[str] = []
-    truth_substeps = truth_meta["truth_substeps_per_sample"]
     if truth_meta["truth_substeps_capped"]:
         warnings.append(
             f"validation reference capped at {truth_substeps} BDF2 substeps per sample "
@@ -1505,12 +1662,13 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "kill the rollout"
         )
     validation_rel_l2 = chosen["metrics"]["relative_l2"]
-    if (
-        reference_error_estimate is not None
-        and validation_rel_l2 is not None
-        and float(validation_rel_l2) > 0.0
-        and reference_error_estimate > float(validation_rel_l2)
-    ):
+    reference_limited_by = (
+        "estimate_exceeds_measured" if _reference_limited(chosen)
+        else "candidates_share_the_reference_error" if plateau_limited
+        else "none"
+    )
+    reference_limited = reference_limited_by != "none"
+    if reference_limited:
         warnings.append(
             f"validation relative_l2 {float(validation_rel_l2):.3g} is below the reference "
             f"discretization error estimate {reference_error_estimate:.3g}; the measured "
@@ -1532,8 +1690,10 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "input": fom.input_names[input_index], "input_index": input_index,
             "output": fom.output_names[output_index], "output_index": output_index,
             "truth_norm": entry.get("truth_norm"), "error_norm": entry.get("error_norm"),
+            "relL2": entry.get("relL2"),
         })
     validation["unresolved_pairs"] = unresolved_pairs
+    max_truth_norm = float(validation.get("max_truth_norm") or 0.0)
     if unresolved_pairs:
         column_warnings.append(
             f"{len(unresolved_pairs)} (input, output) pairs have no resolvable output within "
@@ -1541,8 +1701,65 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "validation.unresolved_pairs). If unexpected, check for zero output rows or raise "
             "horizon_factor"
         )
+        unresolved_veto = _unresolved_veto(
+            unresolved_pairs, max_truth_norm, float(config["deployable_rel_l2"]),
+        )
+        if unresolved_veto:
+            deployable_vetoes.append(unresolved_veto)
     warnings.extend(column_warnings)
+    if reference_limited:
+        measured_max = float(validation["max_rel_l2"])
+        bound = measured_max + float(reference_error_estimate)
+        t_solve_meta = truth_meta["truth_t_solve"]
+        t_factor_meta = truth_meta["truth_t_factor"]
+        budget_note = (
+            "; " + _truth_budget_hint(
+                steps, float(t_solve_meta), float(t_factor_meta), 2 * int(truth_substeps),
+            )
+            if t_solve_meta is not None and t_factor_meta is not None and truth_substeps
+            else ""
+        )
+        warnings.append(
+            f"measured max_rel_l2 {measured_max:.3g} is dominated by the reference's own "
+            f"discretization error (estimate {reference_error_estimate:.3g}); the ROM error is "
+            f"bounded by {bound:.3g}{budget_note}"
+        )
+    validation["reference_limited"] = reference_limited
+    validation["reference_limited_by"] = reference_limited_by
     validation["effective_relative_l2"] = effective_relative_l2(chosen)
+    if (
+        reference_error_estimate is not None
+        and spectral_reach is not None
+        and spectral_reach < _SPECTRAL_REACH_SLOW
+    ):
+        warnings.append(
+            f"spectral_reach {spectral_reach:.3g}: the ROM carries none of the FOM's fast "
+            "modes (max |ROM pole| / Gershgorin bound); fast modes are outside the reference "
+            "proxy, so reference_error_estimate bounds the slow-mode error only"
+        )
+    if deployable_vetoes:
+        selected_deployable = False
+        selection_reason = f"{selection_reason}; vetoed: {'; '.join(deployable_vetoes)}"
+    elif reference_limited:
+        stable_items = stable_built
+        if stable_items:
+            stable_orders = sorted(int(item["order"]) for item in stable_items)
+            stable_maxima = [float(item["metrics"]["max_rel_l2"]) for item in stable_items]
+            spans = (
+                f"candidate max_rel_l2 spans {min(stable_maxima):.3g}-{max(stable_maxima):.3g} "
+                f"against a reference estimate {reference_error_estimate:.3g}"
+            )
+            if plateau_limited:
+                selection_reason += (
+                    f"; orders {'/'.join(str(order) for order in stable_orders)} indistinguishable "
+                    f"at S={truth_substeps} (reference-limited): {spans}; the order choice is not "
+                    "resolved by this reference; smallest deployable order selected"
+                )
+            else:
+                selection_reason += (
+                    f"; reference-limited at S={truth_substeps}: {spans}, so differences below "
+                    "the estimate are not resolved; smallest deployable order selected"
+                )
     projection = {
         "method": chosen["method"],
         "shifts": [{"real": float(shift.real), "imag": float(shift.imag)} for shift in shifts],
@@ -1573,12 +1790,23 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
         "truth_seconds": round(float(truth_seconds), 3),
         "krylov_basis_columns": basis_columns,
         "reference_error_estimate": reference_error_estimate,
+        "spectral_reach": spectral_reach,
+        "spectral_reach_note": (
+            "max |ROM pole| / Gershgorin bound of the FOM; far below 1 means the "
+            "reference_error_estimate is a slow-mode proxy that bounds the slow-mode "
+            "discretization error only (informational, not a veto)"
+        ),
+        **({"estimate_pole_shares": pole_shares} if pole_shares else {}),
         **({
             "reference_error_note": (
                 "BDF2 rollout of the selected ROM with the reference's own substeps, "
                 "compared against its exact ZOH response; a proxy for the reference's "
                 "discretization error, not for the ROM error; added to max_rel_l2 by "
-                "validation.effective_relative_l2 and the deployability decision"
+                "validation.effective_relative_l2 and the deployability decision; "
+                "validation.reference_limited is true when the estimate exceeds the "
+                "measured relative_l2, or when every stable candidate sits on one value "
+                "the estimate explains (validation.reference_limited_by names which); "
+                "the measured error is then the reference's own, not the ROM's"
             ),
         } if reference_error_estimate is not None else {}),
     }
@@ -1645,6 +1873,9 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
             "validation_rel_l2": chosen["metrics"]["relative_l2"],
             "validation_effective_relative_l2": validation["effective_relative_l2"],
             "reference_error_estimate": reference_error_estimate,
+            "reference_limited": reference_limited,
+            "reference_limited_by": reference_limited_by,
+            "spectral_reach": spectral_reach,
             "truth_substeps_per_sample": truth_meta["truth_substeps_per_sample"],
             "truth_substeps_rule": truth_meta["truth_substeps_rule"],
             "truth_budget_seconds": truth_meta["truth_budget_seconds"],

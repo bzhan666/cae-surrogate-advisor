@@ -1,5 +1,94 @@
 # Changelog
 
+## v0.25.3 - 2026-12-24（Route F 真值受限标记 + 极点分解；Route D 发行版歧义；progress 时钟；冒烟路径）
+
+### Fixed
+
+- **P2-A 真值受限（reference-limited）时报告不说**：MotorShaft `S=2` 时测得
+  `relative_l2` 1.399e-5 低于参考自身的误差估计 2.078e-5，`order_scan` 的
+  24/48/72 阶 max 2.834/2.862/2.861e-5 分不开，但 fit 只报数字，不说明
+  "测到的是参考的离散误差"。新增 `validation.reference_limited`
+  （`reference_error_estimate > relative_l2`）、`validation.reference_limited_by`
+  和 `train_metrics.reference_limited / reference_limited_by`，`order_scan`
+  每行同名字段。warning 两条：第一条沿用 "measured error is not resolved by
+  the reference"；第二条 "measured max_rel_l2 X is dominated by the reference's
+  own discretization error (estimate Y); the ROM error is bounded by X+Y; S=2S
+  needs about ... s of truth budget (fit_surrogate timeout >= ... s)"。
+  `projection.estimate_pole_shares` 对 ROM 做特征分解，按
+  `|V^-1 B|^2 |C V|^2` 加权逐极点算 BDF2 与精确 ZOH 的份额（`top_poles`：
+  real / imag / share / `h_abs_lambda`），直接回答 "est 为什么每翻倍只减半"
+  （`S=2` 时 h|lambda| 大，BDF2 不在二阶渐近区）。加法口径
+  `effective_relative_l2 = max_rel_l2 + est` 保持不变（它是上界）。
+  - **对提案的一处扩展**：候选收敛后 rel 与 est 相等到 1e-3（0.998–1.0004），
+    `est > rel` 在平台上是抛硬币，同一 `order_scan` 一半 True 一半 False。
+    加第二条规则 `_plateau_limited`：稳定候选的 `max_rel_l2` 极差 <= est 且
+    est >= 0.5 x max_rel_l2 时同样标记，`reference_limited_by` =
+    `candidates_share_the_reference_error`。B 跑（24 阶 1.946e-5 对 est
+    9.73e-6，48/72 阶更低）不满足极差条件，仍为 false。
+  - `selection_reason` 只在未 veto 且 reference-limited 时追加说明：极差 <= est
+    写 "orders a/b/c indistinguishable at S=N (reference-limited): candidate
+    max_rel_l2 spans lo-hi against a reference estimate E; the order choice is
+    not resolved by this reference; smallest deployable order selected"；候选
+    分得开时写 "reference-limited at S=N: ... spans ..., so differences below
+    the estimate are not resolved; smallest deployable order selected"。veto
+    路径不写这句（reason 已带 vetoed）。
+  - `projection.spectral_reach` = max |ROM pole| / Gershgorin 界；< 1e-4 时
+    warning "the ROM carries none of the FOM's fast modes; fast modes are
+    outside the reference proxy, so reference_error_estimate bounds the
+    slow-mode error only"。
+- **P3-A `progress.json` 继承陈旧文件的 `started_unix`**：`fit()` 入口的
+  `_Progress(progress_path, fresh=True)` 忽略旧文件，同一 `output` 目录第二次
+  跑不再把两次之间的间隔算进 `elapsed_s`；export / done 阶段仍沿用 fit 的时钟。
+- **P3-B `packages_distributions` 歧义丢掉核心包**：`physicsnemo` 同时由
+  `nvidia-physicsnemo.sym` 和 `nvidia-physicsnemo` 提供，`_dependency_closure`
+  把核心包当作 `.sym` 的依赖删掉，`inference/requirements.txt` 两行都不剩
+  （容器冒烟 53/54 的唯一 FAIL；开发机说的"取第一个"不对，是闭包去重）。
+  同一 import name 的候选里，被其他候选 requires 的基础包保留、其余丢弃；
+  `runtime_requirements.ambiguous_distributions` 记
+  `{module, candidates, chosen, dropped, reason}`，manifest 透传 `ambiguous_note`。
+- **P3-C 1e-6 列规则**：`column_metrics` docstring 改为"低于 1e-6 x 最大列范数的
+  相关性门限，不参与 max_rel_l2"（不是"分辨不了"）；`per_column` 对
+  unresolved 列也给 `relL2`；`validation` 新增 `unresolved_ratio`、
+  `max_truth_norm`、`unresolved_rel_l2_max`；`_unresolved_veto` 抽成函数：
+  未分辨列的绝对误差 > deployable_rel_l2 x max_truth_norm 才 veto。
+  MotorShaft 的 6 对 relL2 6.4e-6…2.25e-5 全是良定义的数，不触发。
+- **P3-D 冒烟从其他目录启动 FAIL**：`SmokeContext.run` 给子进程注入
+  `PYTHONPATH = <checkout> + 原值`；从上一级目录 `--only planning` 13/13。
+- **P3-E 宽谱夹具**：n=600 纯对角 13 量级谱会触发 `splu` 主元比 2.5e-13 <
+  1e-12 的奇异误报（启发式，本轮不动）；且 n <= 1000 走精确参考，est=None，
+  scope warning 永不触发。夹具改为 n=1600、谱 2.5e-3…1e8（主元比 2.5e-11
+  通过）。本夹具 est/真值约 1.2、无平台，所以 truth S4/S16 = 6.37e-5 /
+  2.48e-6 和 est(S=4) 7.64e-5、est(S=16) 7.28e-7 只记录不断言。
+
+### Tests
+
+- 新增 `route F flags a converged order scan as reference-limited on every row`
+  （orders 20/28/36，极差 1e-7 对 est 4.5e-4）、`route F does not call
+  distinguishable orders indistinguishable`（orders 8/16/24）、`route F
+  unresolved-column backstop vetoes only on absolute error`、`route F starts a
+  new fit's progress clock instead of inheriting a stale file`、`route d
+  resolves an import name shipped by several distributions to the base package`。
+- 本机 248 PASS / 2 SKIP（基线 240 / 2；route-f 34 -> 41，route-d-template +1）。
+
+### Verified on MotorShaft (186,527 states, `timeout` 1800, budget picked S=2)
+
+- ROM 响应与 v0.25.2 的 A 跑逐位相同：`relative_l2` 1.3988e-5、`max_rel_l2`
+  2.8336e-5、`effective_relative_l2` 4.9121e-5，24 阶，deployable 不变。
+- `reference_limited: true`（`estimate_exceeds_measured`，est 2.078e-5）；
+  24/48/72 阶 max 2.834/2.862/2.861e-5 三行均标记；`selection_reason` 写
+  "orders 24/48/72 indistinguishable at S=2 (reference-limited)"。
+- warning "the ROM error is bounded by 4.91e-05; S=4 needs about 1.19e+03 s of
+  truth budget (fit_surrogate timeout >= 2.38e+03 s)"；`spectral_reach`
+  1.26e-7 触发 scope warning；`estimate_pole_shares`：-18.75 实极点 36.9%
+  （h|lambda| 37.1），-1.21 +/- 1.10j 各 25.0%（h|lambda| 3.23），与
+  `cae_v0252_est_real.py` 的参考实现一致。
+- 墙钟 1168 s（v0.25.2 的 A 跑 1093 s；truth 868 s 对 770 s，同一 S=2）。
+
+### Not verified here
+
+- 容器冒烟 `--only route-d-template,route-d-docker` 与 `image_source ==
+  "parameter"`：本机无 Docker，开发机验。
+
 ## v0.25.2 - 2026-12-23（Route F 宽谱修复：主导极点包住搜索、零输出列剔除；Route D CPU 构建绕过 TE LayerNorm；`image=` 覆盖）
 
 ### Fixed

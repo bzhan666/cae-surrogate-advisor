@@ -184,6 +184,23 @@ attached as the vendor baseline.
    ships as deployable. `projection.truth_substeps_rule` says whether the
    count came from the budget (`wall_clock_budget`), from `truth_substeps=`
    (`explicit_parameter`) or from the exact reference (`exact_reference`).
+   When the estimate exceeds the measured `relative_l2`, or every stable
+   candidate sits on one value the estimate explains (scan spread no wider
+   than the estimate), the fit is reference-limited: the measured error is
+   the reference's own, not the ROM's. `validation.reference_limited` and
+   `reference_limited_by` (`estimate_exceeds_measured` /
+   `candidates_share_the_reference_error`) say which rule fired, every
+   `order_scan` row carries the flag, a warning bounds the ROM error by
+   `max_rel_l2 + estimate` and prices the finer reference (`S=8 needs about
+   ... s of truth budget`), and `selection_reason` names the plateau when
+   the orders cannot be told apart at this substep count.
+   `projection.estimate_pole_shares` decomposes the estimate by ROM pole
+   (`top_poles`: real / imag / share / `h_abs_lambda`), which shows whether
+   the substep count is still outside the second-order asymptotic range of
+   a particular pole; `projection.spectral_reach` (max |ROM pole| over the
+   FOM's Gershgorin bound) is below 1e-4 when the ROM carries none of the
+   FOM's fast modes, in which case the estimate bounds the slow-mode error
+   alone and a warning says so.
    `implicit_euler_deviates_from_package_by` is recorded for Modelica
    integrators that default to implicit Euler (informational, not a veto).
    `progress.json` beside the fit result tracks `load` / `basis` / `truth` /
@@ -305,6 +322,10 @@ the YAML front matter.
 ```bash
 python cae_surrogate_advisor/scripts/tests/run_smoke_tests.py
 ```
+
+The suite can be started from any working directory: the test subprocesses
+get the checkout on `PYTHONPATH`. `--only route-f,...` runs a subset and
+`--workdir` chooses where fixtures and outputs go.
 
 CI runs compile, pyflakes, ruff and mypy over the whole package on Python
 3.10-3.13 for Linux and Windows. A separate Ubuntu adapter job installs

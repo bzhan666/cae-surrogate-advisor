@@ -80,32 +80,46 @@ _PER_COLUMN_WORST = 8
 _PER_COLUMN_UNRESOLVED_LIMIT = 64
 
 
-def column_metrics(prediction, truth) -> dict[str, Any]:
+def column_metrics(
+    prediction, truth, unresolved_ratio: float = _UNRESOLVED_COLUMN_RATIO,
+) -> dict[str, Any]:
     """Canonical validation block shared by every route fitter.
 
     ``max_rel_l2`` / ``mean_rel_l2`` are per output column; ``relative_l2``
     is the overall error.  Every route writes this block under
     ``model["validation"]`` so exporters need no route-specific keys.
 
-    A column whose truth norm is at or below ``1e-6`` of the largest column
-    norm cannot resolve a relative error: a zero-output channel used to
-    report ``|pred| / 1e-30`` (1e23) and lock ``max_rel_l2`` there, silently.
-    Such columns are listed in ``unresolved_columns`` and left out of
-    ``max_rel_l2`` / ``mean_rel_l2``; ``per_column`` carries their norms and
-    the worst resolved columns.  ``max_rel_l2`` is always a finite float:
-    when nothing is resolvable it falls back to the 1e-30 denominator (still
-    huge, still not deployable) and ``warnings`` says so.
+    A column whose truth norm is at or below ``unresolved_ratio`` (default
+    ``1e-6``) of the largest column norm falls under the relevance gate: its
+    relative error is well defined unless the channel is exactly zero, but a
+    zero-output channel used to report ``|pred| / 1e-30`` (1e23) and lock
+    ``max_rel_l2`` there, silently.  Such columns are listed in
+    ``unresolved_columns`` and left out of ``max_rel_l2`` / ``mean_rel_l2``;
+    ``per_column`` carries their norms and numeric ``relL2`` plus the worst
+    resolved columns, ``unresolved_rel_l2_max`` is the largest numeric
+    ``relL2`` among them, and ``max_truth_norm`` / ``unresolved_ratio`` are
+    reported so the gate can be audited (absolute check: ``error_norm`` of
+    an excluded column against ``max_truth_norm``).  ``max_rel_l2`` is
+    always a finite float: when nothing is resolvable it falls back to the
+    1e-30 denominator (still huge, still not deployable) and ``warnings``
+    says so.
     """
     pred = np.asarray(prediction, dtype=float)
     ref = np.asarray(truth, dtype=float)
     if pred.ndim == 1:
         pred = pred.reshape(-1, 1)
         ref = ref.reshape(-1, 1)
+    ratio = float(unresolved_ratio)
+    if not np.isfinite(ratio) or ratio < 0.0:
+        raise ValueError(
+            f"unresolved_ratio must be a finite non-negative number, got {unresolved_ratio!r}"
+        )
     delta = pred - ref
     truth_norms = np.atleast_1d(np.asarray(_scaled_norm(ref, axis=0), dtype=float))
     error_norms = np.atleast_1d(np.asarray(_scaled_norm(delta, axis=0), dtype=float))
     rel = error_norms / np.maximum(truth_norms, 1e-30)
-    floor = _UNRESOLVED_COLUMN_RATIO * float(np.max(truth_norms)) if truth_norms.size else 0.0
+    max_truth_norm = float(np.max(truth_norms)) if truth_norms.size else 0.0
+    floor = ratio * max_truth_norm
     resolved = truth_norms > max(floor, 1e-30)
     warnings: list[str] = []
     if resolved.any():
@@ -129,7 +143,7 @@ def column_metrics(prediction, truth) -> dict[str, Any]:
         {
             "column": index, "truth_norm": float(truth_norms[index]),
             "error_norm": float(error_norms[index]),
-            "relL2": float(rel[index]) if resolved[index] else None,
+            "relL2": float(rel[index]),
             "unresolved": not bool(resolved[index]),
         }
         for index in sorted(set(listed) | set(worst))
@@ -141,6 +155,11 @@ def column_metrics(prediction, truth) -> dict[str, Any]:
         "max_abs": float(np.abs(delta).max()),
         "relative_l2": relative_l2(pred, ref),
         "unresolved_columns": unresolved,
+        "max_truth_norm": max_truth_norm,
+        "unresolved_ratio": ratio,
+        **({
+            "unresolved_rel_l2_max": float(max(rel[index] for index in unresolved)),
+        } if unresolved else {}),
         **({"per_column": per_column} if per_column else {}),
         **({"per_column_omitted": omitted} if omitted else {}),
         "warnings": warnings,

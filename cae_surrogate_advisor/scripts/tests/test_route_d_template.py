@@ -8,6 +8,8 @@ import re
 import shutil
 import sys
 import time
+import types
+from unittest import mock
 
 from linearity_common import baseline_warning
 from smoke_lib import cae_runtime, np
@@ -154,6 +156,44 @@ def run(ctx):
           and "torch" not in merged_by_name and "numpy" not in merged_by_name,
           json.dumps({"geo": declared_geo, "mgn": declared_mgn,
                       "merged": merged})[:400])
+
+    # v0.25.3 P3-B: ``physicsnemo`` is shipped by both nvidia-physicsnemo
+    # and its add-on nvidia-physicsnemo.sym, which requires the base package.
+    # Registering both let the root pruning drop the base package and leave
+    # only the add-on in requirements.txt (the container's 53/54).  A fake
+    # metadata mapping resolves the ambiguity to the base package and
+    # records it; no physicsnemo install is needed for this part.
+    import importlib.metadata as metadata_mod  # noqa: PLC0415
+
+    fake_requires = {
+        "nvidia-physicsnemo.sym": ["nvidia-physicsnemo>=2.0", "torch"],
+        "nvidia-physicsnemo": [],
+        "torch": [],
+    }
+    sys.modules["physicsnemo"] = types.ModuleType("physicsnemo")
+    try:
+        before = set(sys.modules) - {"physicsnemo"}
+        with mock.patch.object(
+            metadata_mod, "packages_distributions",
+            return_value={"physicsnemo": ["nvidia-physicsnemo.sym", "nvidia-physicsnemo"]},
+        ), mock.patch.object(
+            metadata_mod, "requires", side_effect=lambda name: fake_requires.get(name, []),
+        ), mock.patch.object(metadata_mod, "version", return_value="2.0.0"):
+            ambiguous = importer._runtime_requirements(
+                before, static_files=(builtin_dir / "entry_geotransolver_crash.py",))
+    finally:
+        del sys.modules["physicsnemo"]
+    ambiguous_records = ambiguous.get("ambiguous_distributions") or [{}]
+    check("route d resolves an import name shipped by several distributions to the base package",
+          [item.get("distribution") for item in ambiguous.get("packages") or []]
+          == ["nvidia-physicsnemo"]
+          and str(ambiguous.get("source")) == "static_imports"
+          and ambiguous_records[0].get("module") == "physicsnemo"
+          and ambiguous_records[0].get("chosen") == ["nvidia-physicsnemo"]
+          and ambiguous_records[0].get("dropped") == ["nvidia-physicsnemo.sym"]
+          and ambiguous_records[0].get("candidates")
+          == ["nvidia-physicsnemo", "nvidia-physicsnemo.sym"],
+          json.dumps(ambiguous)[:400])
 
     # 1.5 (real layout): SHIFT-Crash arrays are stamped t0.120, not t12, and
     # time_index="all" must keep [N, T, C] ordered per step, not per field.
@@ -572,6 +612,7 @@ def _run_template_end_to_end(ctx, job_dir, data_npz):
           and set(requirements_lines) == expected_requirements
           and requirements_lines.count("torch>=2.0") == 1
           and all(item.get("module") not in ("torch", "numpy") for item in declared)
+          and not any(str(item.get("distribution", "")).endswith(".sym") for item in declared)
           and (
               manifest["inference"]["runtime_requirements"].get("source")
               == "static_imports+template_declared"

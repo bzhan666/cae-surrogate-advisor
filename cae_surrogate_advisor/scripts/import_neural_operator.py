@@ -437,6 +437,16 @@ def _runtime_requirements(
     template). Only roots are kept: a distribution that another listed
     distribution already requires is installed with it.
 
+    ``packages_distributions`` can map one import name to several
+    distributions: ``physicsnemo`` is shipped by both ``nvidia-physicsnemo``
+    and its add-on ``nvidia-physicsnemo.sym``, which requires the base
+    package.  Registering both made the root pruning below drop the base
+    package (it is a dependency of the add-on) and leave only the add-on in
+    ``requirements.txt``.  When a module resolves to several candidates the
+    ones that another candidate requires are kept and the rest dropped; the
+    decision is recorded in ``ambiguous_distributions``.  Candidates with no
+    such dependency among them are all kept.
+
     ``declared`` are distributions the template names in
     ``extra_runtime_requirements``; they are added when an import scan cannot
     see them and marked ``declared`` in the package record.
@@ -471,6 +481,7 @@ def _runtime_requirements(
         mapping = {}
     roots: dict[str, dict] = {}
     unresolved: list[str] = []
+    ambiguous: list[dict] = []
     site_dirs = [
         Path(item).resolve()
         for item in [*site.getsitepackages(), site.getusersitepackages()]
@@ -492,6 +503,28 @@ def _runtime_requirements(
             item for item in resolved
             if _normalized_requirement(item) not in excluded
         ]
+        if len(distributions) > 1:
+            keys = {item: _normalized_requirement(item) for item in distributions}
+            base = [
+                item for item in distributions
+                if any(
+                    keys[item] in _requires_names(other)
+                    for other in distributions if other != item
+                )
+            ]
+            if base:
+                dropped = [item for item in distributions if item not in base]
+                ambiguous.append({
+                    "module": name,
+                    "candidates": sorted(distributions),
+                    "chosen": sorted(base),
+                    "dropped": sorted(dropped),
+                    "reason": (
+                        "dropped candidates require a kept candidate, so the kept "
+                        "one is the base distribution to install"
+                    ),
+                })
+                distributions = base
         if not distributions:
             # A module inside site-packages without its own distribution is
             # bundled in another installed package, and a module that is not
@@ -558,6 +591,7 @@ def _runtime_requirements(
     return {
         "packages": packages,
         "unresolved_modules": sorted(unresolved),
+        "ambiguous_distributions": ambiguous,
         "source": source,
     }
 
@@ -683,6 +717,12 @@ def _write_metadata(
                     "imported top-level modules without their own distribution "
                     "and outside site-packages; expected to be only modules "
                     "shipped with this package"
+                ),
+                "ambiguous_distributions": runtime_requirements.get("ambiguous_distributions") or [],
+                "ambiguous_note": (
+                    "import names shipped by several installed distributions; only "
+                    "the base distribution a candidate requires is listed in "
+                    "packages (the add-on is installed with it)"
                 ),
             },
         },

@@ -121,7 +121,19 @@ class SmokeContext:
     def run(self, args):
         import subprocess
 
-        proc = subprocess.run([sys.executable, *args], capture_output=True, text=True)
+        # A ``python -c`` child has no script directory of its own, so
+        # whether ``cae_surrogate_advisor`` imports used to depend on the
+        # caller's cwd: the suite passed from the repository root and failed
+        # from one level up.  Put the tree under test first on PYTHONPATH
+        # (the checkout in repository mode; site-packages already holds the
+        # installed package in installed mode, where REPOSITORY_ROOT is
+        # site-packages itself, never the checkout).
+        env = dict(os.environ)
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = str(REPOSITORY_ROOT) + (os.pathsep + existing if existing else "")
+        proc = subprocess.run(
+            [sys.executable, *args], capture_output=True, text=True, env=env,
+        )
         return proc.returncode, proc.stdout + proc.stderr
 
     def check(self, name, ok, detail=""):
