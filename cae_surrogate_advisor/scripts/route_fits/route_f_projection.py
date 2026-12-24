@@ -1201,8 +1201,8 @@ def estimate_pole_shares(
         slow[None, :], times[:, None], np.expm1(times[:, None] * safe[None, :]) / safe[None, :],
     )
     rollout = np.zeros((int(steps) + 1, count), dtype=complex)
-    state = ((0.5 * h) / den_start + 0.5 * h) / den_start
-    previous = np.zeros(count, dtype=complex)
+    state: np.ndarray = ((0.5 * h) / den_start + 0.5 * h) / den_start
+    previous: np.ndarray = np.zeros(count, dtype=complex)
     if substeps == 1:
         rollout[1] = state
     for k in range(1, int(steps) * substeps):

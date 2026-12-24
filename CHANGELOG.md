@@ -59,6 +59,9 @@
   scope warning 永不触发。夹具改为 n=1600、谱 2.5e-3…1e8（主元比 2.5e-11
   通过）。本夹具 est/真值约 1.2、无平台，所以 truth S4/S16 = 6.37e-5 /
   2.48e-6 和 est(S=4) 7.64e-5、est(S=16) 7.28e-7 只记录不断言。
+- CI Python 3.10 矩阵 mypy 失败（`estimate_pole_shares` 的 BDF2 模态滚动里
+  `state` / `previous` 被推断成一维 ndarray，循环内换赋的 `following` 在 3.10 的
+  numpy stub 下是任意形状）；两处显式标注 `np.ndarray`，运行时不变。
 
 ### Tests
 
