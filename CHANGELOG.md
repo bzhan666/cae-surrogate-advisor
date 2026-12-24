@@ -87,10 +87,32 @@
   `cae_v0252_est_real.py` 的参考实现一致。
 - 墙钟 1168 s（v0.25.2 的 A 跑 1093 s；truth 868 s 对 770 s，同一 S=2）。
 
-### Not verified here
+### Verified on the dev machine (2026-12-24; Windows 11, Docker Desktop 29.2.1, RTX 3090, 20 cores)
 
-- 容器冒烟 `--only route-d-template,route-d-docker` 与 `image_source ==
-  "parameter"`：本机无 Docker，开发机验。
+本机无 Docker，以下由开发机回传（`F:\cae-surrogate-advisor-0.25.3\TEST_REPORT.md`）：
+
+- 容器冒烟 `--only route-d-template,route-d-docker`（`--gpus all`）：55/55 PASS，
+  rc 0（开发机有 torch 栈，MGN 端到端 / 包构建 / 预测都真跑；本机无 torch，
+  这些项不计入）。上轮唯一 FAIL `mgn package declares torch-scatter for the
+  runtime` 关闭：`source = static_imports+template_declared`，
+  `inference/requirements.txt` 含 nvidia-physicsnemo / torch-geometric /
+  torch-scatter / warp-lang<1.13；manifest `ambiguous_distributions` =
+  chosen `nvidia-physicsnemo`、dropped `nvidia-physicsnemo.sym`。
+- `run_training(runner="docker", image="physicsnemo-norne:26.03", wait=True)`：
+  `job.json.runner.image_source == "parameter"`；`result.runtime` =
+  `{cgroup_cpu_quota: null, thread_pools: 20, affinity_cpus: 20, device: cuda,
+  layer_norm_backend: te}`。`runner="auto"` + 未拉取的 `:99.99` 镜像保持
+  native、不下载，note 给出 pull 命令。
+- 镜像 `physicsnemo:26.03` 内栈：torch 2.10.0a0+a36e1d39eb.nv26.01、physicsnemo
+  2.0.0、torch_scatter 2.1.2、torch_geometric 2.7.0、pyvista 0.47.1、warp 1.11.1；
+  nproc 20，cgroup `cpu.max = max 100000`（无配额）。
+- MotorShaft Run A：墙钟 894 s（本机 1168 s）；`relative_l2` 1.39857e-5 对本机
+  1.3988e-5，第 5 位有效数字不同。v0.25.3 不改 ROM 响应路径，两台机器各自的
+  v0.25.2 -> v0.25.3 都逐位相同，跨机差异应是 BLAS/LAPACK 线程数与库版本带来的
+  求和顺序差异（未单独验证）；两值都低于 est 2.078e-5，所有标记与本机一致。
+  `relative_l2_modal` 2.837e-5 对实测 `max_rel_l2` 2.834e-5（极点份额的模态估计
+  复现实测值到 0.1%）；极点份额 36.9% / 25.0% / 25.0%、`spectral_reach`
+  1.2606e-7 与本机一致。
 
 ## v0.25.2 - 2026-12-23（Route F 宽谱修复：主导极点包住搜索、零输出列剔除；Route D CPU 构建绕过 TE LayerNorm；`image=` 覆盖）
 
