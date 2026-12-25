@@ -90,8 +90,9 @@ _MAX_STEPS = 50_000
 # model neither runs for hours nor gets killed by the fitter timeout.
 _EXACT_REFERENCE_ORDER = 1000
 _MAX_SUBSTEPS = 64
-# Default share of the wall clock the full-order reference may spend when
-# fit() is called directly; fit_surrogate passes 0.5 x its own timeout.
+# Default wall-clock budget for the full-order reference when fit() is called
+# directly or as a detached job; a synchronous fit_surrogate call passes half
+# of its own timeout instead.  Mirrored by cae_fitting.DEFAULT_TRUTH_BUDGET.
 _DEFAULT_TRUTH_BUDGET = 900.0
 _PROGRESS_EVERY = 10
 # Substep count the budget hints are phrased for: the smallest count whose
@@ -753,7 +754,8 @@ def _truth_budget_hint(
     target = steps * int(substeps) * t_solve + 2.0 * t_factor
     return (
         f"S={int(substeps)} needs about {target:.3g} s of truth budget "
-        f"(fit_surrogate timeout >= {2.0 * target:.3g} s)"
+        f"(truth_budget_seconds >= {target:.3g} s; a synchronous fit_surrogate "
+        f"call needs timeout >= {2.0 * target:.3g} s)"
     )
 
 
@@ -807,7 +809,7 @@ def reference_response(
             f"the full-order reference needs about {needed:.3g} s at 1 BDF2 substep "
             f"({steps} steps x {t_solve:.3g} s per solve + 2 factorizations x "
             f"{t_factor:.3g} s) but the truth budget is {budget:.3g} s; raise "
-            "truth_budget_seconds (or the fit_surrogate timeout), lower steps, or "
+            "truth_budget_seconds (a synchronous call: its timeout), lower steps, or "
             f"shorten the horizon; {_truth_budget_hint(steps, t_solve, t_factor)}"
         )
     affordable = int(max(budget - 2.0 * t_factor, 0.0) // max(steps * t_solve, 1e-12))
@@ -1639,7 +1641,7 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
         deployable_vetoes.append(
             f"reference discretization error estimate {reference_error_estimate:.3g} cannot "
             f"resolve deployable_rel_l2 {config['deployable_rel_l2']:.3g}; raise "
-            "truth_budget_seconds (or the fit_surrogate timeout) for more BDF2 substeps"
+            "truth_budget_seconds (a synchronous call: its timeout) for more BDF2 substeps"
             + hint
         )
     if chosen.get("reference_error_unresolved"):
@@ -1658,8 +1660,8 @@ def fit(source: Path, params: dict, progress_path: Path | None = None) -> dict[s
     if truth_meta["truth_budget_exceeded"]:
         warnings.append(
             f"explicit truth_substeps={truth_substeps} exceeds the truth budget "
-            f"({float(truth_meta['truth_budget_seconds']):g} s); the fitter timeout may "
-            "kill the rollout"
+            f"({float(truth_meta['truth_budget_seconds']):g} s); a synchronous "
+            "call's timeout may kill the rollout"
         )
     validation_rel_l2 = chosen["metrics"]["relative_l2"]
     reference_limited_by = (

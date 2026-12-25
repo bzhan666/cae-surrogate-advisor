@@ -14,6 +14,7 @@ import time
 
 from smoke_lib import cae_runtime, mcp_mod
 
+from cae_surrogate_advisor import cae_jobs
 from cae_surrogate_advisor import cae_route_d as route_d
 
 ROUTE_D_ENTRY = '''import json
@@ -378,10 +379,10 @@ def run(ctx):
             return None
 
         with (
-            mock.patch.object(route_d.os, "kill", kill_ok),
-            mock.patch.object(route_d.os, "waitpid", waitpid),
+            mock.patch.object(cae_jobs.os, "kill", kill_ok),
+            mock.patch.object(cae_jobs.os, "waitpid", waitpid),
         ):
-            return route_d._posix_pid_exists(4242)
+            return cae_jobs._posix_pid_exists(4242)
 
     def not_a_child(pid, flags):
         raise ChildProcessError
@@ -406,11 +407,11 @@ def run(ctx):
             kill_calls.append((pid, sig))
 
         with (
-            mock.patch.object(route_d.os, "killpg", killpg_esrch),
-            mock.patch.object(route_d.os, "kill", kill_ok),
-            mock.patch.object(route_d, "_pid_exists", return_value=False),
+            mock.patch.object(cae_jobs.os, "killpg", killpg_esrch),
+            mock.patch.object(cae_jobs.os, "kill", kill_ok),
+            mock.patch.object(cae_jobs, "_pid_exists", return_value=False),
         ):
-            route_d._terminate_process(4242, 1)
+            cae_jobs._terminate_process(4242, 1)
         check("route d posix terminate falls back to os.kill",
               kill_calls and kill_calls[0][0] == 4242,
               json.dumps(kill_calls)[:200])
@@ -469,7 +470,7 @@ def run(ctx):
           and forced.get("alive") is False,
           json.dumps({"refused": refused, "forced": forced})[:240])
     if route_d.job_status(str(force_dir)).get("alive") is True:
-        route_d._terminate_process(force_pid, 5)
+        cae_jobs._terminate_process(force_pid, 5)
 
     # Windows: skip the wait on a nonzero rc, then force.  Each taskkill
     # gets its own budget, so a console process (graceful rc=255 after
@@ -483,9 +484,9 @@ def run(ctx):
         )
         try:
             started_at = time.time()
-            route_d._terminate_process(victim.pid, 2)
+            cae_jobs._terminate_process(victim.pid, 2)
             elapsed = time.time() - started_at
-            alive = route_d._pid_exists(victim.pid)
+            alive = cae_jobs._pid_exists(victim.pid)
         finally:
             if victim.poll() is None:
                 victim.kill()

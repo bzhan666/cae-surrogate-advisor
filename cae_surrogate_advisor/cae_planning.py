@@ -1040,7 +1040,9 @@ def plan_training_impl(
                 "rational Krylov and/or IRKA projection (params method=krylov|"
                 "irka|both, orders=...), validates against the full-order step "
                 "response, compares any vendor .red ROM and exports npz + "
-                "Modelica"
+                "Modelica; for a large FOM add output=<job dir>, wait=False, "
+                "timeout=0 and poll job_status - the truth rollout is then "
+                "sized by truth_budget_seconds alone"
             ) if route == "F" else (
                 "dataset layout: train/inputs.csv + outputs.csv (+time.csv) "
                 "or samples.npz, optional validation/; "

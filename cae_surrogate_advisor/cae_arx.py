@@ -166,7 +166,7 @@ def fit_arx(
     fit_dir: Path,
     package_dir: Path,
     normalized_formats: str,
-    timeout: int,
+    timeout: int | None,
 ) -> dict:
     """Fit Route C/ARX and re-validate it as a portable NARX package."""
     csv_value = str(params.get("csv", "") or "").strip()

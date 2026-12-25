@@ -105,7 +105,7 @@ def run_route_c(
     fit_dir: Path,
     package_dir: Path,
     normalized_formats: str,
-    timeout: int,
+    timeout: int | None,
 ) -> dict:
     """Run the Dynamic/LTI/LPV baseline through run_rom_case.py."""
     if method == "lpv":
@@ -133,13 +133,13 @@ def run_route_c(
         "--root", str(source),
         "--package-type", method,
         "--out", str(out_path),
-        "--timeout", str(timeout),
+        "--timeout", str(int(timeout or 0)),
         "--export-dir", str(package_dir),
         "--export-formats", normalized_formats,
         *route_c_args(params),
     ]
     returncode, stdout, stderr = cae_runtime.cae_runtime_run(
-        args, timeout=2 * timeout + 60,
+        args, timeout=None if timeout is None else 2 * timeout + 60,
     )
     run_payload = read_result_if_exists(out_path.with_suffix(".run.json"))
     execution = run_payload.get("execution") or {}

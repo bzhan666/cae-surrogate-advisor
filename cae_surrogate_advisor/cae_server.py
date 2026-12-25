@@ -72,7 +72,8 @@ mcp = _ServerClass("cae-surrogate-advisor", version=__version__) if _ServerClass
 
 
 def _route_d_tool(fn):
-    """Adapt Route D's plain dict contract to the MCP ToolError channel."""
+    """Adapt the job tools' plain dict contract (Route D training, Route F
+    fits) to the MCP ToolError channel."""
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> dict:
         result = fn(*args, **kwargs)
@@ -423,7 +424,10 @@ def _audit_state_space(path: Path, evidence: dict) -> dict:
     out["next_step_note"] = (
         "method=both scans Krylov and IRKA and keeps the smallest deployable "
         "ROM; use method=krylov when IRKA runtime matters on very large "
-        "systems (IRKA cost grows with the full order)"
+        "systems (IRKA cost grows with the full order); for a large FOM run "
+        "the fit as a job (output=<job dir>, wait=False, timeout=0) and poll "
+        "job_status - the truth rollout is then sized by truth_budget_seconds "
+        "instead of half of a tool-call timeout"
     )
     return out
 

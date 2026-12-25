@@ -136,12 +136,12 @@ def infer_dynamic_split(root: Path, all_scenarios: list[str]) -> tuple[list[str]
 
 
 def run_script(
-    script: str, args: list[str], timeout: int,
+    script: str, args: list[str], timeout: int | None,
     result_path: Path | None = None,
 ) -> dict:
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / script), *args],
-        capture_output=True, text=True, timeout=timeout,
+        capture_output=True, text=True, timeout=timeout or None,
         encoding="utf8", errors="replace",
     )
     text = proc.stdout + proc.stderr

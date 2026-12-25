@@ -122,8 +122,13 @@ def scripts_dir() -> Path:
     return Path(__file__).resolve().parent / "scripts"
 
 
-def cae_runtime_run(args: list[str], timeout: int = 3600) -> tuple[int, str, str]:
-    """Run a local process and return (returncode, stdout, stderr)."""
+def cae_runtime_run(
+    args: list[str], timeout: int | None = 3600,
+) -> tuple[int, str, str]:
+    """Run a local process and return (returncode, stdout, stderr).
+
+    ``timeout=None`` waits without a limit (detached fit jobs).
+    """
     try:
         proc = subprocess.run(
             args,

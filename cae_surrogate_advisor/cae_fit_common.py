@@ -234,7 +234,7 @@ def copy_deployables(model_dir: Path, package_dir: Path, names: list[str]) -> li
 
 def export_fit_result(
     model_json: Path, npz_path: Path, package_dir: Path,
-    normalized_formats: str, timeout: int,
+    normalized_formats: str, timeout: int | None,
 ) -> tuple[int, dict, str]:
     with tempfile.TemporaryDirectory(prefix="cae_fit_export_") as temp_dir:
         export_json = Path(temp_dir) / "export.json"
@@ -265,7 +265,7 @@ def run_fitter(
     fit_dir: Path,
     package_dir: Path,
     normalized_formats: str,
-    timeout: int,
+    timeout: int | None,
 ) -> dict:
     """Run one route fitter and package its fit result."""
     fit_dir.mkdir(parents=True, exist_ok=True)
@@ -306,6 +306,8 @@ def run_fitter(
                 detail += f", {substeps} substeps" if substeps is not None else ""
                 failure["error"] = (
                     f"killed in {phase} rollout{detail} after {timeout}s"
+                    if timeout is not None
+                    else f"killed in {phase} rollout{detail} while running"
                 )
         missing = cae_runtime.missing_from_diagnostic(diagnostic)
         if missing:

@@ -25,6 +25,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import test_adapters  # noqa: E402
+import test_fit_jobs  # noqa: E402
 import test_g0  # noqa: E402
 import test_g1_geometry  # noqa: E402
 import test_g1_mcp  # noqa: E402
@@ -38,6 +39,7 @@ import test_route_d_template  # noqa: E402
 import test_route_f  # noqa: E402
 import test_route_fits  # noqa: E402
 import test_route_fits_dynamic  # noqa: E402
+import test_upstream_check  # noqa: E402
 from smoke_lib import SmokeContext  # noqa: E402
 
 CHECKS = (
@@ -46,6 +48,7 @@ CHECKS = (
     ("g1-geometry", test_g1_geometry),
     ("route-fits-dynamic", test_route_fits_dynamic),
     ("route-f", test_route_f),
+    ("fit-jobs", test_fit_jobs),
     ("g1-mcp", test_g1_mcp),
     ("adapters", test_adapters),
     ("planning", test_planning),
@@ -55,6 +58,7 @@ CHECKS = (
     ("route-d-template", test_route_d_template),
     ("mcp-contracts", test_mcp_contracts),
     ("geometry", test_geometry),
+    ("upstream-check", test_upstream_check),
 )
 
 
