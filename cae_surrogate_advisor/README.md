@@ -13,9 +13,10 @@ structured evidence.
 | `plan_training(..., task_intent="", g1_verdict="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable; `g1_verdict` (`""`/`EXACT`/`NOT_LINEAR`, from `g1_linearity`) gates Route A | none |
 | `scaffold_training(data_dir, output, ...)` | Write a self-contained Route D job directory (config, generated runner, requirements) | writes the job directory; never starts training |
 | `run_training(job_dir, ...)` | Start a scaffolded Route D job as a detached subprocess | starts `train.py`; writes `job.json` and `train.log` |
-| `job_status(job_dir, ...)` | Report job state, process liveness and a log tail | finalizes a stale job |
+| `job_status(job_dir, ...)` | Report job state, process liveness and a log tail; for a Route F fit job also the fitter `progress`, the fit result and, once finished, `package_dir` | finalizes a stale job |
+| `cancel_training(job_dir, ...)` | Stop a running Route D training job or Route F fit job and mark it cancelled | finalizes an already-exited job; writes `job.json` |
 | `import_fit_result(job_dir, output, ...)` | Package a finished checkpoint as a `neural_operator` package | writes the package directory; runs the importer in a subprocess |
-| `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E and export a portable package | writes the fit and package directories; ephemeral when `output=""` |
+| `fit_surrogate(route, data_dir, ...)` | Fit routes A/B/C/E/F and export a portable package; `wait=False` runs a Route F fit as a detached job | writes the fit and package directories; ephemeral when `output=""`; a job needs an explicit `output` |
 | `export_surrogate(result, output, ...)` | Package an existing fit-result pair; optional ONNX/PyTorch graphs | writes the requested package directory |
 
 Fit results report one of three `status` values: `ok` (validated and
@@ -24,10 +25,11 @@ exported), `not_deployable` (the fit completed but validation failed;
 not produce a usable result). Check `status`, not just the presence of a
 result directory, before consuming a fit.
 
-The MCP server never starts training implicitly: a Route D job begins only
-when the caller explicitly invokes `run_training`; planning and scaffolding
-write files only. It never launches commercial solvers, and its scope ends at
-a trained surrogate model package.
+The MCP server never starts a process implicitly: a Route D training job
+begins only when the caller explicitly invokes `run_training`, and a Route F
+fit job only with `fit_surrogate(wait=False)`; planning, scaffolding and
+synchronous fits never leave a process behind. It never launches commercial
+solvers, and its scope ends at a trained surrogate model package.
 It supports both MCP SDK 1.x (`FastMCP`) and 2.x (`MCPServer`).
 Invalid input uses the MCP `ToolError` channel, while an analysis subprocess
 that completed nonzero returns structured evidence with `returncode` and an
@@ -61,7 +63,7 @@ those files and does not scrape verdict text or parse JSON from stdout.
 ## Local execution entries
 
 - `cae_surrogate_advisor/cae_fitting.py` exposes `fit_surrogate` for routes
-  A/B/C/E. Each fitter runs as a subprocess (the MCP process never imports
+  A/B/C/E/F. Each fitter runs as a subprocess (the MCP process never imports
   EZyRB, PyDMD, SMT or pyMOR), then `export_surrogate_package.py` runs
   immediately. Datasets follow one layout: `train/inputs.csv + outputs.csv
   (+time.csv)` or `samples.npz`, optional `validation/`, plus `inputs.json`,
@@ -73,13 +75,22 @@ those files and does not scrape verdict text or parse JSON from stdout.
   runs itself (`cleanup: "server"` on failure). Route C Dynamic/LTI/LPV go
   through `run_rom_case.py`;
   `compute_ansys_rom` was the former alias and has been removed.
+  `fit_surrogate(route="F", wait=False, output=<job dir>)` records the
+  validated request in `<job dir>/job.json`, generates `fit_job.py` and
+  starts it detached (`cae_fit_jobs.py`); `job_status` reads `result.json`
+  and the fitter's `progress.json`, `cancel_training` stops it. Route F's
+  truth budget is `truth_budget_seconds=`, else half of a synchronous
+  `timeout`, else 900 s for a job (`truth_budget_rule`).
 - `cae_surrogate_advisor/cae_route_d.py` exposes the Route D lifecycle:
   `scaffold_training` writes `config.json`, a generated `train.py`,
   `requirements.txt` and `job.json`; `run_training` starts the detached
   training subprocess; `job_status` reports liveness plus a log tail;
   `import_fit_result` runs `scripts/import_neural_operator.py` to package
   `checkpoint.pt` + `architecture.json` into a `neural_operator` package with
-  a torch-only inference runtime. The MCP process never imports torch.
+  a torch-only inference runtime. The MCP process never imports torch. The
+  process layer (`job.json`, detach rules, pid identity, status payload,
+  cancellation) lives in `cae_jobs.py` and is shared with Route F fit jobs
+  (`job.json.kind`: `route_d_training` / `route_f_fit`).
 - `cae_surrogate_advisor/scripts/run_rom_case.py` auto-detects Dynamic/LTI/LPV packages, infers
   Dynamic splits from official `learnCases`, performs training-only Dynamic
   model-zoo selection, fits a compact open-source model, writes `.run.json` +

@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.27.0
+version: 0.28.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -39,18 +39,18 @@ tools instead of recreating commands:
 | `plan_training` | route-specific open-source implementation plan; pass `g1_verdict` (gates Route A), `task_intent`, and optionally `dataset_kind` / `output_cols` when the caller knows the layout |
 | `scaffold_training` | write a Route D job directory; never start training |
 | `run_training` | explicitly start a scaffolded Route D job (asynchronous; native or PhysicsNeMo Docker image) |
-| `job_status` | poll a Route D job and read its log tail |
-| `cancel_training` | stop a running Route D job and mark it cancelled |
+| `job_status` | poll a Route D training job or a Route F fit job; log tail, `progress`, and for a finished F fit the result plus `package_dir` |
+| `cancel_training` | stop a running Route D / Route F job and mark it cancelled |
 | `import_fit_result` | package a finished Route D checkpoint as `neural_operator` |
-| `fit_surrogate` | fit routes A/B/C/E from a dataset directory, route F from a state-space input, and export |
+| `fit_surrogate` | fit routes A/B/C/E from a dataset directory, route F from a state-space input, and export; `wait=False` runs a long F fit as a detached job |
 | `export_surrogate` | package an existing fit result; optional ONNX/PyTorch graphs |
 
 All MCP tools default to **compact output** for token efficiency. Pass
 `response_format="report"` only when a failure needs diagnosis or the user
 asks for raw evidence.
 
-The same Route D functions are importable without the MCP SDK for training
-containers and scripts: direct module calls return `{"error": ...}` dicts,
+The same Route D and Route F job functions are importable without the MCP SDK
+for training containers and scripts: direct module calls return `{"error": ...}` dicts,
 while MCP calls adapt them to `ToolError`. See `HANDOFF.md` for the contract
 and the per-platform detach behaviour.
 
@@ -78,6 +78,10 @@ Krylov and IRKA projections (`params method=krylov|irka|both, orders=...`),
 validates every candidate against the full-order step response, simulates
 the vendor `.red` ROM for comparison and exports npz + Modelica (+ ONNX /
 torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
+Large systems: run the fit as a job (`wait=False`, `timeout=0`,
+`output=<job dir>`) so the truth budget (`truth_budget_seconds`, default
+900 s for a job) is not bounded by a tool-call timeout; poll `job_status`
+for `progress.phase` and read `package_dir` when it finishes.
 `env_probe` performs network access only when
 `check_discover=True`.
 
@@ -138,7 +142,13 @@ torch). The default horizon is `6 / |slowest pole|` with `dt = T_end / 600`.
   `import_fit_result` (`run_training(runner="auto")` uses the native stack or
   an already-pulled PhysicsNeMo Docker image, never pulls; `runner="docker"`
   may); Route F runs the projection fitter on a state-space
-  input (`.mat` / `.npz` / `.red`). Without `output`, a successful
+  input (`.mat` / `.npz` / `.red`), synchronously by default or - for the
+  long truth rollout of a large system - as a job:
+  `fit_surrogate(route="F", output=<job dir>, wait=False, timeout=0)` ->
+  `job_status` -> `package_dir` (the job exports the package itself; no
+  import step). The truth budget is `truth_budget_seconds=` when given, else
+  half of a synchronous call's `timeout`, else 900 s for a job
+  (`truth_budget_rule`). Without `output`, a successful synchronous
   fit is kept in a temp directory and flagged `cleanup: "caller"`; the caller
   decides whether to keep or remove it.
 - Unified CLI: `run_rom_case.py` (detect, fit, compare, export).

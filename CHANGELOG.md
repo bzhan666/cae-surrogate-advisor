@@ -1,5 +1,73 @@
 # Changelog
 
+## v0.28.0 - 2026-12-25（Route F 作业模式 `wait=False` + `job_status`；truth 预算与 timeout 解耦；PhysicsNeMo 上游月度巡检）
+
+### 背景
+
+v0.27 收口契约层之后，Route F 还剩一个执行层问题：长时拟合（MotorShaft
+186k 阶、600 步，真值 rollout 上千秒）仍是同步 MCP 调用，客户端超时或断连
+就丢掉这次计算；truth 预算又绑在单次调用 `timeout` 的一半上，1800 s 上限
+同时卡住了子步数。本版把 Route D 已有的作业模式复用到 F，并把 PhysicsNeMo
+上游（skills / examples）的手写核对日期换成自动巡检。
+
+### Added
+
+- **Route F 作业模式**：`fit_surrogate` 新增 `wait=True` 参数。
+  `wait=False, timeout=0, output=<作业目录>`：校验请求后写 `job.json`
+  （`kind: route_f_fit`）、生成 `fit_job.py` 并以 detached 子进程启动，立即
+  返回状态载荷（`next: "job_status"`）；`output` 必填，作业目录下是
+  `job.json` / `fit_job.py` / `fit.log` / `route_f/progress.json` /
+  `result.json` / `surrogate_package_f/`，不经过临时目录。`job_status` 对 F
+  目录返回作业状态 + `fit`（`fit_summary`，compact/report）+ 拷贝自
+  `route_f/progress.json` 的 `progress`（`phase` / `samples_done` /
+  `samples_total` / `substeps`），完成后带 `package_dir`，没有 import 步骤；
+  `cancel_training` 可停止。重启规则与 D 一致：`running` 但进程已死 →
+  `returncode: null` 收尾并在同一次调用里重启；`completed` /
+  `not_deployable` 目录拒绝覆盖；`cancelled` 重启。`run_training` /
+  `import_fit_result` 拒绝 F 目录，`fit_surrogate(wait=False)` 拒绝 D 目录。
+- **共享进程层 `cae_jobs.py`**：`job.json` 读写、detach 模式、pid 身份、
+  `_finalize`、`_status_payload`、`_terminate_process` 由 D/F 共用；
+  `job_kind()` 读 `kind`（旧 job.json 没有该字段时视为 `route_d_training`）。
+  `_finalize` 把 fit 结果的 `ok` 归一为作业状态 `completed`，
+  `job.result.status` 保留 `result.json` 的原值。`cae_fit_jobs.py` 承载 F 的
+  启动 / 运行 / 读回。状态载荷新增 `kind`。
+- **truth 预算与 `timeout` 解耦**：`cae_fitting._truth_budget` 三条规则：
+  `params` 里 `truth_budget_seconds=`（`explicit_parameter`，同步调用时须小于
+  `timeout`）；否则同步调用取 `timeout` 的一半（`half_of_timeout`）；作业取
+  固定默认 900 s（`fixed_default`，与
+  `route_f_projection._DEFAULT_TRUTH_BUDGET` 相同，有测试锁定）。结果顶层带
+  `truth_budget_seconds` / `truth_budget_rule`。`timeout=0` 仅允许
+  `wait=False`；`timeout` 类型沿 runtime / fit_common / arx / route_c /
+  run_rom_case 放宽为 `int | None`。
+- **PhysicsNeMo 上游巡检**：`scripts/check_physicsnemo_upstream.py`（仅标准库）
+  读 `skills/*/SKILL.md` 的 sha256 与 `examples/<domain>/` 列表，与
+  `references/physicsnemo_upstream.json`（commit `d727d21`，2026-12-23；2 个
+  skill、15 个 example 域）比对。commit 移动仅信息，skill / 域 / 条目变化才算
+  漂移。exit 0 无漂移 / 1 漂移或快照不可用 / 2 上游读不到；
+  `--report-dir` 写 Markdown + JSON 报告，`--update-snapshot` 复核后更新，
+  `--token-env` 指定 token 环境变量（不打印）。
+  `.github/workflows/physicsnemo-upstream.yml` 每月 1 日 03:17 UTC +
+  `workflow_dispatch`，`permissions: contents: read`，报告作为 artifact 上传。
+
+### Verified
+
+- 新增 `test_fit_jobs.py`（启动 / 读回 / `ok -> completed` 归一 / 旧进程重启 /
+  完成目录拒绝 / 取消后重启 / F 与 D 目录互斥 / n=40 夹具真实跑完作业并导出
+  包 / A 路线作业路径 / truth 预算三条规则与校验 / 默认值与脚本一致）和
+  `test_upstream_check.py`（离线 mock 网络：无漂移 / skill 变化 / 新增删除 /
+  域变化 / 条目变化 / commit-only 信息 / 快照缺失与 schema 错 / 报告文案 /
+  `--update-snapshot`）。Windows 全套冒烟 **362 PASS / 2 SKIP**（上一版
+  333/2；SKIP 与上版相同：posix-only 1、本机无 torch_geometric 的 MGN 端到端 1）。
+- 本机实跑巡检脚本：上游 commit 仍为 `d727d21`，无漂移，exit 0。定时触发
+  本机无法验证；推送后手动 `workflow_dispatch` 一次，结果见 GitHub Actions。
+- ruff / pyflakes / compileall / mypy（79 文件）全过。
+
+### Docs
+
+- README / SKILL / 包内 README / HANDOFF 同步：D/F 共用作业层、F 作业目录
+  结构与 `job_status` 返回键、truth 预算三种规则；`PHYSICSNEMO_EXAMPLES.md`
+  头部指向自动巡检与快照 commit。
+
 ## v0.27.0 - 2026-12-24（口径与契约收口：Route F 主库改 scipy、数据集描述可显式传入、场模型包自带参考网格、Route E 可部署判定）
 
 ### 背景

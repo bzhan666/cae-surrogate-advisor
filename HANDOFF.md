@@ -1,12 +1,15 @@
-# Handoff: Route D lifecycle and Route F projection contract
+# Handoff: Route D lifecycle, Route F projection contract and the shared job layer
 
 This note records the operational contract that code comments and tests rely
-on. Read it before changing `cae_route_d.py` or packaging a release.
+on. Read it before changing `cae_route_d.py`, `cae_fit_jobs.py`,
+`cae_jobs.py` or packaging a release.
 
 ## Two calling contracts
 
-Route D has exactly one implementation, `cae_surrogate_advisor/cae_route_d.py`.
-It is reachable in two ways:
+Route D has exactly one implementation,
+`cae_surrogate_advisor/cae_route_d.py`; Route F fit jobs live in
+`cae_fit_jobs.py`; both share the process layer in `cae_jobs.py`. They are
+reachable in two ways:
 
 | Caller | Error behaviour | Typical environment |
 |---|---|---|
@@ -23,8 +26,14 @@ full smoke suite.
 
 ## Process model
 
-`run_training` is the only entry point that starts a process. Planning and
-scaffolding never start one.
+`run_training` (Route D training) and `fit_surrogate(wait=False)` (Route F
+fit) are the only entry points that start a process. Planning, scaffolding
+and synchronous fits never start one. Both write the same `job.json`
+schema through `cae_jobs.py`: `kind` is `route_d_training` (absent in files
+written before v0.28, which `job_kind` reads as Route D) or `route_f_fit`;
+`result.json`, the detach rules, pid identity, `_finalize`, `_status_payload`
+and `cancel_training` are shared. `run_training` and `import_fit_result`
+refuse a job directory of the other kind.
 
 | Platform | Launch | Survives agent exit? |
 |---|---|---|
@@ -84,6 +93,13 @@ process is gone, it finalizes that attempt with `returncode: null` and starts
 a new one in the same call, returning the new pid with
 `note: "previous process was gone; restarted"`.
 
+`fit_surrogate(wait=False)` on the same directory applies it too: a `running`
+fit whose process is gone is finalized with `returncode: null` and restarted
+in the same call (`note: "previous fit process was gone; restarted"`); a
+`cancelled` attempt restarts; `completed` / `not_deployable` directories are
+refused because the package is already there (use a new `output`). A stale
+`result.json` / `progress.json` is removed before every start.
+
 ## Training entrypoint contract
 
 The entrypoint implements `run(config)` or `main(config)` and writes into the
@@ -113,20 +129,24 @@ Poll `job_status` until `status` leaves `running`; a job is `completed` or
 | Key | Meaning |
 |---|---|
 | `status` | job state (see above) |
+| `kind` | `route_d_training` or `route_f_fit` (resolved by `job_kind`; missing in pre-v0.28 files) |
 | `job_dir`, `pid`, `pid_create_time` | identity; `pid_create_time` guards against pid reuse |
 | `alive` | `true` only while `status` is `running` and the process exists |
-| `attempt` | 1-based count of `run_training` starts |
+| `attempt` | 1-based count of starts (`run_training` / `fit_surrogate(wait=False)`) |
 | `started_at`, `finished_at` | ISO timestamps; `finished_at` is `null` while running |
 | `returncode` | process exit code, or `null` when it was never observed (async exit, stale finalize) |
 | `imported_to` | package path after a successful `import_fit_result` |
 | `detach` | `{mode, survives_agent_exit}` actually used on this platform |
 | `runner` | `null` before the first start, then `{mode: "native"}` or `{mode: "docker", image, image_source, gpus, container, executable, config}` |
 | `note` | optional human hint (`still running after Ns`, `previous process was gone; restarted`, ...) |
-| `progress` | optional, when the entrypoint writes `progress.json`: `epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`, `val_loss`, plus the advisor-derived `projected_total_s = epoch_time_s * epochs` |
-| `next` | `"import_fit_result"` once `status` is `completed` / `not_deployable` |
+| `progress` | optional, when the entrypoint writes `progress.json`: `epoch`, `epochs`, `epoch_time_s`, `elapsed_s`, `loss`, `val_loss`, plus the advisor-derived `projected_total_s = epoch_time_s * epochs`. For a Route F job it is the fitter's `route_<label>/progress.json` (`phase`, `samples_done`, `samples_total`, `substeps`, `t_solve`, ...) |
+| `fit` | Route F only (`job_status`): `fit_summary` - while running `status` plus `progress`; once finished the fit result, compact by default or the full `result.json` in `report` mode |
+| `package_dir` | Route F, once finished: the exported package inside the job directory |
+| `next` | `"import_fit_result"` once `status` is `completed` / `not_deployable` (Route D); `"job_status"` on the start payload of a Route F job, absent afterwards because the fit already exported its package |
 
 `job_status` adds `log_tail` and `result` (`{status, deployable, architecture,
-error}` in compact mode; the full `job` and `result` objects in `report`
+error}` for Route D and `{status, deployable, package_dir, fit_dir, error}`
+for Route F in compact mode; the full `job` and `result` objects in `report`
 mode). `cancel_training` returns the same payload with `note` explaining
 what happened (`job is not running`, `process already exited`, `process did
 not stop within the timeout`).
@@ -169,6 +189,33 @@ Route F is the second executable route that is not a sampled-dataset fit.
 `scripts/route_fits/route_f_projection.py` in a subprocess (the MCP process
 never imports pyMOR) and packages the result as `continuous_lti_state_space`
 through the same exporter as Route C LTI.
+
+### Synchronous or job
+
+By default the fit is synchronous: the call blocks for up to `timeout`
+seconds and the truth budget is half of it. `fit_surrogate(route="F", ...,
+output=<job dir>, wait=False, timeout=0)` instead records the validated
+request in `<job dir>/job.json` (`kind: route_f_fit`), writes `fit_job.py`
+next to it and starts it detached; `output` is required and nothing goes
+through a temp directory. The child runs `cae_fitting._execute_fit` and
+`_present_fit(..., "report")` with the server interpreter, writes
+`result.json` and exits. Directory: `job.json`, `fit_job.py`, `fit.log`,
+`route_f/progress.json`, `result.json`, `surrogate_package_f/`. Read it with
+`job_status` (`fit`, `progress`, `package_dir`; no import step), stop it with
+`cancel_training`. The restart rules are the ones under *Process identity and
+cancellation*.
+
+### Truth budget
+
+`cae_fitting._truth_budget` resolves the budget before the fitter starts:
+`truth_budget_seconds=` in `params` (`explicit_parameter`; must stay below a
+synchronous `timeout`), else half of `timeout` for a synchronous call
+(`half_of_timeout`), else `DEFAULT_TRUTH_BUDGET` = 900 s for a job
+(`fixed_default`; it mirrors `route_f_projection._DEFAULT_TRUTH_BUDGET` and a
+test keeps them equal). Both come back as `truth_budget_seconds` /
+`truth_budget_rule` on the fit result; the fitter's own
+`projection.truth_substeps_rule` (`wall_clock_budget` / `explicit_parameter`
+/ `exact_reference`) says how the substep count was chosen from that budget.
 
 | `params` key | Default | Meaning |
 |---|---|---|

@@ -76,9 +76,10 @@ is never included.
 
 ## Route D jobs
 
-Route D is the only route that starts a training process, and only when the
-caller explicitly invokes `run_training`. Planning and scaffolding never
-start a process.
+Routes D and F are the only routes that start a process, and only when the
+caller explicitly invokes `run_training` or `fit_surrogate(wait=False)`.
+Planning, scaffolding and synchronous fits never leave a process behind;
+Route F fit jobs reuse the same job layer (*Route F fit jobs* below).
 
 1. `scaffold_training(data_dir, output, architecture=...)` writes
    `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
@@ -111,16 +112,20 @@ start a process.
    finalizes a stale job whose process is gone. Liveness compares the pid
    creation time, so a reused pid cannot keep a dead job `running`. When the
    entrypoint writes `progress.json`, the payload carries `epoch_time_s` and
-   the projected total `projected_total_s = epoch_time_s * epochs`.
-4. `cancel_training(job_dir, timeout=10, force=False)` stops a live job and
-   marks it `cancelled`; an already-exited job is finalized instead. When
+   the projected total `projected_total_s = epoch_time_s * epochs`. On a
+   Route F fit directory it also returns `fit` (the fit result, compact or
+   `report`) and, once finished, `package_dir`.
+4. `cancel_training(job_dir, timeout=10, force=False)` stops a live job
+   (Route D training or Route F fit) and marks it `cancelled`; an
+   already-exited job is finalized instead. When
    the job's `pid_create_time` is unknown the pid cannot be verified, so
    the call refuses unless `force=True` accepts the recycled-pid risk.
 5. `import_fit_result(job_dir, output)` runs the importer in a subprocess and
    writes a `neural_operator` package: `model/checkpoint.pt`,
    `model/architecture.json`, `model/selected_model.json`, plus a standalone
    `inference/load_model.py` and `inference/predict.py` that depend only on
-   torch and numpy.
+   torch and numpy. Route D directories only: a Route F fit directory is
+   refused because the fit already exported its package.
 
 `env_probe` reports whether Docker is usable (`docker.status`, local
 PhysicsNeMo images, `docker_note`) and `route_feasibility["D"]` splits into
@@ -153,6 +158,26 @@ A fit that completes but fails its validation gate returns
 `status: "not_deployable"` with `export_skipped_reason`; only `status: "ok"`
 means a validated package was exported.
 
+## Route F fit jobs
+
+A long Route F fit (the full-order truth rollout on a large system) should
+not be a synchronous tool call: the client timeout or a dropped connection
+would lose it. `fit_surrogate(route="F", data_dir=..., output=<job dir>,
+wait=False, timeout=0)` validates the request, writes `job.json`, generates
+`fit_job.py` next to it and starts it detached, then returns the status
+payload with `next: "job_status"`. `output` is required with `wait=False`.
+The job runs with the server interpreter and writes everything under that
+directory: `fit.log`, the fitter's `route_f/progress.json`, `result.json`
+and the package `surrogate_package_f/`; nothing goes through a temp
+directory. `job_status(job_dir)` reports the job state, the fitter progress
+(`phase`, `samples_done`, `samples_total`, `substeps`) and, once finished,
+`fit` plus `package_dir` - there is no import step. `cancel_training` stops a
+running fit. A `running` job whose process is gone is finalized and restarted
+by the next `fit_surrogate(wait=False)` on the same directory; a finished fit
+is never overwritten (use a new `output`). `job.json.kind` is
+`route_f_fit` (`route_d_training` for Route D), and `run_training` /
+`import_fit_result` refuse a directory of the other kind.
+
 ## Route F
 
 Route F is the open-source replacement for a vendor Krylov / balanced
@@ -176,9 +201,11 @@ attached as the vendor baseline.
    `orth|biorth`; a stage basis keeps IRKA feasible on large systems), then
    validates every candidate against the full-order unit-step response
    (exact ZOH up to 1000 states; otherwise second-order BDF2 substeps, with
-   the substep count sized by a wall-clock budget of half the call
-   `timeout` or pinned by `truth_substeps=`; a budget that cannot afford
-   one substep fails before the rollout starts). The grid resolves the
+   the substep count sized by a truth budget - `truth_budget_seconds=` when
+   given, else half of a synchronous call's `timeout`, else the 900 s job
+   default; `truth_budget_rule` says which - or pinned by
+   `truth_substeps=`; a budget that cannot afford one substep fails before
+   the rollout starts). The grid resolves the
    fastest oscillation with at least 20 samples per period, up to 50,000
    steps, on `T_end = 6 / |slowest stable pole|`
    (shift-invert ARPACK for large sparse FOMs). The smallest candidate under the
@@ -245,6 +272,11 @@ attached as the vendor baseline.
    the exact seconds and the `timeout` that would; the estimate is also
    added to `max_rel_l2` before the deployability decision, so a truth too
    coarse to certify the threshold is vetoed rather than shipped.
+   The synchronous `timeout` also bounds the whole call, so a long rollout
+   is better run as a job: `fit_surrogate(route="F", ..., output=<job dir>,
+   wait=False, timeout=0, params="...;truth_budget_seconds=5400")` returns
+   at once, the truth budget is no longer tied to any tool-call timeout, and
+   `job_status` reports the `truth` phase from `progress.json` while it runs.
 
 ## Portable exports
 
