@@ -1,0 +1,139 @@
+{
+  "schema_version": "1",
+  "repository": "NVIDIA/physicsnemo",
+  "branch": "main",
+  "checked_at": "2026-12-25T03:52:35+00:00",
+  "commit": "d727d21513458b6d9421146b0adcaa05a6635d28",
+  "commit_date": "2026-12-23T18:31:29Z",
+  "skills": {
+    "physicsnemo-discover": {
+      "path": "skills/physicsnemo-discover/SKILL.md",
+      "sha256": "7ff4564485e94139d17c12552d8a2c2d57d7985297189f385692be62d71cfda2",
+      "git_blob_sha": "5455c5c759d78b33c7a166df7ca2900e96c7a536",
+      "size": 7464
+    },
+    "physicsnemo-shard-tensor": {
+      "path": "skills/physicsnemo-shard-tensor/SKILL.md",
+      "sha256": "598e05600f3805064809114f85f723ef83c84560672502520384084e53be5044",
+      "git_blob_sha": "e370765dfbb0dbc5afa76b8a974e76957f15def1",
+      "size": 13855
+    }
+  },
+  "examples": {
+    "domains": [
+      "active_learning",
+      "additive_manufacturing",
+      "cfd",
+      "generative",
+      "geophysics",
+      "healthcare",
+      "kinetic_monte_carlo",
+      "minimal",
+      "molecular_dynamics",
+      "multi_storage_client",
+      "nuclear_engineering",
+      "reservoir_simulation",
+      "structural_mechanics",
+      "tcad",
+      "weather"
+    ],
+    "entries": {
+      "active_learning": [
+        "active_learning_aero",
+        "moons"
+      ],
+      "additive_manufacturing": [
+        "sintering_physics"
+      ],
+      "cfd": [
+        "darcy_fno",
+        "darcy_nested_fnos",
+        "darcy_physics_informed",
+        "darcy_transolver",
+        "datacenter",
+        "external_aerodynamics",
+        "flow_reconstruction_diffusion",
+        "gray_scott_rnn",
+        "inverse_pinns",
+        "lagrangian_mgn",
+        "ldc_pinns",
+        "mhd_pino",
+        "navier_stokes_dpot",
+        "navier_stokes_rnn",
+        "rotor37_geotransolver",
+        "stokes_mgn",
+        "swe_distributed_gnn",
+        "swe_nonlinear_pino",
+        "transient_conjugate_heat_transfer_tank_fill",
+        "underfill_dispensing",
+        "vortex_shedding_mesh_reduced",
+        "vortex_shedding_mgn"
+      ],
+      "generative": [
+        "corrdiff",
+        "diffusion",
+        "stormcast",
+        "topodiff"
+      ],
+      "geophysics": [
+        "diffusion_fwi"
+      ],
+      "healthcare": [
+        "bloodflow_1d_mgn",
+        "brain_anomaly_detection"
+      ],
+      "kinetic_monte_carlo": [
+        "conf",
+        "dataset",
+        "utils"
+      ],
+      "minimal": [
+        "ShardTensorExamples",
+        "datapipes",
+        "guardrails",
+        "mesh",
+        "neighbor_list",
+        "uq"
+      ],
+      "molecular_dynamics": [
+        "lennard_jones"
+      ],
+      "multi_storage_client": [],
+      "nuclear_engineering": [
+        "radiation_transport"
+      ],
+      "reservoir_simulation": [
+        "sim_utils",
+        "xmgn"
+      ],
+      "structural_mechanics": [
+        "crash",
+        "deforming_plate",
+        "drop_test",
+        "openradioss_dataset_gen"
+      ],
+      "tcad": [
+        "fp_ddm"
+      ],
+      "weather": [
+        "corrdiff",
+        "dataset_download",
+        "diagnostic",
+        "dlwp",
+        "dlwp_healpix",
+        "fcn_afno",
+        "flood_modeling",
+        "graphcast",
+        "healda",
+        "mixture_of_experts",
+        "pangu_weather",
+        "regen",
+        "regional_weather_diffusion",
+        "stormcast",
+        "stormscope",
+        "temporal_interpolation",
+        "unified_recipe"
+      ]
+    }
+  }
+}

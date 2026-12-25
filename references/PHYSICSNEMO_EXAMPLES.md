@@ -8,6 +8,23 @@ architecture reasoning - it ships known-good configs, measured baselines,
 and dataset adapters. Also see the PhysicsNeMo Examples Catalog:
 docs.nvidia.com/physicsnemo/latest/examples_catalog.html
 
+## Upstream drift check (automatic since v0.28)
+
+`references/physicsnemo_upstream.json` records the upstream state this index
+was last verified against: NVIDIA/physicsnemo `main` at commit `d727d2151345`
+(2026-12-23), the sha256 of every `skills/*/SKILL.md` and the
+`examples/<domain>/` listings (15 domains). `python
+cae_surrogate_advisor/scripts/check_physicsnemo_upstream.py` compares the
+live tree with that snapshot: exit 0 no drift, 1 drift or an unusable
+snapshot, 2 upstream unreachable; `--report-dir` writes a Markdown + JSON
+report, `--update-snapshot` re-records the live state after a review.
+`.github/workflows/physicsnemo-upstream.yml` runs it monthly and on dispatch
+and goes red only when a skill or an example domain / entry changed - a
+moved commit alone is informational. A red run means "review the mappings
+below and the Route D architecture tables", not "the code broke"; after the
+review, update the snapshot in the same commit as the mapping edits and bump
+the re-checked date here.
+
 ## Version drift (G0 item) - re-checked 2026-12-11
 
 - The local checkout is now **physicsnemo 2.4.0a0** and ALREADY CONTAINS every
