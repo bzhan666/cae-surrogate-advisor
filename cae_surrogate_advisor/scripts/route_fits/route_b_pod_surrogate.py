@@ -324,7 +324,8 @@ def fit(dataset: Dataset, params: dict) -> dict:
                 kernel_name, smooth=ridge, degree=degree,
                 epsilon=(
                     1.0 / (length_scale * np.sqrt(2.0))
-                    if kernel_name == "gaussian" else 1.0
+                    if kernel_name == "gaussian" and length_scale is not None
+                    else 1.0
                 ),
             )
             reference.fit(centers, target)
