@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import zipfile
 from pathlib import Path
+from typing import Any
 
 KIND_ROUTE_TABLE = {
     "tfrecord_mgn_dataset": {
@@ -537,3 +539,134 @@ def config_to_kind(cfg: dict) -> str:
     if "files" in cfg or "file" in cfg:
         return "simcenter_scalar_table"
     return ""
+
+
+_IDENTIFIER_KEYS = frozenset({"id", "sample_id", "case_id", "index", "name"})
+_PARAM_FILE_NAMES = ("params.json", "parameters.json", "inputs.json")
+
+
+def _numeric_value(value: Any) -> float | None:
+    """Parse numbers stored as numbers or numeric strings (SHIFT-Pump style)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+def sample_param_summary(root: Path, max_samples: int = 64) -> dict[str, Any]:
+    """Summarize per-sample param JSON files.
+
+    Missing a numeric-string design table is the Pump-sample failure: every
+    design parameter was stored as a string, so a type check that only
+    accepted ``int``/``float`` skipped all of them and kept only the numeric
+    physics constants (which were constant across the dataset).  This scanner
+    coerces numeric strings, drops columns that do not vary, and reports
+    keys that collide case-insensitively.
+    """
+    param_files: list[Path] = []
+    seen: set[Path] = set()
+    for name in _PARAM_FILE_NAMES:
+        for pattern in (f"*/{name}", f"*/*/{name}"):
+            for candidate in sorted(root.glob(pattern)):
+                resolved = candidate.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    param_files.append(candidate)
+    param_files = param_files[:max_samples]
+
+    values: dict[str, list[float]] = {}
+    outputs: set[str] = set()
+    duplicate_groups: set[tuple[str, ...]] = set()
+    scanned = 0
+    for params_path in param_files:
+        try:
+            data = json.loads(params_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        scanned += 1
+        by_lower: dict[str, list[str]] = {}
+        for key in data:
+            by_lower.setdefault(str(key).lower(), []).append(str(key))
+        for group in by_lower.values():
+            if len(group) > 1:
+                duplicate_groups.add(tuple(sorted(group)))
+        raw_items: list[tuple[Any, Any]] = []
+        if isinstance(data.get("inputs"), dict):
+            raw_items.extend(data["inputs"].items())
+        if isinstance(data.get("outputs"), dict):
+            outputs.update(str(key) for key in data["outputs"])
+        for key, value in data.items():
+            if key in ("inputs", "outputs") or str(key).lower() in _IDENTIFIER_KEYS:
+                continue
+            raw_items.append((key, value))
+        for key, value in raw_items:
+            number = _numeric_value(value)
+            if number is not None:
+                values.setdefault(str(key), []).append(number)
+            elif isinstance(value, list) and value:
+                parsed_list: list[float] = []
+                for item in value:
+                    parsed = _numeric_value(item)
+                    if parsed is None:
+                        parsed_list = []
+                        break
+                    parsed_list.append(parsed)
+                if parsed_list:
+                    for index, item in enumerate(parsed_list):
+                        values.setdefault(f"{key}[{index}]", []).append(item)
+            elif (
+                isinstance(value, dict)
+                and value
+                and all(_numeric_value(item) is not None for item in value.values())
+            ):
+                outputs.add(str(key))
+        for qoi_path in sorted(params_path.parent.glob("*.json")):
+            if qoi_path.name in _PARAM_FILE_NAMES:
+                continue
+            try:
+                payload = json.loads(qoi_path.read_text(encoding="utf-8-sig"))
+            except Exception:
+                continue
+            if isinstance(payload, dict):
+                for key, value in payload.items():
+                    if _numeric_value(value) is not None:
+                        outputs.add(str(key))
+
+    varying: list[str] = []
+    constant: list[str] = []
+    for key, series in values.items():
+        if len(series) < 2:
+            varying.append(key)
+            continue
+        low, high = min(series), max(series)
+        tolerance = 1e-12 * max(1.0, abs(low), abs(high))
+        if high - low > tolerance:
+            varying.append(key)
+        else:
+            constant.append(key)
+    varying.sort()
+    constant.sort()
+    return {
+        "inputs": varying[:32],
+        "constant_inputs": constant[:32],
+        "n_inputs": len(varying),
+        "n_constant_inputs": len(constant),
+        "outputs": sorted(outputs)[:32],
+        "duplicate_keys_ignoring_case": [
+            list(group) for group in sorted(duplicate_groups)
+        ],
+        "n_param_cases_scanned": scanned,
+    }

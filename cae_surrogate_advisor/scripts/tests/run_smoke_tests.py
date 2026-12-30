@@ -34,8 +34,8 @@ import test_mcp_contracts  # noqa: E402
 import test_planning  # noqa: E402
 import test_recommend  # noqa: E402
 import test_route_d  # noqa: E402
+import test_route_d_contract  # noqa: E402
 import test_route_d_docker  # noqa: E402
-import test_route_d_template  # noqa: E402
 import test_route_f  # noqa: E402
 import test_route_fits  # noqa: E402
 import test_route_fits_dynamic  # noqa: E402
@@ -55,7 +55,7 @@ CHECKS = (
     ("recommend", test_recommend),
     ("route-d", test_route_d),
     ("route-d-docker", test_route_d_docker),
-    ("route-d-template", test_route_d_template),
+    ("route-d-contract", test_route_d_contract),
     ("mcp-contracts", test_mcp_contracts),
     ("geometry", test_geometry),
     ("upstream-check", test_upstream_check),

@@ -11,7 +11,9 @@ from .cae_detection import (
     KIND_ROUTE_TABLE,
     config_to_kind,
     detect,
+    sample_param_summary,
 )
+from .cae_model_recommendation import recommend_route_d_models
 from .cae_route_specs import (
     ROUTE_ALTERNATIVE_PACKAGES,
     ROUTE_ARCHITECTURE,
@@ -455,27 +457,10 @@ def count_input_parameters(cfg_path: Path, cfg: dict) -> int | None:
 
 
 def _directory_parameter_count(root: Path) -> int | None:
-    """Count scalar parameters in the first per-sample params JSON."""
-    for sample_dir in sorted(root.iterdir()):
-        if not sample_dir.is_dir():
-            continue
-        for json_name in ("params.json", "parameters.json", "inputs.json"):
-            candidate = sample_dir / json_name
-            if not candidate.is_file():
-                continue
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if not isinstance(data, dict):
-                continue
-            count = sum(
-                len(value) if isinstance(value, list) else 1
-                for value in data.values()
-                if isinstance(value, (int, float, list))
-            )
-            return count or None
-    return None
+    """Count varying numeric design parameters across per-sample JSON files."""
+    summary = sample_param_summary(root)
+    count = int(summary.get("n_inputs") or 0)
+    return count or None
 
 
 def loss_design(route: str, goal: str) -> dict:
@@ -918,10 +903,11 @@ def plan_training_impl(
             return {"error": f"config not valid JSON: {exc}"}
 
     allowed_routes = routes_for_intent(task_intent)
+    detected_evidence: dict[str, Any] = {}
     if explicit_kind:
         detected_kind = explicit_kind
     elif cfg_path.is_dir() or suffix != ".json":
-        detected_kind = detect(cfg_path)[0]
+        detected_kind, detected_evidence = detect(cfg_path)
     else:
         detected_kind = config_to_kind(cfg)
     if auto_route_info:
@@ -1007,15 +993,29 @@ def plan_training_impl(
         len(output_columns) if output_columns and len(output_columns) > 1 else None
     )
 
+    model_recommendation: dict[str, Any] | None = None
     if route == "D":
         goal_guidance = {
-            "stress": "MGN local message passing for stress hotspots",
-            "displacement": "Transolver/global attention for long-range coupling",
-            "both": "dual-head models or multiscale GNN such as BSMS-MGN",
+            "stress": (
+                "goal hint: MGN local message passing suits near-field stress "
+                "hotspots - confirm against physicsnemo-discover"
+            ),
+            "displacement": (
+                "goal hint: Transolver/global attention suits long-range "
+                "coupling - confirm against physicsnemo-discover"
+            ),
+            "both": (
+                "goal hint: dual-head models or multiscale GNN such as "
+                "BSMS-MGN - confirm against physicsnemo-discover"
+            ),
         }.get(
             goal,
             "state whether the target is local stress, global displacement, "
             "or both",
+        )
+        model_recommendation = recommend_route_d_models(
+            detected_kind, task_intent, goal, n_train, n_params,
+            detected_evidence,
         )
     else:
         goal_guidance = ROUTE_LIBRARIES_DETAIL[route]["primary"]
@@ -1066,16 +1066,25 @@ def plan_training_impl(
             "tool": "scaffold_training",
             "arguments": {"data_dir": data_root},
             "note": (
-                "scaffold writes config.json/train.py/job.json; run_training "
-                "starts the async job natively or in the PhysicsNeMo container "
-                "(runner='auto' picks docker when the native stack is missing "
-                "and the image is already pulled; it never pulls - "
-                "runner='docker' does) and import_fit_result packages the checkpoint as "
-                "a neural_operator package with the same runner"
+                "not callable yet: Route D ships no built-in trainer. Run "
+                "physicsnemo-discover (fallback "
+                "references/PHYSICSNEMO_EXAMPLES.md, marked unverified), "
+                "confirm one model family with the user, adapt the official "
+                "example into training_entrypoint, then call "
+                "scaffold_training(architecture=<family>, "
+                "training_entrypoint=<file>). run_training(runner='docker') "
+                "runs the job in the PhysicsNeMo image and import_fit_result "
+                "packages the checkpoint."
             ),
         }
         if entrypoint_path and entrypoint_path.exists():
             commands["mcp"]["arguments"]["training_entrypoint"] = str(entrypoint_path)
+            commands["mcp"]["note"] = (
+                "scaffold writes config.json/train.py/job.json; run_training"
+                "(runner='docker') runs the job in the official PhysicsNeMo "
+                "image and import_fit_result packages the checkpoint as a "
+                "neural_operator package"
+            )
         job_dir = "<job_dir>"
         commands["native_argv"] = [
             "python", f"{job_dir}/train.py", "--config", f"{job_dir}/config.json",
@@ -1095,10 +1104,13 @@ def plan_training_impl(
         commands["note"] = (
             "argument lists, never shell strings; placeholders (<job_dir>, "
             "<container>) are filled by run_training - prefer "
-            "run_training(runner='docker') over copying docker_argv"
+            "run_training(runner='docker') over copying docker_argv; "
+            "runner='native' is an explicit development fallback"
         )
 
-    if route in ("A", "B", "C", "D", "E", "F"):
+    if route == "D":
+        executable = bool(entrypoint_path and entrypoint_path.exists())
+    elif route in ("A", "B", "C", "E", "F"):
         executable = True
     else:
         executable = False
@@ -1110,26 +1122,35 @@ def plan_training_impl(
             f"{auto_route_info['fallback_from']} is the first candidate for "
             "this intent but is not runnable here"
         )
-    if availability.get("execution_mode") == "docker":
-        docker = availability["docker"]
-        gaps.append(
-            "native stack missing ("
-            + ", ".join(availability["missing_min"])
-            + f"); run_training(runner='docker') uses image {docker['image']}"
-            + "; to run natively instead: "
-            + "; ".join(availability["install_commands"])
-        )
-    elif availability.get("feasible_via_docker"):
-        docker = availability["docker"]
-        gaps.append(
-            "native stack missing ("
-            + ", ".join(availability["missing_min"])
-            + f") and Docker image {docker['image']} is not pulled - run "
-            + f"\"{docker['pull_command']}\" then run_training(runner='auto'), "
-            + "or pass runner='docker' to pull as part of the job"
-            + "; to run natively instead: "
-            + "; ".join(availability["install_commands"])
-        )
+    if route == "D":
+        docker = availability.get("docker") or {}
+        if availability.get("execution_mode") == "docker":
+            pass
+        elif availability.get("feasible_via_docker"):
+            gaps.append(
+                f"Docker image {docker.get('image')} is not pulled - run "
+                f"\"{docker.get('pull_command')}\" then run_training("
+                "runner='auto'), or pass runner='docker' to pull as part of "
+                "the job"
+            )
+        else:
+            docker_status = docker.get("status")
+            if docker_status == "missing":
+                why = "docker CLI was not found on PATH"
+            elif docker_status == "error":
+                why = f"docker daemon is not reachable ({docker.get('error')})"
+            else:
+                why = f"docker status is {docker_status}"
+            gaps.append(
+                "Route D's official execution path is Docker and it is not "
+                f"usable here ({why}); install/start Docker, or pass "
+                "runner='native' explicitly as a development fallback"
+            )
+            if not availability.get("feasible") and availability["install_commands"]:
+                gaps.append(
+                    "native fallback also needs: "
+                    + "; ".join(availability["install_commands"])
+                )
     elif availability["install_commands"]:
         gaps.append(
             "install route dependencies: "
@@ -1165,11 +1186,12 @@ def plan_training_impl(
             )
     if route == "D" and not (entrypoint_path and entrypoint_path.exists()):
         gaps.append(
-            "no training entrypoint was provided or it does not exist; "
-            "pass training_entrypoint, or scaffold with "
-            "architecture='geotransolver_crash' when the data is a "
-            "crash-style VTP sample folder (built-in template, no "
-            "entrypoint needed); run_training refuses a job without one"
+            "Route D ships no built-in trainer and no training_entrypoint "
+            "was provided: run physicsnemo-discover (fallback "
+            "references/PHYSICSNEMO_EXAMPLES.md, marked unverified), confirm "
+            "one model family with the user, adapt the official example into "
+            "training_entrypoint, then call scaffold_training("
+            "architecture=<family>, training_entrypoint=<file>)"
         )
     if unmatched_outputs:
         gaps.append(
@@ -1237,6 +1259,11 @@ def plan_training_impl(
             "samples_per_parameter": ratio,
             "data_sufficient_heuristic": data_sufficient,
             "dataset_kind": detected_kind,
+            **({
+                "geometry": (model_recommendation or {}).get(
+                    "data_shape", {}
+                ).get("geometry"),
+            } if route == "D" else {}),
             "detection_source": (
                 auto_route_info.get("detection_source") if auto_route_info
                 else ("parameter" if explicit_kind else "layout_or_config")
@@ -1272,13 +1299,11 @@ def plan_training_impl(
         ),
         "commands": commands,
         "executable": executable,
+        **({"model_recommendation": model_recommendation}
+           if model_recommendation is not None else {}),
         "reference_tutorials": ROUTE_REFERENCE_TUTORIALS[route],
         "execution_mode": availability.get("execution_mode"),
-        "docker_needed": bool(
-            ROUTE_LIBRARIES_DETAIL[route]["docker_needed"]
-            and availability.get("feasible_via_docker")
-            and not availability.get("feasible_native")
-        ),
+        "docker_needed": bool(ROUTE_LIBRARIES_DETAIL[route]["docker_needed"]),
         "acceptance_checklist": acceptance_checklist(route),
         "gaps": gaps,
     }

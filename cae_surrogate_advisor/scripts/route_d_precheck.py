@@ -7,12 +7,12 @@ with a missing or extra step would silently misalign the targets, and a
 field that lacks one step in one sample fails deep inside data loading.
 Both are cheap to detect before a GPU job starts.
 
-The contract is per field, mirroring the sample layout of
-route_d_templates/geotransolver_crash.py and mgn.py (change them together):
-``reference_field_times`` lists the ``_t`` stamps of every field in the
-reference sample, and ``field_inconsistent`` names each sample whose field
-set or per-field stamps differ from it.  ``inconsistent`` keeps the
-coarser union-of-stamps view for callers written against v0.24.
+The contract is per field, mirroring the ``<field>_t<time>`` VTP sample
+layout used by Route D training entrypoints: ``reference_field_times`` lists
+the ``_t`` stamps of every field in the reference sample, and
+``field_inconsistent`` names each sample whose field set or per-field stamps
+differ from it.  ``inconsistent`` keeps the coarser union-of-stamps view for
+callers written against v0.24.
 
 VTP files are read from their XML tags alone (``<Piece NumberOfPoints>`` and
 the ``Name`` of every ``<DataArray>`` inside ``<PointData>``); the inline

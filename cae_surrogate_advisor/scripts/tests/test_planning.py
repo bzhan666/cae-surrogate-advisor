@@ -15,17 +15,22 @@ def run(ctx):
     check = ctx.check
 
     plan = mcp_mod.plan_training(cfg["linear"], route="D")
+    d_recommendation = plan.get("model_recommendation") or {}
     check("mcp training plan counts",
           plan["data"]["n_train"] == 12
           and plan["data"]["n_test"] == 5
           and plan["data"]["n_params"] == 3
           and plan["data"]["samples_per_parameter"] == 4.0
-          and plan["executable"] is True
+          and plan["executable"] is False
           and plan["commands"].get("mcp", {}).get("tool") == "scaffold_training"
           and plan["commands"]["mcp"]["arguments"].get("data_dir")
           and plan["primary_library"]
           and plan["normalization"]
-          and plan["gaps"])
+          and d_recommendation.get("requires_discovery_skill") is True
+          and d_recommendation.get("builtin_templates") == []
+          and d_recommendation.get("candidates")
+          and any("physicsnemo-discover" in gap for gap in plan["gaps"])
+          and any("no built-in trainer" in gap for gap in plan["gaps"]))
     plan_stress = mcp_mod.plan_training(cfg["linear"], route="D", goal="stress")
     check("mcp plan goal schema matches G3 model routing",
           plan_stress.get("goal") == "stress"
@@ -64,6 +69,18 @@ def run(ctx):
           and plan_field.get("intent_assumed") is False
           and plan_field.get("intent_routing", {}).get("route_serves_intent") is True
           and "physicsnemo-discover" in plan_field.get("intent_routing", {}).get("gate", "")
+          and (plan_field.get("model_recommendation") or {}).get(
+              "data_shape", {}).get("geometry") == "varying"
+          and (plan_field.get("model_recommendation") or {}).get("candidates")
+          and (plan_field.get("model_recommendation") or {})["candidates"][0].get(
+              "family") == "DoMINO"
+          and all(
+              item.get("execution") == "custom_entrypoint"
+              and item.get("builtin") is False
+              for item in plan_field["model_recommendation"]["candidates"]
+          )
+          and plan_field["model_recommendation"].get(
+              "requires_user_confirmation") is True
           and plan_field.get("auto_route_info", {}).get("feasible")
           == plan_field.get("route_availability", {}).get("feasible"),
           json.dumps(plan_field.get("auto_route_info", {}))[:200])
@@ -229,6 +246,7 @@ def run(ctx):
           and guarded_commands["mcp"].get("tool") == "scaffold_training"
           and guarded_commands["mcp"]["arguments"].get("training_entrypoint")
               == str(entrypoint)
+          and plan_with_entry.get("executable") is True
           and isinstance(guarded_commands["docker_argv"], list)
           and isinstance(guarded_commands["native_argv"], list)
           # run_training(runner=...) builds the real command; the plan only

@@ -129,7 +129,7 @@ def run(ctx):
 
     stale_result = route_d_dir / "result.json"
     stale_result.write_text(json.dumps({"status": "stale"}), encoding="utf8")
-    launched = route_d.run_training(str(route_d_dir))
+    launched = route_d.run_training(str(route_d_dir), runner="native")
     launched_job = json.loads(
         (route_d_dir / "job.json").read_text(encoding="utf-8-sig")
     )
@@ -164,7 +164,7 @@ def run(ctx):
         check("route d first job writes result.json (later checks need it)",
               False, json.dumps(state)[:600] + " | " + log_tail)
         return
-    rerun = route_d.run_training(str(route_d_dir))
+    rerun = route_d.run_training(str(route_d_dir), runner="native")
     check("route d run_training explains how to rerun a finished job",
           rerun.get("status") in ("completed", "not_deployable")
           and "copy the job directory" in str(rerun.get("note"))
@@ -259,10 +259,18 @@ def run(ctx):
     scaffold_none = route_d.scaffold_training(
         data_dir=str(fx["route_b_lowrank"]), output=str(no_entry_job)
     )
-    run_error = route_d.run_training(str(no_entry_job))
-    check("route d run_training refuses a job without entrypoint",
-          scaffold_none.get("executable") is False
-          and "no training entrypoint" in str(run_error.get("error", "")))
+    check("route d scaffold requires training_entrypoint (no built-in trainer)",
+          "training_entrypoint is required" in str(scaffold_none.get("error", ""))
+          and "no built-in trainer" in str(scaffold_none.get("error", ""))
+          and not no_entry_job.exists())
+    auto_arch = route_d.scaffold_training(
+        data_dir=str(fx["route_b_lowrank"]),
+        output=str(work / "route_d_auto_arch"),
+        architecture="auto", training_entrypoint=str(route_d_entry),
+    )
+    check("route d scaffold rejects architecture='auto'",
+          "auto" in str(auto_arch.get("error", ""))
+          and "model family" in str(auto_arch.get("error", "")))
     entry_error = route_d.scaffold_training(
         data_dir=str(fx["route_b_lowrank"]),
         output=str(work / "route_d_bad_entry"),
@@ -323,7 +331,7 @@ def run(ctx):
         "finished_at": None,
     })
     stale_job_path.write_text(json.dumps(stale_job), encoding="utf8")
-    restarted = route_d.run_training(str(stale_dir))
+    restarted = route_d.run_training(str(stale_dir), runner="native")
     check("route d run_training restarts a stale running job",
           restarted.get("status") == "running"
           and restarted.get("pid") not in (None, 0, os.getpid())
@@ -353,7 +361,8 @@ def run(ctx):
     copied_job_path.write_text(json.dumps(copied_job), encoding="utf8")
     original_result = route_d_dir / "result.json"
     original_mtime = original_result.stat().st_mtime_ns
-    copied_run = route_d.run_training(str(copied), wait=True, timeout=120)
+    copied_run = route_d.run_training(
+        str(copied), wait=True, timeout=120, runner="native")
     try:
         copied_result = json.loads((copied / "result.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -429,7 +438,7 @@ def run(ctx):
     (cancel_dir / "result.json").write_text(
         json.dumps({"status": "stale"}), encoding="utf8"
     )
-    route_d.run_training(str(cancel_dir))
+    route_d.run_training(str(cancel_dir), runner="native")
     started = _wait_until(
         lambda: (cancel_dir / "started.txt").is_file()
         and route_d.job_status(str(cancel_dir)).get("alive") is True
@@ -448,7 +457,7 @@ def run(ctx):
         data_dir=str(fx["route_b_lowrank"]), output=str(force_dir),
         architecture="custom", training_entrypoint=str(slow_entry),
     )
-    route_d.run_training(str(force_dir))
+    route_d.run_training(str(force_dir), runner="native")
     force_started = _wait_until(
         lambda: (force_dir / "started.txt").is_file()
         and route_d.job_status(str(force_dir)).get("alive") is True

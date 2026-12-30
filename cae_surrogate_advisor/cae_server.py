@@ -18,6 +18,7 @@ from . import cae_route_d as _route_d
 from .cae_detection import TB_PACKAGE_KINDS
 from .cae_detection import adapter_format as _adapter_format
 from .cae_detection import detect as _detect
+from .cae_detection import sample_param_summary as _sample_param_summary
 from .cae_discovery import check_discover_skill_version as _check_discover_skill_version
 from .cae_fitting import fit_surrogate
 from .cae_planning import plan_training_impl as _plan_training_impl
@@ -233,15 +234,11 @@ def _docker_note(routes: dict) -> str:
     status = routes[route]
     mode = status.get("execution_mode")
     image = status["docker"]["image"]
-    if mode == "native":
-        return (
-            f"optional - route {route} runs natively; Docker image {image} "
-            "is an alternative"
-        )
     if mode == "docker":
         return (
-            f"route {route} runs in Docker image {image}; the native "
-            "PhysicsNeMo stack is not installed"
+            f"route {route} runs in Docker image {image} (the official "
+            "PhysicsNeMo path); runner='native' is an explicit development "
+            "fallback"
         )
     docker_status = status["docker"].get("status")
     if docker_status == "missing":
@@ -254,15 +251,22 @@ def _docker_note(routes: dict) -> str:
             f"route {route} has no ready mode here: {missing} missing and "
             f"Docker image {image} is not pulled - run "
             f"\"{status['docker'].get('pull_command')}\" then call "
-            "run_training(runner='auto'), or pass runner='docker' to pull as "
-            "part of the job"
+            "run_training(runner='docker') to pull it as part of the job"
         )
     else:
         why = f"docker status is {docker_status}"
     missing = ", ".join(status.get("missing_min") or []) or "the native stack"
+    if status.get("feasible_native"):
+        return (
+            f"route {route}'s official path needs Docker ({why}); the native "
+            f"stack is installed and can be used only with an explicit "
+            "runner='native' development fallback"
+        )
     return (
-        f"route {route} has no runnable mode here: {missing} missing and "
-        f"{why}; install the native stack or Docker before run_training"
+        f"route {route} has no runnable mode here: Docker is required for the "
+        f"official PhysicsNeMo path ({why}) and the native fallback is "
+        f"incomplete ({missing}); install Docker or the native stack before "
+        "run_training"
     )
 
 
@@ -297,58 +301,15 @@ def _audit_openfoam(path: Path) -> dict:
 
 def _scalar_qoi_details(path: Path) -> dict:
     """Read design inputs and scalar outputs from per-sample JSON files."""
-    param_files = (
-        sorted(path.glob("*/params.json"))
-        or sorted(path.glob("*/*/params.json"))
-    )
-    inputs: set[str] = set()
-    outputs: set[str] = set()
-    identifier_keys = {"id", "sample_id", "case_id", "index", "name"}
-    for params_path in param_files[:64]:
-        try:
-            data = json.loads(params_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        if isinstance(data.get("inputs"), dict):
-            inputs.update(str(key) for key in data["inputs"])
-        if isinstance(data.get("outputs"), dict):
-            outputs.update(str(key) for key in data["outputs"])
-        for key, value in data.items():
-            if key in ("inputs", "outputs") or str(key).lower() in identifier_keys:
-                continue
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, (int, float)):
-                inputs.add(str(key))
-            elif (
-                isinstance(value, dict)
-                and value
-                and all(
-                    isinstance(item, (int, float))
-                    and not isinstance(item, bool)
-                    for item in value.values()
-                )
-            ):
-                outputs.add(str(key))
-        for qoi_path in sorted(params_path.parent.glob("*.json")):
-            if qoi_path.name == "params.json":
-                continue
-            try:
-                payload = json.loads(qoi_path.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            if isinstance(payload, dict):
-                outputs.update(
-                    str(key) for key, value in payload.items()
-                    if isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                )
+    summary = _sample_param_summary(path)
     return {
-        "inputs": sorted(inputs)[:32],
-        "outputs": sorted(outputs)[:32],
-        "derived_outputs_required": bool(inputs) and not outputs,
+        "inputs": summary["inputs"],
+        "constant_inputs": summary["constant_inputs"],
+        "outputs": summary["outputs"],
+        "derived_outputs_required": (
+            bool(summary["inputs"]) and not summary["outputs"]
+        ),
+        "duplicate_keys_ignoring_case": summary["duplicate_keys_ignoring_case"],
     }
 
 
@@ -1055,6 +1016,7 @@ def plan_training(
         "data": result.get("data"),
         "commands": result.get("commands"),
         "executable": result.get("executable"),
+        "model_recommendation": result.get("model_recommendation"),
         "reference_tutorials": result.get("reference_tutorials"),
         "gaps": result.get("gaps"),
         "missing_dependencies": availability.get("install_commands", []),

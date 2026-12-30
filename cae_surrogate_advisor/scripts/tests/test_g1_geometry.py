@@ -134,6 +134,41 @@ def run(ctx):
           and "task_intent_required" not in io_audit,
           json.dumps(io_caps)[:200])
 
+    # SHIFT-Pump shape: every design parameter is a string, the numeric
+    # physics constants never vary, and two keys differ only by case.
+    string_series = work / "string_param_series"
+    shutil.rmtree(string_series, ignore_errors=True)
+    shutil.copytree(fx["parametric_series"], string_series)
+    for index, sample in enumerate(sorted(string_series.iterdir())):
+        if not sample.is_dir():
+            continue
+        params_path = sample / "params.json"
+        params = json.loads(params_path.read_text(encoding="utf-8-sig"))
+        params.update({
+            "alpha": str(params["alpha"]),
+            "AR": str(params["AR"]),
+            "R": "287.05",
+            "gamma": "1.4",
+            "leShapeVar": "0",
+            "leShapevar": f"{0.1 + 0.2 * index}",
+        })
+        params_path.write_text(json.dumps(params), encoding="utf8")
+    string_audit = mcp_mod.g0_audit(str(string_series))
+    string_caps = string_audit.get("capabilities", {}).get("scalar_qoi", {})
+    string_plan = mcp_mod.plan_training(str(string_series), route="D")
+    check("g0 coerces numeric strings, drops constants and flags case duplicates",
+          string_caps.get("inputs") == ["AR", "alpha", "leShapevar"]
+          and string_caps.get("constant_inputs")
+          == ["R", "gamma", "leShapeVar"]
+          and string_caps.get("duplicate_keys_ignoring_case")
+          == [["leShapeVar", "leShapevar"]]
+          and string_plan.get("data", {}).get("n_params") == 3
+          and string_plan.get("data", {}).get("samples_per_parameter") == 1.0,
+          json.dumps({
+              "caps": string_caps,
+              "data": string_plan.get("data"),
+          })[:500])
+
     rc, out = run([g0_script, "--dir", str(fx["static_rom"])])
     m = re.search(r"affine LOO relL2: max ([0-9.eE+-]+)", out)
     check("twin builder static rom", rc == 0 and "Static ROM package" in out

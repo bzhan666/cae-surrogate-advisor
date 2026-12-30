@@ -88,21 +88,27 @@ ROUTE_SPECS: dict[str, RouteSpec] = {
     "D": RouteSpec(
         min_packages=("numpy", "torch", "PhysicsNeMo"),
         optimal_packages=("numpy", "torch", "PhysicsNeMo", "pyvista"),
-        primary="PhysicsNeMo (MGN/BSMS/Transolver)",
+        primary="PhysicsNeMo (model family confirmed via physicsnemo-discover)",
         library_alternatives=("NeuralOperator", "DeepXDE"),
         primary_packages=("PhysicsNeMo", "torch"),
         alternative_packages=(),
         implementation_recipe=(
-            "Convert the CAE package to the graph, point-cloud or structured "
-            "tensor schema expected by the selected PhysicsNeMo example.",
-            "Start from the official example or validated recipe before changing "
-            "architecture.",
+            "Use physicsnemo-discover (fallback references/PHYSICSNEMO_EXAMPLES.md, "
+            "marked unverified) to pick candidate model families and official "
+            "examples for the data shape; confirm one model family with the user.",
+            "Adapt the official example's datapipe and model into a project "
+            "training_entrypoint that writes checkpoint.pt, architecture.json "
+            "and metrics.json (no built-in trainer ships with this skill).",
             "Use train-only normalization, per-case physical relative loss and "
             "hard boundary-condition enforcement where applicable.",
-            "Export a checkpoint and ONNX artifact, then run field, peak, latency "
-            "and OOD acceptance checks.",
+            "Run in the official PhysicsNeMo Docker image, import the checkpoint "
+            "as a neural_operator package, then run field, peak, latency and "
+            "OOD acceptance checks.",
         ),
-        architecture="neural operator (MGN / Transolver / BSMS on PhysicsNeMo)",
+        architecture=(
+            "PhysicsNeMo neural operator (model family confirmed via "
+            "physicsnemo-discover; project training_entrypoint required)"
+        ),
         install="pip install nvidia-physicsnemo",
         docker_needed=True,
         docker_image="nvcr.io/nvidia/physicsnemo/physicsnemo:26.03",

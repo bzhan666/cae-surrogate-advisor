@@ -238,13 +238,13 @@ def cae_runtime_validation_error(message: str, **details) -> dict:
 def route_feasibility(refresh_docker: bool = False) -> dict:
     """Which routes are possible given installed libraries (and Docker).
 
-    A route with a container image is ``feasible`` when its native stack is
-    installed *or* the docker daemon is reachable.  ``feasible_native`` and
-    ``feasible_via_docker`` split that answer.  ``execution_mode`` names the
-    mode ``run_training(runner="auto")`` would run successfully: ``native``
-    when the stack is complete, ``docker`` when the daemon answers and the
-    image is already local, otherwise ``None`` (``auto`` then starts natively
-    without pulling; ``runner="docker"`` is the explicit pull-and-run path).
+    A route with a container image (Route D) is ``feasible`` when its native
+    stack is installed *or* the docker daemon is reachable; ``feasible_native``
+    and ``feasible_via_docker`` split that answer.  Docker is the official
+    PhysicsNeMo path, so ``execution_mode`` is ``docker`` only when the daemon
+    answers and the image is already local, otherwise ``None``.  Native is an
+    explicit ``runner="native"`` development fallback, never the automatic
+    choice; ``runner="docker"`` is the explicit pull-and-run path.
     """
     docker = cae_docker.docker_status(refresh=refresh_docker)
     out = {}
@@ -287,10 +287,9 @@ def route_feasibility(refresh_docker: bool = False) -> dict:
                 "feasible_via_docker": via_docker,
                 "feasible": min_ok or via_docker,
                 "execution_mode": (
-                    "native" if min_ok
-                    else "docker" if via_docker and image_present
-                    else None
+                    "docker" if via_docker and image_present else None
                 ),
+                "recommended_runner": "docker",
                 "docker": {
                     "status": docker["status"],
                     "image": image,

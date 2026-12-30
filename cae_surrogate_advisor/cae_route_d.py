@@ -22,10 +22,12 @@ Execution mode
 --------------
 ``run_training(runner=...)`` picks where ``train.py`` runs: natively with the
 server interpreter, or inside the PhysicsNeMo container image through the
-local Docker daemon.  ``auto`` prefers the native stack and falls back to
-Docker when it is incomplete *and the image is already present locally*;
-``auto`` never pulls a multi-GB image behind the caller's back (pass
-``runner="docker"`` for that).  Docker jobs mount the job directory at
+local Docker daemon.  NVIDIA distributes PhysicsNeMo as a container image,
+so Docker is the official Route D path: ``auto`` runs in the PhysicsNeMo
+image and never pulls one behind the caller's back (a missing image or
+daemon is an error naming the pull command, not a silent native fallback).
+``runner="docker"`` is the explicit pull path; ``runner="native"`` is an
+explicit development escape hatch.  Docker jobs mount the job directory at
 ``/work`` and the data directory read-only at ``/data``; the pid in job.json
 is the Docker CLI, and ``cancel_training`` stops the container by name first.
 """
@@ -33,7 +35,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -68,79 +69,55 @@ from .scripts.route_fits._dataset import parse_params
 
 LOG_FILE = "train.log"
 
-Architecture = Literal[
-    "auto", "mgn", "transolver", "bsms_mgn", "fno", "domino",
-    "geotransolver_crash", "custom",
-]
 Runner = Literal["auto", "native", "docker"]
 
-# pip distribution names.  PhysicsNeMo ships as ``nvidia-physicsnemo`` (the
-# import name stays ``physicsnemo``); ``pip install physicsnemo`` is not the
-# 2.x package.  torch-scatter has no PyPI wheels for current torch builds:
-# it must come from the PyG index matching the installed torch, see
-# PYG_WHEEL_INDEX_NOTE.
-NEMO_REQUIREMENT = "nvidia-physicsnemo>=2.0"
-# PhysicsNeMo 2.0's radius search reads ``warp.context`` at import time and
-# Warp 1.13 removed it, while nvidia-physicsnemo only declares
-# ``warp-lang>=1.5.0``.  Without this bound a pip-only training environment
-# fails on import (the mgn-cpu CI job did).  Same bound as the templates'
-# ``extra_runtime_requirements`` for the exported package.
-WARP_REQUIREMENT = "warp-lang<1.13"
-PYG_WHEEL_INDEX_NOTE = (
-    "# torch-scatter / torch-sparse wheels are built per torch version; pip "
-    "only builds them from source without this index:\n"
-    "#   pip install torch-scatter -f "
-    "https://data.pyg.org/whl/torch-<torch-version>+<cpu|cu124>.html\n"
-)
-
-# Architectures with a self-contained template; scaffolded as entry_<name>.py.
-BUILTIN_TEMPLATES = {
-    "geotransolver_crash": "geotransolver_crash.py",
-    "mgn": "mgn.py",
-}
-BUILTIN_REQUIREMENTS = {
-    "geotransolver_crash": (
-        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\n{WARP_REQUIREMENT}\n"
-        "pyvista>=0.43\n"
-    ),
-    "mgn": (
-        f"torch>=2.0\nnumpy>=1.24\n{NEMO_REQUIREMENT}\n{WARP_REQUIREMENT}\n"
-        "pyvista>=0.43\n"
-        f"torch-geometric>=2.4\n{PYG_WHEEL_INDEX_NOTE}torch-scatter>=2.1\n"
-    ),
-}
-
 ARCHITECTURE_GUIDANCE: dict[str, str] = {
-    "auto": (
-        "Select from the data and target: MGN for local near-field/stress "
-        "hotspots, Transolver for global long-range coupling, BSMS-MGN for "
-        "multiscale, FNO on regular grids, DoMINO for geometry-varying surface "
-        "fields. Delegate concrete PhysicsNeMo model discovery to the "
-        "physicsnemo-discover skill."
-    ),
     "mgn": (
-        "Built-in executable template: MeshGraphNets-style local message "
-        "passing over a k-NN graph of the sample points; for unstructured "
-        "near-field stress and wall quantities. Needs torch_geometric + "
-        "torch_scatter (present in the PhysicsNeMo container image); on a "
-        "native stack install nvidia-physicsnemo, torch-geometric and "
-        "torch-scatter from the PyG wheel index for the running torch."
+        "MeshGraphNets-style local message passing over a mesh or k-NN point "
+        "graph; for unstructured near-field stress and wall quantities. No "
+        "built-in trainer: adapt the official PhysicsNeMo example (for "
+        "geometry-varying samples rebuild the graph per sample) into "
+        "training_entrypoint."
     ),
-    "transolver": "Global attention for long-range coupling and integrated loads.",
-    "bsms_mgn": "Multiscale message passing when local and global features both matter.",
-    "fno": "Fourier neural operator for data on regular grids.",
-    "domino": "Decomposition-based geometry-varying surface fields (CRM/DoMINO style).",
-    "geotransolver_crash": (
-        "Built-in executable template for crash-style VTP sample folders "
-        "(params.json + <field>_t<time> point arrays); runs GeoTransolver "
-        "and exports a loadable operator. Use it when the data already "
-        "matches that layout."
+    "transolver": (
+        "Global attention for long-range coupling and integrated loads. No "
+        "built-in trainer: adapt the official example into training_entrypoint."
+    ),
+    "bsms_mgn": (
+        "Multiscale message passing when local and global features both matter. "
+        "No built-in trainer: adapt the official example into training_entrypoint."
+    ),
+    "fno": (
+        "Fourier neural operator for data on regular grids. No built-in "
+        "trainer: adapt the official example into training_entrypoint."
+    ),
+    "domino": (
+        "Decomposition-based geometry-varying surface fields (CRM/DoMINO "
+        "style). No built-in trainer: adapt the official example into "
+        "training_entrypoint."
+    ),
+    "geotransolver": (
+        "GeoTransolver for rotor / compressor blade fields; experimental "
+        "upstream API - flag the training risk before adapting the example."
     ),
     "custom": (
-        "Provide a training entrypoint; the advisor orchestrates the job and "
-        "verifies the delivery contract only."
+        "A project-specific PhysicsNeMo model; provide the training entrypoint "
+        "and let the advisor orchestrate the job and verify the delivery "
+        "contract."
     ),
 }
+
+
+def architecture_guidance(name: str) -> str:
+    """Guidance for a confirmed model family; unknown labels stay generic."""
+    key = str(name or "").strip().lower()
+    return ARCHITECTURE_GUIDANCE.get(
+        key,
+        "PhysicsNeMo model family selected through physicsnemo-discover and "
+        "confirmed by the user; adapt the official example into "
+        "training_entrypoint. The advisor owns the job and delivery contract "
+        "only.",
+    )
 
 TRAIN_RUNNER = '''"""Generated Route D training runner (do not edit).
 
@@ -354,9 +331,9 @@ instead of editing config.json or train.py.
     python train.py --config config.json --job-dir .
 
 or through MCP: run_training -> job_status -> import_fit_result
-(runner="native" | "docker" | "auto"; auto picks Docker when the native
-PhysicsNeMo stack is missing, a Docker daemon is reachable and the image is
-already pulled; it never pulls the image itself - runner="docker" does).
+(runner="auto" | "docker" | "native").  Docker is the official PhysicsNeMo
+path: auto runs in the PhysicsNeMo image and never pulls; runner="docker"
+may pull; runner="native" is an explicit development fallback.
 Use cancel_training to stop a running job.
 
 In Docker the job directory is mounted at /work and the data directory
@@ -372,8 +349,8 @@ image.  On Linux the files a container writes are owned by root.
       "route": "D",
       "job_dir": "<this directory>",
       "data_dir": "<sample folder>",
-      "architecture": "geotransolver_crash",
-      "training_entrypoint": "entry_geotransolver_crash.py",
+      "architecture": "mgn",
+      "training_entrypoint": "my_entry.py",
       "params": {"epochs": 1, "lr": 1e-4, "time_index": -1},
       "created_at": "..."
     }
@@ -524,7 +501,7 @@ def _describe_time_mismatch(precheck: dict) -> str:
 def scaffold_training(
     data_dir: str,
     output: str,
-    architecture: Architecture = "auto",
+    architecture: str = "custom",
     training_entrypoint: str = "",
     params: str = "",
     response_format: Literal["compact", "report"] = "compact",
@@ -532,15 +509,24 @@ def scaffold_training(
 ) -> dict:
     """Write a self-contained Route D job directory; never starts training.
 
+    Route D ships no built-in trainer: ``architecture`` records the model
+    family the user confirmed (from ``physicsnemo-discover`` candidates) and
+    ``training_entrypoint`` is the adapted PhysicsNeMo example (a Python file
+    or ``module:func``) that trains and writes the delivery contract.
     ``precheck_timeout`` bounds the ``time_index="all"`` sample scan (seconds).
     """
     if precheck_timeout < 1:
         return _error("precheck_timeout must be at least 1 second")
-    if architecture not in ARCHITECTURE_GUIDANCE:
+    architecture = str(architecture or "").strip() or "custom"
+    if architecture.lower() == "auto":
         return _error(
-            f"unknown architecture {architecture!r}; "
-            f"use {', '.join(ARCHITECTURE_GUIDANCE)}"
+            "architecture='auto' is not a model choice; run plan_training "
+            "and physicsnemo-discover, confirm a model family with the user, "
+            "then pass architecture=<family> (or 'custom') with "
+            "training_entrypoint"
         )
+    if len(architecture) > 80 or any(ord(ch) < 32 for ch in architecture):
+        return _error("architecture must be a short printable model-family label")
     if not str(data_dir).strip():
         return _error("data_dir must not be empty")
     data_root = Path(data_dir).expanduser()
@@ -549,27 +535,18 @@ def scaffold_training(
     data_root = data_root.resolve()
     if not str(output).strip():
         return _error("output must name an explicit job directory")
-    if architecture == "custom" and not str(training_entrypoint).strip():
-        return _error("architecture='custom' requires training_entrypoint")
-    builtin = (
-        architecture in BUILTIN_TEMPLATES
-        and not str(training_entrypoint).strip()
-    )
-    template: Path | None = None
-    if builtin:
-        template = (
-            scripts_dir() / "route_d_templates" / BUILTIN_TEMPLATES[architecture]
+    if not str(training_entrypoint).strip():
+        return _error(
+            "training_entrypoint is required: Route D ships no built-in "
+            "trainer; adapt the confirmed PhysicsNeMo example into a Python "
+            "file or module:func and pass it here"
         )
-        if not template.is_file():
-            return _error(f"built-in template not found: {template}")
-        entrypoint, entrypoint_is_file = str(template), True
-    else:
-        try:
-            entrypoint, entrypoint_is_file = _resolve_entrypoint(
-                data_root, training_entrypoint
-            )
-        except ValueError as exc:
-            return _error(str(exc))
+    try:
+        entrypoint, entrypoint_is_file = _resolve_entrypoint(
+            data_root, training_entrypoint
+        )
+    except ValueError as exc:
+        return _error(str(exc))
     try:
         parsed = parse_params(params)
     except ValueError as exc:
@@ -586,10 +563,6 @@ def scaffold_training(
     if (job_dir / JOB_FILE).exists():
         return _error(f"job already exists: {job_dir / JOB_FILE}")
     job_dir.mkdir(parents=True, exist_ok=True)
-    if template is not None:
-        copied = job_dir / f"entry_{architecture}.py"
-        shutil.copyfile(template, copied)
-        entrypoint = str(copied)
     created = _now()
     config = {
         "schema_version": SCHEMA_VERSION,
@@ -607,7 +580,11 @@ def scaffold_training(
     )
     (job_dir / "train.py").write_text(TRAIN_RUNNER, encoding="utf8")
     (job_dir / "requirements.txt").write_text(
-        BUILTIN_REQUIREMENTS[architecture] if builtin else "torch>=2.0\nnumpy>=1.24\n",
+        "torch>=2.0\nnumpy>=1.24\n"
+        "# The official PhysicsNeMo Docker image provides physicsnemo, torch\n"
+        "# and the GNN extras. For the explicit native fallback add\n"
+        "# nvidia-physicsnemo>=2.0, warp-lang<1.13, torch-geometric and\n"
+        "# torch-scatter (PyG wheel index matching the installed torch).\n",
         encoding="utf8",
     )
     (job_dir / "README.md").write_text(JOB_README, encoding="utf8")
@@ -642,11 +619,11 @@ def scaffold_training(
         "job_dir": str(job_dir),
         "next": "run_training",
         "architecture": architecture,
-        "architecture_guidance": ARCHITECTURE_GUIDANCE[architecture],
+        "architecture_guidance": architecture_guidance(architecture),
         "training_entrypoint": entrypoint,
         "params": parsed,
         "train_command": train_command,
-        "executable": bool(entrypoint),
+        "executable": True,
     }
     if precheck:
         payload["precheck"] = precheck
@@ -665,13 +642,6 @@ def scaffold_training(
                 "time_index='all' precheck did not apply ("
                 + str(precheck.get("reason")) + ")"
             )
-    if not entrypoint:
-        payload["warning"] = (
-            "no training entrypoint; run_training will refuse this job until "
-            "scaffold_training is called again with training_entrypoint, or "
-            "with architecture='geotransolver_crash' / 'mgn' for a VTP "
-            "sample folder"
-        )
     if response_format == "report":
         payload["config"] = config
     return payload
@@ -692,51 +662,60 @@ def _docker_runner_error(status: dict) -> dict:
     )
 
 
+def _docker_required_error(status: dict, note: str) -> dict:
+    details = {
+        key: status[key]
+        for key in ("status", "executable", "install_hint")
+        if status.get(key) is not None
+    }
+    if status.get("error"):
+        details["error"] = status["error"]
+    return _error(
+        note or "Route D runs in the PhysicsNeMo Docker image; Docker is not ready",
+        docker=details,
+    )
+
+
 def _select_runner(
     runner: str, image: str | None = None
 ) -> tuple[str, dict | None, str]:
-    """Resolve ``runner`` against the native stack and Docker.
+    """Resolve ``runner``; Docker is the official Route D execution path.
 
-    Returns ``(mode, docker_status_or_None, note)``.  ``auto`` never refuses
-    to start and never pulls an image: Docker is used only when the image is
-    already local.  A reachable daemon without the image keeps the native
-    path (train.log then carries the real import error) and the note names
-    the pull command, so the user decides about the download.  ``docker`` is
-    the explicit request and may pull.  ``image`` is the already resolved
-    image name (argument > ``CAE_DOCKER_IMAGE`` > default); ``auto`` only
-    picks Docker when *that* image is present locally.
+    Returns ``(mode, docker_status_or_None, note)``.  ``auto`` runs in the
+    PhysicsNeMo image when the daemon answers and the image is already
+    local; it never pulls and never falls back to native silently.  A
+    reachable daemon without the image, or an unusable daemon, returns an
+    empty mode with a note naming the pull command / install hint.
+    ``runner="docker"`` is the explicit pull-and-run path; ``runner="native"``
+    is an explicit development fallback.
     """
     if runner == "native":
-        return "native", None, ""
+        return "native", None, (
+            "native execution is an explicit development fallback; NVIDIA "
+            "distributes PhysicsNeMo as the Docker image "
+            f"{cae_docker.DEFAULT_IMAGE}"
+        )
     docker = cae_docker.docker_status()
     if runner == "docker":
         return ("docker", docker, "") if docker["status"] == "ok" else ("", docker, "")
-    feasibility = cae_runtime.route_feasibility().get("D", {})
-    missing = ", ".join(feasibility.get("missing_min") or []) or "unknown packages"
-    if feasibility.get("feasible_native"):
-        return "native", None, ""
     image = str(image or docker.get("recommended_image") or cae_docker.DEFAULT_IMAGE)
+    if docker["status"] != "ok":
+        detail = docker.get("error") or "docker CLI not found on PATH"
+        return "", docker, (
+            f"Route D runs in the PhysicsNeMo Docker image {image} (official "
+            f"path), but Docker is not usable ({detail}); install/start "
+            "Docker, or pass runner='native' explicitly as a development "
+            "fallback"
+        )
     present = image in (docker.get("physicsnemo_images") or [])
-    if docker["status"] == "ok" and present:
-        return (
-            "docker", docker,
-            f"native Route D stack is incomplete ({missing}); running inside "
-            f"Docker image {image}",
-        )
-    if docker["status"] == "ok":
-        return (
-            "native", None,
-            f"native Route D stack is incomplete ({missing}); Docker is "
-            f"reachable but image {image} is not pulled, so runner='auto' "
-            "stays native instead of downloading it - run "
-            f"\"{cae_docker.image_pull_command(image)}\" and retry, or pass "
-            "runner='docker' to pull as part of the job",
-        )
+    if present:
+        return "docker", docker, f"running inside Docker image {image}"
     return (
-        "native", None,
-        f"native Route D stack is incomplete ({missing}) and Docker is not "
-        "usable; training will probably fail in train.log - install the "
-        "stack, or Docker, and call run_training again",
+        "", docker,
+        f"Docker is reachable but image {image} is not pulled; runner='auto' "
+        "never pulls a multi-GB image - run "
+        f"\"{cae_docker.image_pull_command(image)}\" and retry, or pass "
+        "runner='docker' to pull as part of the job",
     )
 
 
@@ -807,10 +786,9 @@ def run_training(
 ) -> dict:
     """Start a scaffolded Route D job. Never called implicitly by the advisor.
 
-    ``runner``: ``native`` runs train.py with this interpreter, ``docker``
-    runs it inside the PhysicsNeMo image, ``auto`` prefers the native stack
-    and falls back to Docker when that stack is incomplete and the image is
-    already present locally; ``auto`` never pulls the image, ``docker`` may.
+    ``runner``: ``auto`` runs inside the official PhysicsNeMo Docker image
+    and never pulls; ``docker`` runs inside that image and may pull;
+    ``native`` is an explicit development fallback using this interpreter.
     ``docker_gpus`` is passed to ``docker run --gpus`` verbatim (``all``,
     ``0``, ``device=0,1``) or ``none`` for CPU-only.
     ``image`` overrides the PhysicsNeMo container image; ``CAE_DOCKER_IMAGE``
@@ -896,6 +874,8 @@ def run_training(
     mode, docker, runner_note = _select_runner(runner, requested_image)
     if runner == "docker" and mode != "docker":
         return _docker_runner_error(docker or {})
+    if runner == "auto" and mode != "docker":
+        return _docker_required_error(docker or {}, runner_note)
     if runner_note:
         notes.append(runner_note)
     runner_info: dict[str, Any] = {"mode": mode}
@@ -1236,9 +1216,9 @@ def cancel_training(
 
 __all__ = [
     "ARCHITECTURE_GUIDANCE",
-    "Architecture",
     "Runner",
     "SCHEMA_VERSION",
+    "architecture_guidance",
     "cancel_training",
     "import_fit_result",
     "job_status",

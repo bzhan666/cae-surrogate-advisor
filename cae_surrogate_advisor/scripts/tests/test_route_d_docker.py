@@ -145,40 +145,6 @@ def _finished(job_dir):
     return state if state.get("status") != "running" else None
 
 
-_MGN_PROBE = r"""
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("route_d_mgn_probe", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-try:
-    operator = module._import_operator()
-except Exception as exc:
-    print("ERR:" + type(exc).__name__ + ": " + str(exc))
-    sys.exit(0)
-print("OK:" + operator.__name__)
-"""
-
-
-def _probe_mgn_operator(template_path):
-    """Resolve MeshGraphNet in a subprocess; returns (class name or None, error).
-
-    The suite process must not import the GPU stack: a torch/physicsnemo
-    import here would make the remaining checks depend on it and hide the
-    very failure this probe is meant to name.
-    """
-    returncode, stdout, stderr = cae_runtime.cae_runtime_run(
-        [sys.executable, "-c", _MGN_PROBE, str(template_path)], timeout=300,
-    )
-    lines = [line.strip() for line in str(stdout or "").splitlines() if line.strip()]
-    last = lines[-1] if lines else ""
-    if last.startswith("OK:"):
-        return last[3:], ""
-    if last.startswith("ERR:"):
-        return None, last[4:]
-    tail = (str(stderr or "").strip() or str(stdout or "").strip())[-400:]
-    return None, f"probe returncode {returncode}: {tail}"
-
-
 class _FakeDocker:
     """Puts a fake ``docker`` first on PATH and resets the probe cache."""
 
@@ -321,23 +287,27 @@ def run(ctx):
               and feasibility.get("docker", {}).get("status") == "missing"
               and feasibility.get("feasible")
               == feasibility.get("feasible_native")
-              and feasibility.get("execution_mode") == (
-                  "native" if feasibility.get("feasible_native") else None
-              )
+              and feasibility.get("execution_mode") is None
+              and feasibility.get("recommended_runner") == "docker"
               and mode == "" and docker_info is not None
               and docker_info.get("status") == "missing" and note == ""
               and probe.get("docker_available") is False
               and probe.get("docker_daemon_reachable") is False
               and probe.get("docker", {}).get("status") == "missing"
-              and (("docker CLI was not found" in str(probe.get("docker_note")))
-                   if not feasibility.get("feasible_native")
-                   else "runs natively" in str(probe.get("docker_note")))
+              and "docker CLI was not found" in str(
+                  probe.get("docker_note"))
+              and (
+                  "explicit runner='native' development fallback"
+                  in str(probe.get("docker_note"))
+                  if feasibility.get("feasible_native")
+                  else "no runnable mode" in str(probe.get("docker_note"))
+              )
               and "error" in refused
               and "Docker is not usable" in str(refused.get("error"))
               and refused.get("docker", {}).get("status") == "missing"
-              and auto_mode == "native"
-              and (feasibility.get("feasible_native")
-                   or "Docker is not usable" in auto_note),
+              and auto_mode == ""
+              and "Docker is not usable" in auto_note
+              and "runner='native'" in auto_note,
               json.dumps({
                   "feasibility": feasibility, "refused": refused,
                   "auto": [auto_mode, auto_note],
@@ -370,8 +340,7 @@ def run(ctx):
               docker.get("status") == "ok"
               and docker.get("image_present") is True
               and "physicsnemo:26.03" in str(docker.get("physicsnemo_images"))
-              and probe.get("execution_modes", {}).get("D")
-              == ("native" if feasibility.get("feasible_native") else "docker")
+              and probe.get("execution_modes", {}).get("D") == "docker"
               and feasibility.get("feasible") is True
               and feasibility.get("feasible_via_docker") is True
               and feasibility.get("docker", {}).get("image_present") is True,
@@ -497,12 +466,10 @@ def run(ctx):
                   and "torch" in imported.get("missing_libraries", []),
                   json.dumps(imported)[:300])
 
-        native_ok = bool(feasibility.get("feasible_native"))
         mode, _info, note = route_d._select_runner("auto")
-        check("runner='auto' prefers the native stack when it is complete",
-              (mode == "native") if native_ok else (
-                  mode == "docker" and "running inside Docker image" in note),
-              json.dumps({"native_ok": native_ok, "mode": mode, "note": note}))
+        check("runner='auto' uses Docker even when the native stack is complete",
+              mode == "docker" and "running inside Docker image" in note,
+              json.dumps({"mode": mode, "note": note}))
         real_feasibility = cae_runtime.route_feasibility
 
         def _no_native(refresh_docker: bool = False) -> dict[str, Any]:
@@ -528,14 +495,14 @@ def run(ctx):
             mode, info, note = route_d._select_runner("auto")
         finally:
             cae_runtime.route_feasibility = real_feasibility
-        check("runner='auto' falls back to the image when the stack is missing",
+        check("runner='auto' uses Docker when the image is local",
               mode == "docker" and (info or {}).get("status") == "ok"
               and "running inside Docker image" in note
-              and "torch" in note and "physicsnemo:26.03" in note,
+              and "physicsnemo:26.03" in note,
               json.dumps({"mode": mode, "note": note}))
 
-        # Daemon reachable but the image is not pulled: auto must stay
-        # native (no implicit multi-GB download) and say how to proceed.
+        # Daemon reachable but the image is not pulled: auto must not pull
+        # or silently run natively; it says how to proceed.
         (fake.state / "no_image").write_text("", encoding="utf8")
         cae_docker.reset_cache()
         try:
@@ -549,7 +516,7 @@ def run(ctx):
             note_text = mcp_mod._docker_note({"D": no_image_feasibility})
             check(
                 "runner='auto' never pulls: a reachable daemon without the "
-                "image stays native",
+                "image errors out instead of falling back to native",
                 no_image_docker.get("status") == "ok"
                 and no_image_docker.get("image_present") is False
                 and no_image_feasibility.get("feasible") is True
@@ -558,7 +525,8 @@ def run(ctx):
                 and no_image_feasibility.get("execution_mode") is None
                 and no_image_feasibility.get("docker", {}).get("image_present")
                 is False
-                and mode == "native" and info is None
+                and mode == "" and info is not None
+                and info.get("status") == "ok"
                 and "not pulled" in note
                 and no_image_docker["pull_command"] in note
                 and "runner='docker'" in note
@@ -613,8 +581,8 @@ def run(ctx):
                     route_d._select_runner("auto")
             finally:
                 cae_runtime.route_feasibility = real_feasibility
-            check("auto stays native when the requested image is not pulled",
-                  mode == "native" and info is None
+            check("auto errors when the requested image is not pulled",
+                  mode == "" and info is not None and info.get("status") == "ok"
                   and "not pulled" in note
                   and f"docker pull {norne}" in note,
                   json.dumps({"mode": mode, "note": note}))
@@ -664,7 +632,8 @@ def run(ctx):
             data_dir=str(ctx.fx["route_b_lowrank"]), output=str(thread_dir),
             architecture="custom", training_entrypoint=str(thread_entry),
         )
-        launched = route_d.run_training(str(thread_dir), wait=True, timeout=180)
+        launched = route_d.run_training(
+            str(thread_dir), wait=True, timeout=180, runner="native")
         result = (
             json.loads((thread_dir / "result.json").read_text(encoding="utf-8-sig"))
             if (thread_dir / "result.json").is_file() else {}
@@ -715,11 +684,16 @@ def run(ctx):
     # time_index="all" precheck.
     from cae_surrogate_advisor.scripts import route_d_precheck
 
+    precheck_entry = work / "precheck_entry.py"
+    precheck_entry.write_text(
+        "def run(config):\n    pass\n", encoding="utf8",
+    )
     data_npz = _write_npz(work / "mgn_data.npz")
     npz_check = route_d_precheck.check(data_npz)
     npz_scaffold = route_d.scaffold_training(
         data_dir=str(data_npz), output=str(work / "precheck_npz_job"),
-        architecture="mgn", params="time_index=all",
+        architecture="custom", training_entrypoint=str(precheck_entry),
+        params="time_index=all",
     )
     check("time_index='all' precheck treats an npz as one shared time axis",
           npz_check.get("status") == "unsupported"
@@ -761,12 +735,14 @@ def run(ctx):
         bad = route_d_precheck.check(bad_root)
         scaffold_bad = route_d.scaffold_training(
             data_dir=str(bad_root), output=str(work / "precheck_bad_job"),
-            architecture="mgn", params="time_index=all",
+            architecture="custom", training_entrypoint=str(precheck_entry),
+            params="time_index=all",
         )
         ok_root = _write_vtp_samples(work / "precheck_ok", 3)
         scaffold_ok = route_d.scaffold_training(
             data_dir=str(ok_root), output=str(work / "precheck_ok_job"),
-            architecture="mgn", params="time_index=all",
+            architecture="custom", training_entrypoint=str(precheck_entry),
+            params="time_index=all",
         )
         check("time_index='all' precheck blocks samples with different steps",
               bad.get("status") == "inconsistent"
@@ -794,7 +770,9 @@ def run(ctx):
               and scaffold_ok["precheck"].get("scan", {}).get("fallback_samples") == []
               and scaffold_ok["precheck"].get("field_inconsistent") == []
               and "warning" not in scaffold_ok
-              and (work / "precheck_ok_job" / "entry_mgn.py").is_file(),
+              and str(scaffold_ok.get("training_entrypoint", "")).endswith(
+                  "precheck_entry.py")
+              and not (work / "precheck_ok_job" / "entry_mgn.py").exists(),
               json.dumps(scaffold_ok)[:300])
         check("time_index='all' precheck names the field behind each missing step",
               [(row["sample"], row["field"], row["kind"], row["missing"])
@@ -810,215 +788,3 @@ def run(ctx):
               None, "pyvista required")
         check("time_index='all' precheck passes aligned samples",
               None, "pyvista required")
-
-    # Built-in MGN template.
-    mgn_params = (
-        "epochs=1;message_passing_steps=2;n_hidden=16;n_layers=1;"
-        "k_neighbors=4;device=cpu;deployable_rel_rmse=0.05"
-    )
-    mgn_dir = work / "route_d_mgn"
-    mgn_scaffold = route_d.scaffold_training(
-        data_dir=str(data_npz), output=str(mgn_dir),
-        architecture="mgn", params=mgn_params,
-    )
-    requirements = (
-        (mgn_dir / "requirements.txt").read_text(encoding="utf8")
-        if (mgn_dir / "requirements.txt").is_file() else ""
-    )
-    mgn_config = (
-        json.loads((mgn_dir / "config.json").read_text(encoding="utf-8-sig"))
-        if (mgn_dir / "config.json").is_file() else {}
-    )
-    mgn_custom_dir = work / "route_d_mgn_custom"
-    mgn_custom = route_d.scaffold_training(
-        data_dir=str(data_npz), output=str(mgn_custom_dir),
-        architecture="mgn", training_entrypoint=str(entry),
-    )
-    check("route d built-in mgn scaffold",
-          mgn_scaffold.get("status") == "scaffolded"
-          and mgn_scaffold.get("executable") is True
-          and (mgn_dir / "entry_mgn.py").is_file()
-          and all(name in requirements for name in (
-              "nvidia-physicsnemo", "warp-lang<1.13", "torch-geometric",
-              "torch-scatter"))
-          and mgn_config.get("architecture") == "mgn"
-          and mgn_config.get("params", {}).get("k_neighbors") == 4
-          and "MeshGraphNet" in str(mgn_scaffold.get("architecture_guidance"))
-          and mgn_custom.get("executable") is True
-          and not (mgn_custom_dir / "entry_mgn.py").exists()
-          and str(mgn_custom.get("training_entrypoint", "")).endswith(
-              "docker_entry.py"),
-          json.dumps({"scaffold": mgn_scaffold.get("status"),
-                      "requirements": requirements,
-                      "custom": mgn_custom.get("training_entrypoint")}))
-
-    if HAVE_TORCH:
-        spec = importlib.util.spec_from_file_location(
-            "route_d_mgn_template",
-            cae_runtime.scripts_dir() / "route_d_templates" / "mgn.py",
-        )
-        assert spec is not None and spec.loader is not None
-        template = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(template)
-        rng = np.random.default_rng(3)
-        points = rng.normal(size=(20, 3))
-        edges = template._knn_edges(points, 4)
-        pairs = set(map(tuple, edges.T.tolist()))
-        symmetric = all((target, source) in pairs for source, target in pairs)
-        features = template._edge_features(points, edges)
-        complete = template._knn_edges(points, 50)
-        try:
-            template._knn_edges(points[:1], 4)
-            single_error = ""
-        except ValueError as exc:
-            single_error = str(exc)
-        check("mgn k-NN graph is symmetric, loop-free and k-bounded",
-              edges.shape[0] == 2 and edges.dtype == np.int64
-              and 80 <= edges.shape[1] <= 160
-              and symmetric and not np.any(edges[0] == edges[1])
-              and complete.shape[1] == 380
-              and "at least two points" in single_error,
-              json.dumps({"edges": int(edges.shape[1]),
-                          "complete": int(complete.shape[1]),
-                          "single": single_error}))
-        check("mgn edge features carry displacement and distance",
-              features.shape == (edges.shape[1], 4)
-              and bool(np.all(np.isfinite(features)))
-              and bool(np.allclose(
-                  np.linalg.norm(features[:, :3], axis=1), features[:, 3]))
-              and bool(np.all(features[:, 3] > 0)),
-              str(features.shape))
-        operator_name, operator_error = _probe_mgn_operator(
-            cae_runtime.scripts_dir() / "route_d_templates" / "mgn.py")
-        # Which runtime is missing depends on the machine (CI's no-mcp job
-        # has torch but no physicsnemo; others lack torch_scatter).
-        missing_runtime_named = any(
-            name in operator_error
-            for name in ("physicsnemo", "torch_scatter", "torch_geometric",
-                         "MeshGraphNet")
-        )
-        check("mgn template resolves MeshGraphNet or names the missing runtime",
-              operator_name == "MeshGraphNet" or missing_runtime_named,
-              (operator_name or operator_error)[:200])
-        if operator_name is None:
-            check("mgn template trains and exports end to end",
-                  None, operator_error[:160])
-        else:
-            mgn_job = work / "route_d_mgn_job"
-            route_d.scaffold_training(
-                data_dir=str(data_npz), output=str(mgn_job),
-                architecture="mgn", params=mgn_params,
-            )
-            route_d.run_training(str(mgn_job))
-            wait_started = time.time()
-            state = _wait_until(lambda: _finished(mgn_job), 600) \
-                or route_d.job_status(str(mgn_job))
-            waited_s = round(time.time() - wait_started, 1)
-            arch = (
-                json.loads((mgn_job / "architecture.json").read_text(
-                    encoding="utf-8-sig"))
-                if (mgn_job / "architecture.json").is_file() else {}
-            )
-            log = (
-                (mgn_job / "train.log").read_text(errors="replace")[-600:]
-                if (mgn_job / "train.log").is_file() else ""
-            )
-            result_path = mgn_job / "result.json"
-            result_error_tail = ""
-            if result_path.is_file():
-                try:
-                    result_payload = json.loads(
-                        result_path.read_text(encoding="utf-8-sig"))
-                    result_error_tail = str(
-                        result_payload.get("error")
-                        or (result_payload.get("validation") or {}).get("warning")
-                        or ""
-                    )[-800:]
-                except (OSError, ValueError) as exc:
-                    result_error_tail = f"result.json unreadable: {exc}"
-            arch_ok = arch.get("architecture") == "mgn" \
-                and arch.get("builder") == "entry_mgn:build_model"
-            graph_ok = arch.get("graph", {}).get("construction") == "knn" \
-                and arch.get("graph", {}).get("k_neighbors") == 4
-            check("mgn template trains and writes the delivery contract",
-                  state.get("status") in ("completed", "not_deployable")
-                  and arch_ok and graph_ok
-                  and (mgn_job / "checkpoint.pt").is_file()
-                  and (mgn_job / "data_stats.pt").is_file(),
-                  json.dumps({
-                      "status": state.get("status"), "runner": state.get("runner"),
-                      "returncode": state.get("returncode"),
-                      "arch_ok": arch_ok, "graph_ok": graph_ok,
-                      "checkpoint": (mgn_job / "checkpoint.pt").is_file(),
-                      "data_stats": (mgn_job / "data_stats.pt").is_file(),
-                      "result_error_tail": result_error_tail,
-                      "log_tail": log[-400:], "waited_s": waited_s,
-                  }))
-            if state.get("status") in ("completed", "not_deployable"):
-                mgn_package = work / "surrogate_package_mgn"
-                mgn_imported = route_d.import_fit_result(
-                    str(mgn_job), output=str(mgn_package)
-                )
-                with np.load(data_npz, allow_pickle=False) as data:
-                    coords = data["coords"].tolist()
-                    params = data["mu"].mean(axis=0).tolist()
-                mgn_request = work / "mgn_request.json"
-                mgn_response = work / "mgn_response.json"
-                mgn_request.write_text(json.dumps({
-                    "inputs": {"coords": coords, "params": params},
-                    "ood_policy": "error",
-                }), encoding="utf8")
-                mgn_rc, mgn_out = ctx.run([
-                    str(mgn_package / "inference" / "predict.py"),
-                    "--package", str(mgn_package),
-                    "--request", str(mgn_request),
-                    "--out", str(mgn_response),
-                ])
-                mgn_prediction = (
-                    json.loads(mgn_response.read_text(encoding="utf-8-sig"))
-                    if mgn_response.is_file() else {}
-                )
-                fields = mgn_prediction.get("outputs", {}).get("fields")
-                check("mgn package builds and predicts",
-                      mgn_imported.get("status") in ("ok", "not_deployable")
-                      and mgn_imported.get("load_verified") is True
-                      and mgn_rc == 0
-                      and isinstance(fields, list) and len(fields) == 30
-                      and len(fields[0]) == 2
-                      and bool(np.all(np.isfinite(
-                          np.asarray(fields, dtype=float)))),
-                      json.dumps(mgn_imported)[:300] + " | " + mgn_out[-300:])
-                # v0.25: torch_scatter is imported inside physicsnemo, so only
-                # the template declaration can put it into the package.
-                mgn_manifest_path = mgn_package / "metadata" / "manifest.json"
-                mgn_manifest = (
-                    json.loads(mgn_manifest_path.read_text(encoding="utf-8-sig"))
-                    if mgn_manifest_path.is_file() else {}
-                )
-                mgn_runtime = mgn_manifest.get("inference", {}).get("runtime_requirements", {})
-                mgn_req_path = mgn_package / "inference" / "requirements.txt"
-                mgn_req_lines = (
-                    mgn_req_path.read_text(encoding="utf8").splitlines()
-                    if mgn_req_path.is_file() else []
-                )
-                mgn_by_name = {
-                    str(item.get("distribution")): item
-                    for item in mgn_runtime.get("packages") or []
-                }
-                check("mgn package declares torch-scatter for the runtime",
-                      mgn_by_name.get("torch-scatter", {}).get("declared") is True
-                      and str(mgn_runtime.get("source", "")).endswith("+template_declared")
-                      and "torch-scatter" in mgn_req_lines
-                      and "nvidia-physicsnemo" in mgn_req_lines
-                      and "static_imports:" in str(mgn_runtime.get("source_note", ""))
-                      and "template_declared:" in str(mgn_runtime.get("source_note", "")),
-                      json.dumps({"source": mgn_runtime.get("source"),
-                                  "packages": mgn_runtime.get("packages"),
-                                  "requirements": mgn_req_lines})[:400])
-    else:
-        check("mgn k-NN graph is symmetric, loop-free and k-bounded",
-              None, "torch required")
-        check("mgn template trains and exports end to end",
-              None, "torch required")
-        check("mgn package declares torch-scatter for the runtime",
-              None, "torch required")
