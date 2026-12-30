@@ -1146,11 +1146,11 @@ def plan_training_impl(
                 f"usable here ({why}); install/start Docker, or pass "
                 "runner='native' explicitly as a development fallback"
             )
-            if not availability.get("feasible") and availability["install_commands"]:
-                gaps.append(
-                    "native fallback also needs: "
-                    + "; ".join(availability["install_commands"])
-                )
+        if not availability.get("feasible") and availability["install_commands"]:
+            gaps.append(
+                "native fallback also needs: "
+                + "; ".join(availability["install_commands"])
+            )
     elif availability["install_commands"]:
         gaps.append(
             "install route dependencies: "
