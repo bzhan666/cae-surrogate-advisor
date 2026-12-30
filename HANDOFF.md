@@ -45,23 +45,25 @@ refuse a job directory of the other kind.
 when the mode is `process_group`.
 
 `run_training(runner=...)` decides *where* `train.py` runs. `native` uses the
-advisor's interpreter. `docker` writes `config.docker.json` (job at `/work`,
-data read-only at `/data`, an entrypoint outside the job at `/entry`) and
+advisor's interpreter and is an explicit development fallback (NVIDIA
+distributes PhysicsNeMo as a container). `docker` writes `config.docker.json`
+(job at `/work`, data read-only at `/data`, an entrypoint outside the job at
+`/entry`) and
 starts `docker run --rm --name <container> [--gpus ...] --ipc=host -v ...
 -w /work <physicsnemo image> python /work/train.py ...` with the same detach
 rules; the recorded pid is the Docker CLI, and `job.json.runner` carries
 `{mode, image, image_source, gpus, container, executable, config}`, where
 `image_source` is `parameter` (the `image=` argument of `run_training`),
-`env` (`CAE_DOCKER_IMAGE`) or `default` (the route's image). `auto` keeps the native
-stack when `route_feasibility["D"].feasible_native` is true, otherwise uses
-the resolved image only when the daemon answers *and* that image is already local
-(`route_feasibility["D"].execution_mode == "docker"`); a reachable daemon
-without the image never triggers a pull under `auto` - the job starts
-natively so `train.log` shows the real import error and the note names the
-pull command for the resolved image. `runner="docker"` is the explicit path
-that may pull. `route_feasibility["D"].docker.pull_command` and `env_probe`'s
-`docker.recommended_image` follow the same precedence. Without a
-usable daemon it is an error with `docker.install_hint`. The thread caps in the
+`env` (`CAE_DOCKER_IMAGE`) or `default` (the route's image). Docker is the
+official Route D path: `auto` uses the resolved image only when the daemon
+answers *and* that image is already local
+(`route_feasibility["D"].execution_mode == "docker"`); it never pulls and
+never falls back to native. A reachable daemon without the image, or an
+unusable daemon, is an error naming the pull command or `docker.install_hint`
+(`route_feasibility["D"].recommended_runner` is `docker`).
+`runner="docker"` is the explicit path that may pull; `runner="native"` is
+an explicit development fallback. `route_feasibility["D"].docker.pull_command`
+and `env_probe`'s `docker.recommended_image` follow the same precedence. The thread caps in the
 generated `train.py` read the cgroup quota (`cpu.max`, v1 `cfs_quota_us`) or
 the affinity mask and leave the libraries alone when neither is visible.
 
@@ -277,12 +279,13 @@ optional library installed; the local run alone is not the release gate.
 
 ## Not in scope
 
-The DoMINO scaffold template and the VTP-to-DoMINO datapipe converter are
-planned for a later version. Route D today ships two executable templates,
-`architecture="geotransolver_crash"` (crash-style VTP sample folders) and
-`"mgn"` (MeshGraphNet over a k-NN point graph; needs torch_geometric and
-torch_scatter natively, or `run_training(runner="docker")`), and otherwise
-requires a project-local training entrypoint.
+Route D ships no built-in trainers and no model zoo: the model family belongs
+to PhysicsNeMo. `physicsnemo-discover` proposes the live-verified menu, the
+user confirms one family, and the official example is adapted into a project
+`training_entrypoint` (the dev-machine Pump case used a hand-written
+entrypoint; that is the intended extension path). `scaffold_training`
+requires `training_entrypoint` and a confirmed `architecture` label (`auto`
+is rejected); `run_training(runner="docker")` is the official execution path.
 
 Route F is executable for first-order state-space matrices only. Parametric
 or nonlinear operators (POD-Galerkin / LSPG with hyper-reduction, pyMOR

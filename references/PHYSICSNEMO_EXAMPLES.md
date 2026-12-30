@@ -8,6 +8,12 @@ architecture reasoning - it ships known-good configs, measured baselines,
 and dataset adapters. Also see the PhysicsNeMo Examples Catalog:
 docs.nvidia.com/physicsnemo/latest/examples_catalog.html
 
+This index is a hint menu, not a trainer library: Route D ships no built-in
+training templates. Run `physicsnemo-discover` to verify paths and classes
+against the installed version, confirm one model family with the user, then
+adapt that official example into the project `training_entrypoint` and run it
+in the PhysicsNeMo Docker image.
+
 ## Upstream drift check (automatic since v0.28)
 
 `references/physicsnemo_upstream.json` records the upstream state this index

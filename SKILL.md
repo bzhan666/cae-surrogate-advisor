@@ -12,7 +12,7 @@ description: >
 license: Apache-2.0
 metadata:
   author: internal
-version: 0.28.0
+version: 0.29.0
   tags: [cae, surrogate, rom, lti, lpv, data-audit]
 ---
 
@@ -56,19 +56,20 @@ and the per-platform detach behaviour.
 
 For routes A/B/C/E/F, `plan_training` returns `commands.mcp`, a ready
 `fit_surrogate` call, plus `executable: true` and `reference_tutorials`.
-Route D returns `commands.mcp`, a ready `scaffold_training` call, and keeps
-`commands.docker_argv` / `commands.native_argv` (argument lists, never shell
-strings) when `training_entrypoint` resolves to an existing file or a built-in
-template is selected (`architecture="geotransolver_crash"` for crash-style VTP
-sample folders, `"mgn"` for MeshGraphNet over a k-NN point graph); without
-either `run_training` refuses the job and `gaps` says so.
+Route D ships **no built-in trainer**. `plan_training` returns
+`model_recommendation` (data shape + candidate families + official example
+hints); `commands.mcp` is a `scaffold_training` call that becomes runnable
+only after the user confirms a model family and a project
+`training_entrypoint` is supplied. `commands.docker_argv` /
+`commands.native_argv` are argument lists, never shell strings.
 `route_feasibility["D"]` reports `feasible_native` and `feasible_via_docker`:
-Route D is runnable when the native PhysicsNeMo stack is installed **or** the
-Docker daemon answers; `execution_mode` is `docker` only when the image is
-already pulled, because `run_training(runner="auto")` never downloads it -
-pass `runner="docker"` to pull as part of the job. With `params="time_index=all"` every
-field of every VTP sample must share the same time steps and one point count; the
-scaffold refuses the job and names the sample and the field behind each difference.
+Docker is the official PhysicsNeMo path, so `execution_mode` is `docker` only
+when the daemon answers and the image is already pulled; `runner="auto"` runs
+Docker and never pulls or silently falls back to native; `runner="docker"` is
+the explicit pull path; `runner="native"` is an explicit development fallback.
+With `params="time_index=all"` every field of every VTP sample must share the
+same time steps and one point count; the scaffold refuses the job and names
+the sample and the field behind each difference.
 Route F takes a state-space input instead of a dataset directory: a `.mat`
 (A/B/C[/D][/E]), a `.npz` (dense or CSR triplets) or a Twin Builder ROM
 Builder `.red` container; a sibling `.red` in the same directory is attached
@@ -111,13 +112,25 @@ for `progress.phase` and read `package_dir` when it finishes.
    result records `detection_source: "parameter"` and still cross-checks
    the detected layout, flagging a disagreement.
 4. **G3 neural route (Route D)**: when data characteristics indicate that
-   classical routes are not a good fit. **Preferred**: delegate model discovery
-   to `physicsnemo-discover` when that skill is available. If unavailable, fall
-   back to `references/PHYSICSNEMO_EXAMPLES.md` plus live file inspection and
-   mark the result **unverified**. See `references/G3_NEURAL_ARCHITECTURE.md`.
-   `scaffold_training(architecture="mgn")` is the executable built-in for
-   mesh / point-graph field data; other architectures need a project
-   `training_entrypoint`.
+   classical routes are not a good fit, follow this fixed sequence:
+   a. `plan_training` returns `model_recommendation.data_shape` and a short
+      candidate list with official PhysicsNeMo example hints. These are
+      hints, not an authoritative recommendation.
+   b. Run the `physicsnemo-discover` skill to get a live-grounded model /
+      datapipe / example menu for the data shape. If it is unavailable, fall
+      back to `references/PHYSICSNEMO_EXAMPLES.md` plus live file inspection
+      and mark the result **unverified**.
+   c. Present at most four candidates to the user with why each fits and
+      what entrypoint it needs; ask the user to confirm one model family.
+      Do not scaffold or start training before that confirmation.
+   d. Route D has **no built-in trainer**. Adapt the confirmed official
+      PhysicsNeMo example into a project `training_entrypoint` that writes
+      `checkpoint.pt`, `architecture.json` and `metrics.json`, then call
+      `scaffold_training(architecture=<confirmed family>,
+      training_entrypoint=<file>)`.
+   e. Run in the official PhysicsNeMo Docker image:
+      `run_training(runner="docker")` (or `runner="auto"` when the image is
+      already local; auto never pulls). See `references/G3_NEURAL_ARCHITECTURE.md`.
 5. **G4 acceptance**: held-out error, peaks, phase/stability, deployment
    format, latency, and applicability domain. See
    `references/G4_TRAINING_DISCIPLINE.md`.
@@ -138,10 +151,13 @@ for `progress.phase` and read `package_dir` when it finishes.
 - Embedded AEDT datasets: `loaders/twin_builder_exports.py`.
 - Unified MCP dispatch: `fit_surrogate`. Routes A/B/C/E run a per-route
   subprocess fitter and export immediately. Route D is an explicit
-  asynchronous job: `scaffold_training` -> `run_training` -> `job_status` ->
-  `import_fit_result` (`run_training(runner="auto")` uses the native stack or
-  an already-pulled PhysicsNeMo Docker image, never pulls; `runner="docker"`
-  may); Route F runs the projection fitter on a state-space
+  asynchronous job after the model family is confirmed and an entrypoint
+  exists: `plan_training` -> `physicsnemo-discover` -> user confirms model ->
+  `scaffold_training(architecture=..., training_entrypoint=...)` ->
+  `run_training(runner="docker")` -> `job_status` -> `import_fit_result`
+  (`runner="auto"` runs an already-pulled PhysicsNeMo Docker image and never
+  pulls; `runner="docker"` may; `runner="native"` is an explicit development
+  fallback); Route F runs the projection fitter on a state-space
   input (`.mat` / `.npz` / `.red`), synchronously by default or - for the
   long truth rollout of a large system - as a job:
   `fit_surrogate(route="F", output=<job dir>, wait=False, timeout=0)` ->
@@ -161,8 +177,9 @@ for `progress.phase` and read `package_dir` when it finishes.
 ## Route selection and model discovery
 
 See `references/ROUTE_AND_DISCOVERY.md` for route selection rules and
-PhysicsNeMo model discovery policy (preferred delegation to
-`physicsnemo-discover` for Route D, with an explicitly unverified fallback).
+PhysicsNeMo model discovery policy (mandatory delegation to
+`physicsnemo-discover` for Route D, with an explicitly unverified fallback and
+a user confirmation gate).
 
 ## References loading guide
 
@@ -192,6 +209,10 @@ vendor metric names (`relErr`, `maxAbs`) separately from open-source metrics
 - Never call `run_training` unless the user explicitly asked to train;
   planning and scaffolding never start a process. Never launch commercial
   solvers.
+- Route D has no built-in trainer: confirm one model family from
+  `physicsnemo-discover` candidates with the user, adapt the official example
+  into `training_entrypoint`, and run it in the PhysicsNeMo Docker image
+  (`runner="auto"`/`"docker"`); `runner="native"` is an explicit fallback.
 - Model selection must not tune on the final validation split.
 - Do not report rank-deficient or diverged fits as measurements.
 - For Dynamic model selection, use learning scenarios only; if the final

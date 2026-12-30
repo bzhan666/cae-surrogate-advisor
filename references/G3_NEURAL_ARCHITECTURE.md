@@ -12,13 +12,20 @@ aero on Ahmed body -> AeroGraphNet (MGN + BSMS MGN), official validation
 RRMSE MGN 0.21 / BSMS-L6 0.11. Only when no official pairing exists (or it
 does not fit the task shape) fall through to empirical routing below.
 
-**Preferred delegation**: if the `physicsnemo-discover` skill is available in
-the environment, hand model / example / datapipe discovery to it first -
-it live-verifies paths and class names against the user's installed version.
-Do not duplicate its work and do not recommend a model from static references
-alone. If it is NOT installed, proceed with the static index above plus the
-live-grounded discipline below, and flag the result as "unverified - no
-discovery skill available".
+**Mandatory flow**: `plan_training(route="D")` returns a
+`model_recommendation` block with `data_shape` and static candidate hints.
+Then hand model / example / datapipe discovery to the `physicsnemo-discover`
+skill - it live-verifies paths and class names against the user's installed
+version. Do not recommend or scaffold a model from static references alone.
+If the skill is NOT available, proceed with the static index above plus the
+live-grounded discipline below and flag the result as "unverified - no
+discovery skill available". Present at most four candidates to the user and
+get explicit confirmation of one model family before adapting an entrypoint.
+
+No built-in Route D trainer ships with the advisor: the model zoo belongs to
+PhysicsNeMo. The advisor owns the data audit, candidate hints, model
+confirmation gate, job execution, delivery-contract validation and portable
+package export.
 
 ## 2. Live-grounded discovery (do not cite from memory)
 
@@ -84,17 +91,17 @@ Required checklist before endorsing or debugging such runs:
 ## 6. Route D delivery contract
 
 Route D is executed as an explicit asynchronous job, never started by the
-advisor on its own. Model and example discovery still prefers the
-`physicsnemo-discover` skill; this section only fixes what a finished job
-must deliver.
+advisor on its own. Model discovery uses `physicsnemo-discover` and the user
+confirms the family; this section fixes the remaining execution contract.
 
-1. `scaffold_training(data_dir, output, architecture=...)` writes
+1. `scaffold_training(data_dir, output, architecture=..., training_entrypoint=...)`
+   writes
    `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
-   `architecture="geotransolver_crash"` and `"mgn"` copy a built-in executable
-   template into the job; every other value selects guidance text only, and
-   `custom` requires a `training_entrypoint`. With `params="time_index=all"`
-   the scaffold refuses VTP sample folders whose samples do not share the
-   same time steps and point count.
+   `architecture` is the confirmed model-family label (any printable label is
+   accepted, including families newer than this release); `auto` is rejected.
+   `training_entrypoint` is required because no built-in trainer exists. With
+   `params="time_index=all"` the scaffold still refuses VTP sample folders
+   whose samples do not share the same time steps and point count.
 2. The entrypoint implements `run(config)` or `main(config)` and writes into
    the job directory:
    - `checkpoint.pt`: torch `state_dict`
@@ -105,9 +112,10 @@ must deliver.
    - `metrics.json`: an object; `"deployable": false` marks the model
      non-deployable
 3. `run_training(job_dir, runner="auto")` starts `train.py` as a detached
-   subprocess, natively or inside the PhysicsNeMo Docker image when the native
-   stack is missing and the image is already pulled (`auto` never pulls;
-   `runner="docker"` does);
+   subprocess. Docker is the official PhysicsNeMo path: `auto` runs in the
+   PhysicsNeMo image when it is already pulled and never pulls (a missing
+   image or daemon is an error naming the pull command); `runner="docker"`
+   may pull; `runner="native"` is an explicit development fallback;
    `job_status(job_dir)` polls liveness and a log tail; the generated runner
    writes `result.json` with `completed`, `not_deployable` or `error`.
 4. `import_fit_result(job_dir, output)` packages the checkpoint as a
@@ -120,6 +128,5 @@ must deliver.
 The MCP process never imports torch; training and import run in subprocesses.
 Real MGN/DoMINO training needs the PhysicsNeMo environment and its official
 examples; a torch stub only verifies the execution chain, not model accuracy.
-The built-in `mgn` template is executable but its accuracy on a real dataset
-has not been validated yet - treat its `metrics.json` as the evidence, not
-the template.
+The entrypoint's `metrics.json` is the evidence for model accuracy; the
+advisor never treats a model family recommendation as a validated result.

@@ -10,8 +10,8 @@ structured evidence.
 | `g0_audit(path)` | Detect and inventory supported CAE packages; report field/scalar `capabilities` and set `task_intent_required` when both are present | none |
 | `g1_linearity(config, output="")` | Run fixed-mesh, geometry, scalar, Static ROM, or Response Surface gates | writes the requested basis; without `output`, writes an ephemeral basis and returns its path |
 | `convert_format(source, output)` | Audit/convert CGNS, TFRecord, d3plot | writes only the requested VTU/NPZ output; the internal result JSON uses a temporary directory |
-| `plan_training(..., task_intent="", g1_verdict="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable; `g1_verdict` (`""`/`EXACT`/`NOT_LINEAR`, from `g1_linearity`) gates Route A | none |
-| `scaffold_training(data_dir, output, ...)` | Write a self-contained Route D job directory (config, generated runner, requirements) | writes the job directory; never starts training |
+| `plan_training(..., task_intent="", g1_verdict="")` | Open-source route and implementation plan; A/B/C/E include a ready `fit_surrogate` call; Route D returns `model_recommendation` (data shape + candidate families + official example hints); `task_intent` (`scalar`/`field`/`both`) filters routes by deliverable; `g1_verdict` (`""`/`EXACT`/`NOT_LINEAR`, from `g1_linearity`) gates Route A | none |
+| `scaffold_training(data_dir, output, architecture=..., training_entrypoint=...)` | Write a self-contained Route D job directory (config, generated runner, requirements); the model family is a confirmed label and the entrypoint is mandatory (no built-in trainer) | writes the job directory; never starts training |
 | `run_training(job_dir, ...)` | Start a scaffolded Route D job as a detached subprocess | starts `train.py`; writes `job.json` and `train.log` |
 | `job_status(job_dir, ...)` | Report job state, process liveness and a log tail; for a Route F fit job also the fitter `progress`, the fit result and, once finished, `package_dir` | finalizes a stale job |
 | `cancel_training(job_dir, ...)` | Stop a running Route D training job or Route F fit job and mark it cancelled | finalizes an already-exited job; writes `job.json` |
@@ -83,8 +83,11 @@ those files and does not scrape verdict text or parse JSON from stdout.
   `timeout`, else 900 s for a job (`truth_budget_rule`).
 - `cae_surrogate_advisor/cae_route_d.py` exposes the Route D lifecycle:
   `scaffold_training` writes `config.json`, a generated `train.py`,
-  `requirements.txt` and `job.json`; `run_training` starts the detached
-  training subprocess; `job_status` reports liveness plus a log tail;
+  `requirements.txt` and `job.json` and requires a project
+  `training_entrypoint` (no built-in trainer ships; `architecture` is the
+  confirmed model-family label); `run_training` starts the detached training
+  subprocess (Docker is the official path, `runner="native"` is an explicit
+  development fallback); `job_status` reports liveness plus a log tail;
   `import_fit_result` runs `scripts/import_neural_operator.py` to package
   `checkpoint.pt` + `architecture.json` into a `neural_operator` package with
   a torch-only inference runtime. The MCP process never imports torch. The
@@ -198,15 +201,18 @@ OpenCode:
    `executable: true` and `reference_tutorials`. Without `task_intent` the
    plan assumes `scalar` and flags `intent_assumed: true`; a route that
    cannot serve the intent is reported in `gaps`. Route D returns
-   `commands.mcp` for `scaffold_training` and keeps `commands.docker_argv` /
-   `commands.native_argv` (argument lists, never shell strings) when a real
-   `training_entrypoint` is supplied or a built-in template is selected
-   (`architecture="geotransolver_crash"` / `"mgn"`); without either the job
-   can be scaffolded but `run_training` refuses it and `gaps` reports the
-   missing prerequisite. `route_feasibility["D"]` reports `feasible_native`
-   and `feasible_via_docker`; `run_training(runner="auto")` picks the native
-   stack or the PhysicsNeMo image accordingly. Route F is plan-only with
-   `executable: false`.
+   `model_recommendation` (data shape, candidate model families, official
+   PhysicsNeMo example hints, `builtin_templates: []`) and `commands.mcp`
+   for `scaffold_training`. `executable` is true only after a real
+   `training_entrypoint` is supplied; until then `gaps` requires
+   `physicsnemo-discover`, user confirmation of one model family, and an
+   adapted entrypoint. `commands.docker_argv` / `commands.native_argv` are
+   argument lists, never shell strings. `route_feasibility["D"]` reports
+   `feasible_native` and `feasible_via_docker`; Docker is the official path,
+   so `execution_mode` is `docker` only when the daemon answers and the image
+   is local, and `run_training(runner="auto")` never pulls or silently runs
+   natively (`runner="docker"` may pull; `runner="native"` is an explicit
+   development fallback). Route F is executable through `fit_surrogate`.
 
 If MCP is not connected, the skill falls back to the same scripts and keeps
 working.

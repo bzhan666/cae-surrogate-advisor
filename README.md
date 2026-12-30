@@ -19,14 +19,16 @@ calibration, drift monitoring, and a full digital twin runtime.
 | A | Exact affine/linear basis | numpy lstsq | `fit_surrogate` |
 | B | POD + surrogate (RBF/Kriging/MLP) | EZyRB | `fit_surrogate` |
 | C | Dynamic ROM / ARX / DMD (reference data: Twin Builder exports, used only as fixtures and comparison baselines) | PyDMD | `fit_surrogate` |
-| D | Neural operator (MGN/BSMS/Transolver/DoMINO) | PhysicsNeMo | `scaffold_training` -> `run_training` -> `import_fit_result` |
+| D | Neural operator (family confirmed via physicsnemo-discover) | PhysicsNeMo | `scaffold_training` -> `run_training` -> `import_fit_result` |
 | E | Scalar response surface | SMT | `fit_surrogate` |
 | F | Projection ROM (Krylov / IRKA) on a state-space input | scipy (pyMOR for IRKA) | `fit_surrogate` |
 
 Route selection is data-driven, not priority-ordered. Route D is a valid
 primary recommendation for geometry-varying / high-rank / strongly nonlinear
-datasets; model discovery prefers the `physicsnemo-discover` skill and uses an
-explicitly unverified fallback when that skill is unavailable.
+datasets. Route D model discovery is a mandatory sequence: `plan_training`
+returns `model_recommendation` hints, `physicsnemo-discover` live-verifies
+the menu (fallback: the static index, explicitly unverified), and the user
+confirms one model family before a training entrypoint is adapted.
 
 The same package can carry more than one deliverable. `g0_audit` reports
 `capabilities` (field surfaces vs scalar QOI) and sets `task_intent_required`
@@ -81,28 +83,29 @@ caller explicitly invokes `run_training` or `fit_surrogate(wait=False)`.
 Planning, scaffolding and synchronous fits never leave a process behind;
 Route F fit jobs reuse the same job layer (*Route F fit jobs* below).
 
-1. `scaffold_training(data_dir, output, architecture=...)` writes
-   `config.json`, a generated `train.py`, `requirements.txt` and `job.json`.
-   `architecture="geotransolver_crash"` (GeoTransolver) or `"mgn"`
-   (MeshGraphNet over a k-NN point graph) copies a built-in template into the
-   job and needs no entrypoint (crash-style VTP sample folders:
-   `params.json` + `<field>_t<time>` point arrays). With
+1. `plan_training(route="D")` returns `model_recommendation` (data shape,
+   candidate model families, official PhysicsNeMo example hints, and
+   `builtin_templates: []`). Route D ships **no built-in trainer**: after
+   `physicsnemo-discover` and user confirmation, adapt the official example
+   into a project `training_entrypoint`, then call
+   `scaffold_training(data_dir, output, architecture=<family>,
+   training_entrypoint=<file>)`. `scaffold_training` writes `config.json`, a
+   generated `train.py`, `requirements.txt` and `job.json`; `architecture`
+   records the confirmed family label and `auto` is rejected. With
    `params="time_index=all"` every field of every sample must carry the same
    time steps and one point count; `scaffold_training` refuses the job and
    names the sample and the field behind each difference (`precheck_timeout`
-   caps the scan). Any other architecture requires `training_entrypoint`;
-   without one the job is scaffolded but marked non-executable. The job
+   caps the scan). A job without `training_entrypoint` is refused. The job
    `README.md` documents the `config.json` schema and a minimal `run(config)`
    entrypoint.
 2. `run_training(job_dir, wait=False, runner="auto", docker_gpus="all")` starts
-   `train.py` as a detached subprocess and returns its pid. `runner="native"`
-   uses this interpreter; `runner="docker"` writes `config.docker.json` (job
-   at `/work`, data read-only at `/data`) and starts the PhysicsNeMo image
-   `nvcr.io/nvidia/physicsnemo/physicsnemo:26.03` with the same detach rules;
-   `auto` keeps the native stack when it is complete and falls back to the
-   image otherwise - but only when the image is already pulled; `auto` never
-   downloads it (a reachable daemon without the image starts natively and the
-   note names `docker pull ...`; `runner="docker"` is the explicit pull path).
+   `train.py` as a detached subprocess and returns its pid. Docker is the
+   official PhysicsNeMo path: `runner="auto"` runs inside the PhysicsNeMo
+   image `nvcr.io/nvidia/physicsnemo/physicsnemo:26.03` only when the image
+   is already pulled and never pulls or silently runs natively; a missing
+   image or daemon is an error naming `docker pull ...`. `runner="docker"`
+   writes `config.docker.json` (job at `/work`, data read-only at `/data`)
+   and may pull; `runner="native"` is an explicit development fallback.
    `job.json` records the chosen `runner` (image, container, gpus).
    `import_fit_result` and `cancel_training` follow the recorded mode.
    A job left `running` by a dead process is finalized and restarted in the
@@ -130,8 +133,11 @@ Route F fit jobs reuse the same job layer (*Route F fit jobs* below).
 `env_probe` reports whether Docker is usable (`docker.status`, local
 PhysicsNeMo images, `docker_note`) and `route_feasibility["D"]` splits into
 `feasible_native` / `feasible_via_docker`; pass `refresh_docker=True` after
-starting Docker Desktop or pulling the image. On Linux a container writes
-`/work` as root, so files it produces may need `chown` for the host user.
+starting Docker Desktop or pulling the image. `execution_mode` is `docker`
+only when the daemon answers and the image is local (the official path);
+native is reported for the explicit `runner="native"` fallback only. On Linux
+a container writes `/work` as root, so files it produces may need `chown` for
+the host user.
 
 The training entrypoint implements `run(config)` or `main(config)` and writes
 `checkpoint.pt`, `architecture.json` (`builder: "module:factory"`, input and
@@ -390,11 +396,10 @@ absent, and runs the full suite to cover the Route D direct-call contract.
 An `installed wheel` job builds the wheel, installs it, asserts the package
 resolves to site-packages, and runs the full suite from outside the checkout
 with `CAE_SMOKE_TEST_INSTALLED=1`, so the packaged layout is tested the way
-`pip install` delivers it. A `PhysicsNeMo CPU` job installs torch CPU,
-`nvidia-physicsnemo` and the PyG scatter wheels and runs the Route D template
-modules, so the GeoTransolver and MeshGraphNet end-to-end checks train,
-import and predict for real instead of skipping. A tag is only pushed after
-that run is green.
+`pip install` delivers it. The Route D execution contract is covered by the
+`smoke` matrix, `no mcp` and `installed wheel` jobs with a small torch
+entrypoint; no PhysicsNeMo model template is shipped or CI-trained. A tag is
+only pushed after that run is green.
 
 ## License
 

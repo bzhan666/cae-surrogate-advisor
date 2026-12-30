@@ -333,11 +333,11 @@ case), so a G1 verdict transfers to the fit.
 | Layout | one `merged_surfaces.vtp` per sample with all 13 frames embedded as `<field>_t<time>` point arrays (135 point-data arrays); `loads.json` holds the 6 inputs and no outputs; nodes correspond one-to-one across samples (the mesh is deformed, not re-meshed) |
 | Task | parametric crash-field surrogate; the dataset names GeoTransolver / DeepONet / FNO / GNN as intended models (Route D) |
 | Route taken | field intent -> G0 (`parametric_mesh_series`) -> geometry-varying G1 -> Route B as the open-source baseline -> Route D with a real GeoTransolver |
-| Status | **G1 + Route B + Route D ALL RUN on the dev machine** (G1 and Route B on a 30-sample subset, Route D one-shot at full resolution). The built-in `geotransolver_crash` template added in v0.22 is the productised version of the hand-written entry and has **not been re-run on this dataset yet** |
+| Status | **G1 + Route B + Route D ALL RUN on the dev machine** (G1 and Route B on a 30-sample subset, Route D one-shot at full resolution). The v0.22 `geotransolver_crash` template was removed in v0.29; the case stays reproducible with a project entrypoint adapted from the official GeoTransolver example |
 
 Numbers are from the dev-machine report (`shift-crash-v022-proposal.md`; Linux
 containers, PhysicsNeMo 2.3.0 for Route D, RTX 3070 Ti Laptop 8 GB). This
-machine did not have the dataset, so the v0.22 template is verified on a
+machine did not have the dataset; the entrypoint contract is verified on a
 synthetic two-sample VTP fixture only.
 
 | Stage | Setting | Result |
@@ -489,11 +489,10 @@ the section numbers below are kept only so the cases can be traced back.
 5. Norne PINO dataset/training remains open - the session's completed
    training was QUO-FEM qfem0034 (see S5), not Norne; EnKF/DA toolchain
    environment was checked and ready.
-6. S10 built-in `geotransolver_crash` template has only been run on a
-   synthetic two-sample VTP fixture. It still needs one short run on the
-   real 376k-node SHIFT-Crash subset (dev machine) to confirm the
-   `run(config)` contract, the float time stamps and the `time_index=all`
-   layout against the hand-written entry it replaces.
+6. S10's v0.22 `geotransolver_crash` template was removed in v0.29; Route D
+   ships no built-in trainer. The case's hand-written entrypoint remains the
+   reference for the `run(config)` contract, float time stamps and
+   `time_index=all` layout on the real 376k-node SHIFT-Crash subset.
 7. S11 ran on the Simcenter ROM Builder 2404 demo containers. The `.red`
    reader expects the zip layout `project_config.json` +
    `project_data.json` + npz payload + `project_model.json`; other producer

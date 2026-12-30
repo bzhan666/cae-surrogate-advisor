@@ -1,5 +1,82 @@
 # Changelog
 
+## v0.29.0 - 2026-12-30（Route D 去模板：数据 + physicsnemo-discover 推荐模型、用户确认；Docker 官方路径；G0 字符串参数识别）
+
+### 背景
+
+开发机 Pump-sample 实测（100 个逐例不同几何的 VTP 表面场）暴露了 Route D
+的整条链路问题：`plan_training` 只返回静态菜单
+"MGN / Transolver / BSMS"，`gaps` 只提示 `geotransolver_crash`；
+`physicsnemo-discover` 在机器上存在却未被调用；两个内置模板都要求所有样本
+共享点序、`<field>_t<time>` 数组名和数值参数，泵数据三条全不满足，最终
+agent 只能读模板源码后手写 1000+ 行 `entrypoint`。同时 G0 因设计参数全是
+字符串而只识别到 15 个恒定物理常数，`n_params=15` 与 thin-data 判断都错了。
+本版删掉内置模板，把 Route D 收回到项目初衷：**skill 用数据 +
+PhysicsNeMo 自己的 skill 推荐模型，用户确认后驱动训练，Docker 是官方路径**。
+
+### Changed
+
+- **删除内置 Route D 模板**：移除
+  `scripts/route_d_templates/{mgn.py,geotransolver_crash.py,__init__.py}`。
+  `scaffold_training` 不再复制模板，`training_entrypoint` 必填；
+  `architecture` 变为用户确认的模型族标签（接受未来新族名，拒绝 `auto`），
+  通用 `requirements.txt` 只保留 torch/numpy 并在注释中说明 Docker 镜像自带
+  PhysicsNeMo/PyG；`architecture_guidance` 对已知族明确写“无内置训练器，
+  需适配官方 example”。CI 删除只服务模板的 `mgn-cpu` job；
+  `test_route_d_template.py` 换为 `test_route_d_contract.py`（保留契约/
+  导入器依赖合并/张量/域守卫回归，删除模板专属 VTP/LayerNorm 测试）。
+- **Route D 模型推荐**：新增 `cae_model_recommendation.py`；
+  `plan_training(route="D")` 返回 `model_recommendation`：
+  `data_shape`（dataset_kind / geometry / samples / n_inputs / task_intent /
+  goal）、`candidates`（family / fit / why / physicsnemo_examples /
+  `execution: "custom_entrypoint"` / `builtin: false` / `verified: false`）、
+  `builtin_templates: []`、`requires_discovery_skill: true`、
+  `requires_user_confirmation: true`、`next_step`。compact 输出也包含该字段；
+  Route D 的 `executable` 在拿到真实 `training_entrypoint` 前为 false，
+  `gaps` 明确要求 `physicsnemo-discover`、用户确认模型族、适配 entrypoint。
+  `data.geometry` 区分 fixed / varying / unknown；`docker_needed` 对 D 恒为 true。
+- **Skill 流程**：`SKILL.md` / `G3_NEURAL_ARCHITECTURE.md` /
+  `ROUTE_AND_DISCOVERY.md` / `PHYSICSNEMO_EXAMPLES.md` / `README.md` /
+  `HANDOFF.md` 统一为强制序列：`plan_training` → `physicsnemo-discover`
+  实时核对（失败才降级静态索引并标 unverified）→ 给用户 ≤4 个候选并确认
+  一个模型族 → 把官方 example 适配成项目 `training_entrypoint` →
+  `scaffold_training(architecture=..., training_entrypoint=...)` →
+  `run_training(runner="docker")` → `job_status` → `import_fit_result`。
+- **Docker 作为官方执行路径**：`route_feasibility["D"]` 新增
+  `recommended_runner: "docker"`；`execution_mode` 仅在 daemon 可达且镜像
+  已在本地时为 `"docker"`（不再因 native 已安装而报 `"native"`）。
+  `_select_runner("auto")` 只走 Docker 且不拉镜像、不静默回退 native；
+  缺镜像或 daemon 不可用直接返回错误并给出 pull 命令 / install hint；
+  `runner="docker"` 是显式可拉镜像路径；`runner="native"` 仅作显式开发
+  逃生口并在 note 中注明非官方路径。`env_probe` / `_docker_note` 同步措辞。
+- **G0 设计参数识别**：`cae_detection.sample_param_summary` 扫描最多 64 个
+  逐样本 `params.json` / `parameters.json` / `inputs.json`，支持数字字符串
+  强转、过滤并上报 `constant_inputs`（常数列不再冒充输入）、上报
+  `duplicate_keys_ignoring_case`。`g0_audit.capabilities.scalar_qoi` 与
+  `plan_training` 的 `_directory_parameter_count` 共用该扫描；Pump 形态
+  由 15 个恒定常数修正为 13 个变化参数（thin-data 比例 6.67 → 7.69）。
+
+### Verified
+
+- 全套冒烟 **343/344 PASS，1 SKIP**（POSIX-only）；上版 362/364，减少的
+  条目是随模板删除的模板专属检查，新增了 Route D contract、模型推荐结构、
+  Docker-first 语义和 G0 字符串参数回归。
+- 新增/更新测试：`test_planning.py` 断言 `model_recommendation`、geometry、
+  discovery/确认 gap、无 entrypoint 时 `executable: false`；
+  `test_route_d.py` 断言 scaffold 拒绝缺 entrypoint 与 `architecture="auto"`；
+  `test_route_d_docker.py` 覆盖 native 已安装仍走 Docker、镜像未拉取报错、
+  daemon 缺失报错、显式 `runner="native"` 生命周期；`test_g1_geometry.py`
+  新增字符串参数 / 常数列 / 大小写重复键夹具；`test_route_d_contract.py`
+  保留导入器 `extra_runtime_requirements` 合并、`physicsnemo` 分发包消歧、
+  张量 reshape 与域守卫检查。
+- ruff / pyflakes / compileall / mypy（77 文件）全过。
+
+### Docs
+
+- 根 README / 包内 README / SKILL / HANDOFF / G3 / ROUTE_AND_DISCOVERY /
+  PHYSICSNEMO_EXAMPLES / CASE_STUDIES_EXTENDED 同步“无内置模板、强制
+  physicsnemo-discover、用户确认、Docker 官方路径、native 仅显式 fallback”。
+
 ## v0.28.0 - 2026-12-25（Route F 作业模式 `wait=False` + `job_status`；truth 预算与 timeout 解耦；PhysicsNeMo 上游月度巡检）
 
 ### 背景
